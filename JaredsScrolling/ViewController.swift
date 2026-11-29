@@ -1,23 +1,51 @@
 import UIKit
 import WebKit
+import AuthenticationServices
+import CryptoKit
+import Security
 
 /// Carcasa de «Jared's Scrolling»: un WKWebView a pantalla completa con la
 /// aplicación web local (carpeta `web`) sobre el fondo oscuro de la marca.
 ///
 /// Puente JS → nativo (window.webkit.messageHandlers.bridge):
-///   bridge.postMessage({action:"open", url}) → abre el enlace fuera de la
-///   app (p. ej. la ayuda de Google). Las navegaciones http(s) de marco
-///   principal dentro del WebView se presentan en una vista modal con
-///   botón «Done» para que el usuario nunca pierda el estado de la app.
+///   {action:"open", url}              → abre el enlace fuera de la app.
+///   {action:"googleSignIn", requestId}        → OAuth 2.0 + PKCE real.
+///   {action:"googleRestoreSession", requestId} → renueva desde Keychain.
+///   {action:"googleAccessToken", requestId}    → token vigente/renovado.
+///   {action:"googleSignOut", requestId}        → borra la sesión nativa.
+/// Nativo → JS: window.__nativeDispatch(requestId, base64delJSON), que
+/// resuelve la promesa que la capa web abrió con ese requestId.
 ///
-/// El inicio de sesión real con Google (cuando el administrador complete
-/// su configuración en Google Cloud) correrá en el navegador del sistema
-/// vía ASWebAuthenticationSession, como exige Google; el esqueleto v0.1
-/// funciona en modo demostración contra la capa MockDrive.
-class ViewController: UIViewController, WKNavigationDelegate, WKScriptMessageHandler {
+/// El inicio de sesión con Google (v0.2) corre en el navegador del
+/// sistema vía ASWebAuthenticationSession, como exige Google: la app
+/// nunca ve la contraseña. El refresh token vive en el Keychain; el
+/// token de acceso se entrega a la capa web por el puente. Las
+/// navegaciones http(s) de marco principal dentro del WebView se
+/// presentan en una vista modal con botón «Done».
+class ViewController: UIViewController, WKNavigationDelegate, WKScriptMessageHandler,
+                      ASWebAuthenticationPresentationContextProviding {
 
     private var webView: WKWebView!
     static let ink = UIColor(red: 0.043, green: 0.047, blue: 0.059, alpha: 1) // #0B0C0F
+
+    // MARK: - Configuración de Google Sign-In (espejo de web/config.js)
+
+    private var googleClientID: String {
+        return (Bundle.main.object(forInfoDictionaryKey: "GoogleClientID") as? String)
+            ?? "782123277941-b2vi3gh4bbc28cgh0inh51ghk64mp484.apps.googleusercontent.com"
+    }
+    /// Esquema de retorno DERIVADO (client ID invertido; ver CONFIG-GOOGLE.md).
+    private let googleRedirectScheme = "com.googleusercontent.apps.782123277941-b2vi3gh4bbc28cgh0inh51ghk64mp484"
+    private var googleRedirectURI: String { return googleRedirectScheme + ":/oauth2redirect" }
+    /// Los mismos scopes que declara web/config.js (GOOGLE_SCOPES).
+    private let googleScopes = ["openid", "email", "profile",
+                                "https://www.googleapis.com/auth/drive.file"]
+
+    private var authSession: ASWebAuthenticationSession?
+    private var pendingVerifier: String?
+    private var pendingState: String?
+    private var accessToken: String?
+    private var accessTokenExpiry: Date?
 
     override func loadView() {
         let container = UIView()
@@ -63,9 +91,268 @@ class ViewController: UIViewController, WKNavigationDelegate, WKScriptMessageHan
         guard message.name == "bridge",
               let body = message.body as? [String: Any],
               let action = body["action"] as? String else { return }
-        if action == "open", let s = body["url"] as? String, let url = URL(string: s) {
-            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        switch action {
+        case "open":
+            if let s = body["url"] as? String, let url = URL(string: s) {
+                UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            }
+        case "googleSignIn":
+            if let rid = body["requestId"] as? String { startGoogleSignIn(requestId: rid) }
+        case "googleRestoreSession":
+            if let rid = body["requestId"] as? String { restoreGoogleSession(requestId: rid) }
+        case "googleAccessToken":
+            if let rid = body["requestId"] as? String { provideAccessToken(requestId: rid) }
+        case "googleSignOut":
+            deleteRefreshToken()
+            accessToken = nil
+            accessTokenExpiry = nil
+            if let rid = body["requestId"] as? String {
+                dispatch(requestId: rid, payload: ["ok": true])
+            }
+        default:
+            break
         }
+    }
+
+    /// Nativo → JS: entrega el resultado a la promesa del requestId.
+    private func dispatch(requestId: String, payload: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        let b64 = data.base64EncodedString()
+        let js = "window.__nativeDispatch && window.__nativeDispatch('\(requestId)', '\(b64)')"
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    // MARK: - Google Sign-In (OAuth 2.0 + PKCE)
+
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        return view.window ?? ASPresentationAnchor()
+    }
+
+    private func startGoogleSignIn(requestId: String) {
+        let verifier = ViewController.randomString(64)
+        pendingVerifier = verifier
+        let challenge = ViewController.base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
+        let state = UUID().uuidString
+        pendingState = state
+
+        var comps = URLComponents(string: "https://accounts.google.com/o/oauth2/v2/auth")!
+        comps.queryItems = [
+            URLQueryItem(name: "client_id", value: googleClientID),
+            URLQueryItem(name: "redirect_uri", value: googleRedirectURI),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "scope", value: googleScopes.joined(separator: " ")),
+            URLQueryItem(name: "code_challenge", value: challenge),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "state", value: state),
+            URLQueryItem(name: "access_type", value: "offline"),
+            URLQueryItem(name: "prompt", value: "consent"),
+        ]
+        guard let url = comps.url else {
+            dispatch(requestId: requestId, payload: ["error": "SIGN_IN_FAILED"])
+            return
+        }
+        let session = ASWebAuthenticationSession(url: url, callbackURLScheme: googleRedirectScheme) {
+            [weak self] callbackURL, error in
+            guard let self = self else { return }
+            self.authSession = nil
+            if let error = error {
+                let cancelled = (error as NSError).code == ASWebAuthenticationSessionError.canceledLogin.rawValue
+                self.dispatch(requestId: requestId,
+                              payload: ["error": cancelled ? "SIGN_IN_CANCELLED" : "SIGN_IN_FAILED"])
+                return
+            }
+            guard let callbackURL = callbackURL,
+                  let items = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)?.queryItems else {
+                self.dispatch(requestId: requestId, payload: ["error": "SIGN_IN_FAILED"])
+                return
+            }
+            func q(_ name: String) -> String? { return items.first(where: { $0.name == name })?.value }
+            guard q("error") == nil, q("state") == self.pendingState, let code = q("code") else {
+                self.dispatch(requestId: requestId, payload: ["error": "SIGN_IN_FAILED"])
+                return
+            }
+            self.tokenRequest(params: [
+                "client_id": self.googleClientID,
+                "code": code,
+                "code_verifier": verifier,
+                "grant_type": "authorization_code",
+                "redirect_uri": self.googleRedirectURI,
+            ]) { obj in
+                self.handleTokenResponse(obj, requestId: requestId, failureError: "SIGN_IN_FAILED", withProfile: true)
+            }
+        }
+        session.presentationContextProvider = self
+        session.prefersEphemeralWebBrowserSession = false
+        authSession = session
+        if !session.start() {
+            authSession = nil
+            dispatch(requestId: requestId, payload: ["error": "SIGN_IN_FAILED"])
+        }
+    }
+
+    /// Restaurar: con el refresh token del Keychain se pide un token de
+    /// acceso nuevo y el perfil; sin token guardado → NO_SESSION.
+    private func restoreGoogleSession(requestId: String) {
+        guard let rt = loadRefreshToken() else {
+            dispatch(requestId: requestId, payload: ["error": "NO_SESSION"])
+            return
+        }
+        tokenRequest(params: [
+            "client_id": googleClientID,
+            "refresh_token": rt,
+            "grant_type": "refresh_token",
+        ]) { [weak self] obj in
+            self?.handleTokenResponse(obj, requestId: requestId, failureError: "NO_SESSION", withProfile: true)
+        }
+    }
+
+    /// Token vigente si no caduca; si caducó, se renueva con el refresh token.
+    private func provideAccessToken(requestId: String) {
+        if let token = accessToken, let expiry = accessTokenExpiry,
+           expiry.timeIntervalSinceNow > 60 {
+            dispatch(requestId: requestId, payload: [
+                "accessToken": token,
+                "expiresAt": Int64(expiry.timeIntervalSince1970 * 1000),
+            ])
+            return
+        }
+        guard let rt = loadRefreshToken() else {
+            dispatch(requestId: requestId, payload: ["error": "NO_SESSION"])
+            return
+        }
+        tokenRequest(params: [
+            "client_id": googleClientID,
+            "refresh_token": rt,
+            "grant_type": "refresh_token",
+        ]) { [weak self] obj in
+            self?.handleTokenResponse(obj, requestId: requestId, failureError: "NO_SESSION", withProfile: false)
+        }
+    }
+
+    private func tokenRequest(params: [String: String], completion: @escaping ([String: Any]?) -> Void) {
+        var req = URLRequest(url: URL(string: "https://oauth2.googleapis.com/token")!)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        let body = params.map { "\(ViewController.formEncode($0.key))=\(ViewController.formEncode($0.value))" }
+                         .joined(separator: "&")
+        req.httpBody = body.data(using: .utf8)
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            guard let data = data,
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                completion(nil)
+                return
+            }
+            completion(obj)
+        }.resume()
+    }
+
+    private func handleTokenResponse(_ obj: [String: Any]?, requestId: String,
+                                     failureError: String, withProfile: Bool) {
+        guard let obj = obj, let token = obj["access_token"] as? String else {
+            dispatch(requestId: requestId, payload: ["error": failureError])
+            return
+        }
+        let expiresIn = (obj["expires_in"] as? NSNumber)?.doubleValue ?? 3600
+        let expiry = Date().addingTimeInterval(expiresIn)
+        accessToken = token
+        accessTokenExpiry = expiry
+        if let rt = obj["refresh_token"] as? String { saveRefreshToken(rt) }
+        let expiresAtMs = Int64(expiry.timeIntervalSince1970 * 1000)
+        if !withProfile {
+            dispatch(requestId: requestId, payload: ["accessToken": token, "expiresAt": expiresAtMs])
+            return
+        }
+        fetchUserInfo(accessToken: token) { [weak self] info in
+            guard let self = self, let info = info, let email = info["email"] as? String else {
+                self?.dispatch(requestId: requestId, payload: ["error": failureError])
+                return
+            }
+            let profile: [String: Any] = [
+                "email": email,
+                "name": (info["name"] as? String) ?? "",
+                "givenName": (info["given_name"] as? String) ?? "",
+                "familyName": (info["family_name"] as? String) ?? "",
+                "picture": (info["picture"] as? String) ?? "",
+            ]
+            self.dispatch(requestId: requestId, payload: [
+                "profile": profile, "accessToken": token, "expiresAt": expiresAtMs,
+            ])
+        }
+    }
+
+    private func fetchUserInfo(accessToken: String, completion: @escaping ([String: Any]?) -> Void) {
+        var req = URLRequest(url: URL(string: "https://openidconnect.googleapis.com/v1/userinfo")!)
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            guard let data = data,
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                completion(nil)
+                return
+            }
+            completion(obj)
+        }.resume()
+    }
+
+    // MARK: - Keychain (refresh token)
+
+    private let keychainService = "com.erislandy.jaredsscrolling.googleauth"
+
+    private func saveRefreshToken(_ token: String) {
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: "refresh_token",
+        ]
+        SecItemDelete(base as CFDictionary)
+        var attrs = base
+        attrs[kSecValueData as String] = Data(token.utf8)
+        SecItemAdd(attrs as CFDictionary, nil)
+    }
+
+    private func loadRefreshToken() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: "refresh_token",
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private func deleteRefreshToken() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: "refresh_token",
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    // MARK: - Utilidades
+
+    private static func randomString(_ length: Int) -> String {
+        let charset = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        var rng = SystemRandomNumberGenerator()
+        return String((0..<length).map { _ in charset[Int(rng.next() % UInt64(charset.count))] })
+    }
+
+    private static func base64URL(_ data: Data) -> String {
+        return data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    private static func formEncode(_ s: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
     }
 
     // MARK: - Navegación

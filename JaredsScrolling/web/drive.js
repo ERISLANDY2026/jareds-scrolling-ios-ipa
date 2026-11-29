@@ -9,10 +9,13 @@
  *
  *  (b) GoogleDriveAdapter — código real contra la Drive API v3. Se activa
  *      SOLO si config.js trae GOOGLE_CLIENT_ID y NETWORK_ROOT_FOLDER_ID.
- *      El token de acceso lo aportará el flujo de «Entrar con Google»
- *      (window.__googleTokenProvider) cuando el administrador complete su
- *      paso único en Google Cloud; sin token, sus métodos devuelven el
- *      error GOOGLE_AUTH_PENDING y la app lo muestra tal cual.
+ *      El token de acceso lo aporta el flujo nativo de «Entrar con
+ *      Google» (OAuth 2.0 + PKCE vía ASWebAuthenticationSession en la
+ *      carcasa; v0.2) a través de window.__NativeBridge. La PUERTA es
+ *      real entera: sign-in, sesión persistente y el registro de
+ *      miembros en directory/members.json. El resto de la orquestación
+ *      (posts, álbumes, mensajes en Drive) sigue como esqueleto tipado
+ *      GOOGLE_ADAPTER_PENDING, sin fingir un backend inexistente.
  *
  * Modelo (resumen; detalle en ESPECIFICACION.md):
  *   carpeta raíz de la red (del admin)
@@ -51,6 +54,42 @@
       emoji + "</text></svg>");
   }
   function uid(p) { return p + "_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+
+  /* ===================== puente con la carcasa nativa ==================
+   * JS → nativo: window.webkit.messageHandlers.bridge.postMessage(
+   *   {action, requestId, ...}) — el mismo canal «bridge» de siempre.
+   * Nativo → JS: la carcasa llama window.__nativeDispatch(requestId,
+   *   base64delJSON) y la promesa correspondiente se resuelve con el
+   *   objeto ya parseado. En un navegador sin carcasa (o en la suite,
+   *   que inyecta un puente falso) available() dice si hay puente. */
+  window.__NativeBridge = (function () {
+    var seq = 0;
+    var pending = {};
+    window.__nativeDispatch = function (id, b64) {
+      var p = pending[id];
+      if (!p) return;
+      delete pending[id];
+      try { p.resolve(JSON.parse(decodeURIComponent(escape(atob(b64))))); }
+      catch (e) { p.reject(e); }
+    };
+    function handler() {
+      return (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.bridge) || null;
+    }
+    return {
+      available: function () { return !!handler(); },
+      call: function (action, extra) {
+        return new Promise(function (resolve, reject) {
+          var h = handler();
+          if (!h) { reject(new Error("NATIVE_BRIDGE_UNAVAILABLE")); return; }
+          var id = "nb" + (++seq) + "_" + Date.now().toString(36);
+          pending[id] = { resolve: resolve, reject: reject };
+          var msg = { action: action, requestId: id };
+          if (extra) Object.keys(extra).forEach(function (k) { msg[k] = extra[k]; });
+          h.postMessage(msg);
+        });
+      }
+    };
+  })();
 
   /* ============================ MockDrive ============================== */
   var LS_NET = "js_network_v1";
@@ -230,6 +269,11 @@
     try { localStorage.removeItem(LS_SESSION); } catch (e) {}
     return Promise.resolve(true);
   };
+  /* En el demo no hay Google: la entrada es por identidades de ejemplo
+   * (signInDemo). Estos tres métodos completan la interfaz común. */
+  MockDrive.prototype.googleSignIn = function () { return Promise.reject(new Error("USE_DEMO_IDENTITIES")); };
+  MockDrive.prototype.restoreGoogleSession = function () { return Promise.resolve(null); };
+  MockDrive.prototype.getGoogleProfile = function () { return null; };
   /* Registro abierto (Batería 2 nº 1/3/6): nombre, apellido, fecha de
    * nacimiento, correo Gmail, @usuario único y foto de perfil
    * OBLIGATORIA. Sin restricción de edad (nº 2): la fecha se guarda,
@@ -641,21 +685,94 @@
 
   /* ====================== GoogleDriveAdapter ==========================
    * Código real contra la Drive API v3 (https://www.googleapis.com/drive/v3).
-   * Solo se instancia si config.js trae cliente y carpeta raíz. El token
-   * sale de window.__googleTokenProvider (flujo «Entrar con Google» con
-   * Google Identity Services, scope https://www.googleapis.com/auth/drive.file
-   * + acceso a la carpeta raíz compartida). Sin proveedor de token, todo
-   * método rechaza con GOOGLE_AUTH_PENDING: es el estado actual hasta que
-   * el administrador complete su paso en Google Cloud. */
+   * Solo se instancia si config.js trae cliente y carpeta raíz.
+   *
+   * LA PUERTA (v0.2) es real de punta a punta:
+   *  - «Entrar con Google»: OAuth 2.0 + PKCE en la carcasa nativa
+   *    (ASWebAuthenticationSession) con los scopes de config.js; el
+   *    perfil verificado de Google y los tokens llegan por el puente.
+   *  - Sesión persistente: el perfil y el token viven en localStorage
+   *    (js_google_profile / js_google_auth) y el refresh token en el
+   *    Keychain de la carcasa, que renueva el acceso al restaurar.
+   *  - Registro de miembros REAL en directory/members.json de la
+   *    carpeta raíz (getMember / registerMember con las primitivas de
+   *    abajo). OJO: escribir ahí exige acceso de escritura a la carpeta
+   *    del admin; la semántica de compartidos entre miembros sigue
+   *    pendiente de confirmar con cuentas reales (ver informe).
+   * El resto de la orquestación (posts, álbumes, mensajes…) queda como
+   * esqueleto tipado GOOGLE_ADAPTER_PENDING: no se finge backend. */
+  var LS_G_EMAIL = "js_google_email", LS_G_PROFILE = "js_google_profile", LS_G_AUTH = "js_google_auth";
   function GoogleDriveAdapter(config) {
     this.clientId = config.GOOGLE_CLIENT_ID;
     this.rootId = config.NETWORK_ROOT_FOLDER_ID;
     this.apiBase = "https://www.googleapis.com/drive/v3";
     this.uploadBase = "https://www.googleapis.com/upload/drive/v3";
   }
+  /* Token de acceso vigente: el guardado si no caduca; si caducó, se le
+   * pide otro a la carcasa (que lo renueva con el refresh token del
+   * Keychain). Sin token posible → GOOGLE_AUTH_PENDING. */
   GoogleDriveAdapter.prototype._token = function () {
-    if (window.__googleTokenProvider) return window.__googleTokenProvider();
+    var auth = null;
+    try { auth = JSON.parse(localStorage.getItem(LS_G_AUTH) || "null"); } catch (e) {}
+    if (auth && auth.accessToken && auth.expiresAt > Date.now() + 60e3) {
+      return Promise.resolve(auth.accessToken);
+    }
+    if (window.__NativeBridge.available()) {
+      return window.__NativeBridge.call("googleAccessToken").then(function (res) {
+        if (!res || res.error || !res.accessToken) throw new Error("GOOGLE_AUTH_PENDING");
+        try {
+          localStorage.setItem(LS_G_AUTH, JSON.stringify({
+            accessToken: res.accessToken,
+            expiresAt: res.expiresAt || (Date.now() + 3600e3)
+          }));
+        } catch (e) {}
+        return res.accessToken;
+      });
+    }
     return Promise.reject(new Error("GOOGLE_AUTH_PENDING"));
+  };
+  GoogleDriveAdapter.prototype._storeAuth = function (res) {
+    try {
+      localStorage.setItem(LS_G_PROFILE, JSON.stringify(res.profile));
+      localStorage.setItem(LS_G_EMAIL, res.profile.email);
+      if (res.accessToken) {
+        localStorage.setItem(LS_G_AUTH, JSON.stringify({
+          accessToken: res.accessToken,
+          expiresAt: res.expiresAt || (Date.now() + 3600e3)
+        }));
+      }
+    } catch (e) {}
+  };
+  /* «Entrar con Google»: delega en la carcasa (el navegador del sistema
+   * muestra la página oficial de Google) y resuelve con el PERFIL
+   * verificado {email, name, givenName, familyName, picture}. */
+  GoogleDriveAdapter.prototype.googleSignIn = function () {
+    var self = this;
+    if (!window.__NativeBridge.available()) return Promise.reject(new Error("NATIVE_BRIDGE_UNAVAILABLE"));
+    return window.__NativeBridge.call("googleSignIn").then(function (res) {
+      if (!res || res.error || !res.profile || !res.profile.email) {
+        throw new Error((res && res.error) || "SIGN_IN_FAILED");
+      }
+      self._storeAuth(res);
+      return res.profile;
+    });
+  };
+  /* Restaurar la sesión al abrir: primero lo guardado en el aparato;
+   * si no hay nada, se pregunta a la carcasa (Keychain) por si el
+   * almacenamiento web se hubiera limpiado. */
+  GoogleDriveAdapter.prototype.restoreGoogleSession = function () {
+    var prof = this.getGoogleProfile();
+    if (prof) return Promise.resolve(prof);
+    if (!window.__NativeBridge.available()) return Promise.resolve(null);
+    var self = this;
+    return window.__NativeBridge.call("googleRestoreSession").then(function (res) {
+      if (!res || res.error || !res.profile) return null;
+      self._storeAuth(res);
+      return res.profile;
+    }).catch(function () { return null; });
+  };
+  GoogleDriveAdapter.prototype.getGoogleProfile = function () {
+    try { return JSON.parse(localStorage.getItem(LS_G_PROFILE) || "null"); } catch (e) { return null; }
   };
   GoogleDriveAdapter.prototype._api = function (path, opts) {
     var self = this;
@@ -698,34 +815,98 @@
       }).then(function (r) { if (!r.ok) throw new Error("DRIVE_HTTP_" + r.status); return r.json(); });
     }.bind(this));
   };
-  /* La sesión real la crea el flujo de Google Identity Services: guarda el
-   * correo verificado del usuario; aquí solo se expone el contrato. */
+  /* La sesión = el correo verificado guardado + su registro de miembro.
+   * Si hay correo de Google pero aún NO hay registro, devuelve null y la
+   * app abre el formulario de registro (getGoogleProfile lo distingue). */
   GoogleDriveAdapter.prototype.getSession = function () {
     var email = null;
-    try { email = localStorage.getItem("js_google_email"); } catch (e) {}
+    try { email = localStorage.getItem(LS_G_EMAIL); } catch (e) {}
     if (!email) return Promise.resolve(null);
-    return this.getMember(email);
+    return this.getMember(email).then(function (m) {
+      return (m && !m.expelled) ? m : null;
+    }).catch(function () { return null; });
   };
   GoogleDriveAdapter.prototype.demoIdentities = function () { return Promise.resolve([]); };
   GoogleDriveAdapter.prototype.signInDemo = function () { return Promise.reject(new Error("GOOGLE_AUTH_PENDING")); };
   GoogleDriveAdapter.prototype.signOut = function () {
-    try { localStorage.removeItem("js_google_email"); } catch (e) {}
-    if (window.__googleTokenProvider) window.__googleTokenProvider(null);
+    try {
+      localStorage.removeItem(LS_G_EMAIL);
+      localStorage.removeItem(LS_G_PROFILE);
+      localStorage.removeItem(LS_G_AUTH);
+    } catch (e) {}
+    if (window.__NativeBridge.available()) {
+      return window.__NativeBridge.call("googleSignOut")
+        .then(function () { return true; }, function () { return true; });
+    }
     return Promise.resolve(true);
+  };
+  /* Localiza (y con create=true, crea) la carpeta «directory» de la raíz
+   * y su members.json. Devuelve {dir, file} con nulls si no existen. */
+  GoogleDriveAdapter.prototype._membersFile = function (create) {
+    var self = this;
+    return this._findChild(this.rootId, "directory").then(function (dir) {
+      if (dir) return dir;
+      if (!create) return null;
+      return self._api("/files", { method: "POST", json: {
+        name: "directory", mimeType: "application/vnd.google-apps.folder", parents: [self.rootId]
+      } });
+    }).then(function (dir) {
+      if (!dir) return { dir: null, file: null };
+      return self._findChild(dir.id, "members.json").then(function (f) {
+        return { dir: dir, file: f };
+      });
+    });
   };
   GoogleDriveAdapter.prototype.getMember = function (email) {
     var self = this;
-    return this._findChild(this.rootId, "directory").then(function (dir) {
-      if (!dir) throw new Error("NETWORK_NOT_INITIALIZED");
-      return self._findChild(dir.id, "members.json");
-    }).then(function (f) { return self._readJson(f.id); }).then(function (members) {
-      return members[email] || null;
+    return this._membersFile(false).then(function (r) {
+      if (!r.file) return null;
+      return self._readJson(r.file.id).then(function (members) {
+        var m = (members || {})[email];
+        return m ? JSON.parse(JSON.stringify(m)) : null;
+      });
+    });
+  };
+  /* Registro REAL (Batería 2 nº 1/3/6): mismas validaciones que el mock.
+   * El correo llega verificado de la cuenta de Google; el registro se
+   * guarda en directory/members.json y la sesión queda abierta. */
+  GoogleDriveAdapter.prototype.registerMember = function (data) {
+    data = data || {};
+    var first = (data.firstName || "").trim(), last = (data.lastName || "").trim();
+    var email = (data.email || "").trim().toLowerCase();
+    var username = (data.username || "").trim().replace(/^@+/, "").toLowerCase();
+    if (!first || !last || !data.birthdate || !email || !username) {
+      return Promise.reject(new Error("REQUIRED_FIELDS"));
+    }
+    if (!data.photo) return Promise.reject(new Error("PHOTO_REQUIRED"));
+    if (!/^[a-z0-9_.]{3,24}$/.test(username)) return Promise.reject(new Error("USERNAME_INVALID"));
+    var self = this;
+    return this._membersFile(true).then(function (r) {
+      var read = r.file ? self._readJson(r.file.id) : Promise.resolve({});
+      return read.then(function (members) {
+        members = members || {};
+        if (members[email]) throw new Error("EMAIL_TAKEN");
+        var taken = Object.keys(members).some(function (e) {
+          return (members[e].username || "") === username;
+        });
+        if (taken) throw new Error("USERNAME_TAKEN");
+        var m = { email: email, name: first + " " + last, lastName: last, username: username,
+                  birthdate: data.birthdate, phrase: "", photo: data.photo,
+                  since: Date.now(), expelled: false,
+                  privacy: { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "friends" } };
+        members[email] = m;
+        return self._writeJson(r.dir.id, "members.json", members, r.file ? r.file.id : null)
+          .then(function () {
+            try { localStorage.setItem(LS_G_EMAIL, email); } catch (e) {}
+            return JSON.parse(JSON.stringify(m));
+          });
+      });
     });
   };
   /* El resto de métodos sigue el mismo patrón (buscar la carpeta del
    * miembro → leer/escribir sus JSON y fotos) según el modelo documentado
-   * en ESPECIFICACION.md §3; quedan como esqueleto tipado hasta conectar
-   * la cuenta real, para no fingir un backend que aún no existe. */
+   * en ESPECIFICACION.md §3; quedan como esqueleto tipado hasta su
+   * implementación, para no fingir un backend que aún no existe. */
   function pending(name) {
     return function () { return Promise.reject(new Error("GOOGLE_ADAPTER_PENDING:" + name)); };
   }
@@ -734,7 +915,7 @@
    "toggleLike", "toggleReaction", "addComment", "canComment", "getConversations", "getMessages",
    "sendMessage", "updateProfile", "updatePrivacy", "getAlbums", "createAlbum",
    "addPhotoToAlbum", "setAlbumCover", "setAlbumPrivacy", "setPhotoPrivacy",
-   "getStories", "addStory", "registerMember",
+   "getStories", "addStory",
    "adminGetMembers", "adminExpel"].forEach(function (name) {
     GoogleDriveAdapter.prototype[name] = pending(name);
   });

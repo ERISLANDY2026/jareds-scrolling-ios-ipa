@@ -114,7 +114,6 @@
     $$("[data-i18n]").forEach(function (el) { el.textContent = t(el.getAttribute("data-i18n")); });
     $("#modal-no").textContent = t("cancel");
     $("#modal-yes").textContent = t("deleteBtn");
-    $("#btn-register-open").textContent = "＋ " + t("createAccount");
     var ls = $("#access-lang");
     ls.innerHTML = ["es", "en"].map(function (l) {
       return '<button data-action="lang-set" data-lang="' + l + '" class="' +
@@ -135,9 +134,57 @@
         return '<button class="identity" data-action="identity" data-email="' + esc(m.email) + '" data-testid="identity">' +
           '<img src="' + m.photo + '" alt=""><span><span class="nm">' + esc(m.name) + "</span><br>" +
           '<span class="em">' + esc(m.email) + (m.username ? " · @" + esc(m.username) : "") + "</span></span>" + tag + "</button>";
-      }).join("");
+      }).join("") +
+      /* Solo en el DEMO: crear una cuenta de ejemplo desde el selector
+       * de identidades. En la app real NO hay camino de «crear cuenta»:
+       * se entra con Google y el registro sale solo la primera vez. */
+      '<button class="identity" data-action="register-open" data-testid="register-open">' +
+      '<span style="font-size:22px;width:44px;text-align:center">＋</span><span><span class="nm">' +
+      esc(t("createDemoAccount")) + "</span></span></button>";
     });
   }
+  /* ---------------- puerta real: Entrar con Google ----------------
+   * Un solo botón (Batería 1): la carcasa abre la página oficial de
+   * Google y devuelve el perfil verificado. Si ese correo ya es
+   * miembro → directo al feed. Si es su primera vez → formulario de
+   * registro (Batería 2) precargado con lo que trae Google. */
+  function googleSignInFlow() {
+    var btn = $("#btn-signin");
+    if (btn.disabled) return;
+    btn.disabled = true;
+    toast(t("signingIn"));
+    Drive.googleSignIn().then(function (profile) {
+      btn.disabled = false;
+      afterGoogleAuth(profile);
+    }).catch(function (err) {
+      btn.disabled = false;
+      var code = String(err && err.message || "");
+      toast(code.indexOf("CANCEL") >= 0 ? t("signInCancelled") : t("signInError"));
+    });
+  }
+  function afterGoogleAuth(profile) {
+    Drive.getMember(profile.email).then(function (m) {
+      if (m && !m.expelled) { ME = m; enterApp(); return; }
+      if (m && m.expelled) { toast(t("genericError")); return; }
+      openRegistration(profile);
+    }).catch(function () { openRegistration(profile); });
+  }
+  function openRegistration(profile) {
+    var first = profile.givenName || "", last = profile.familyName || "";
+    if (!first && profile.name) {
+      var parts = String(profile.name).split(" ");
+      first = parts.shift() || "";
+      last = parts.join(" ");
+    }
+    var suggested = String(profile.email || "").split("@")[0].toLowerCase().replace(/[^a-z0-9_.]/g, "");
+    registerDraft = { photo: profile.picture || null, first: first, last: last,
+                      email: profile.email || "", username: suggested, emailLocked: true };
+    renderRegister();
+  }
+  /* Envuelve una promesa de contenido: si la capa de datos aún no puede
+   * responder (p. ej. la orquestación de Drive pendiente), la vista se
+   * pinta vacía en vez de quedarse muerta. */
+  function soft(p, fallback) { return Promise.resolve(p).then(function (v) { return v; }, function () { return fallback; }); }
   function regError(msg) {
     var e = $("#reg-error");
     if (!e) return;
@@ -153,7 +200,9 @@
       '<div class="field"><label>' + esc(t("firstName")) + '</label><input data-testid="reg-first" autocomplete="given-name" value="' + esc(registerDraft.first || "") + '"></div>' +
       '<div class="field"><label>' + esc(t("lastName")) + '</label><input data-testid="reg-last" autocomplete="family-name" value="' + esc(registerDraft.last || "") + '"></div>' +
       '<div class="field"><label>' + esc(t("birthdate")) + '</label><input type="date" data-testid="reg-birth" value="' + esc(registerDraft.birth || "") + '"></div>' +
-      '<div class="field"><label>' + esc(t("email")) + '</label><input type="email" data-testid="reg-email" autocomplete="email" placeholder="tunombre@gmail.com" value="' + esc(registerDraft.email || "") + '"></div>' +
+      '<div class="field"><label>' + esc(t("email")) + '</label><input type="email" data-testid="reg-email" autocomplete="email" placeholder="tunombre@gmail.com" value="' + esc(registerDraft.email || "") + '"' +
+      (registerDraft.emailLocked ? ' readonly' : "") + '>' +
+      (registerDraft.emailLocked ? '<div class="char-count" style="text-align:left">' + esc(t("emailFromGoogle")) + "</div>" : "") + '</div>' +
       '<div class="field"><label>' + esc(t("username")) + '</label><input data-testid="reg-username" placeholder="@usuario" value="' + esc(registerDraft.username || "") + '">' +
       '<div class="char-count" style="text-align:left">' + esc(t("usernameHint")) + "</div></div>" +
       '<div class="field"><label>' + esc(t("profilePhoto")) + "</label>" +
@@ -185,7 +234,7 @@
       var code = String(err && err.message || "");
       var map = { USERNAME_TAKEN: "usernameTaken", USERNAME_INVALID: "usernameInvalid",
                   EMAIL_TAKEN: "emailTaken", PHOTO_REQUIRED: "photoRequired", REQUIRED_FIELDS: "requiredFields" };
-      regError(t(map[code] || "requiredFields"));
+      regError(t(map[code] || "genericError"));
     });
   }
 
@@ -203,7 +252,7 @@
     $("#app-demo-badge").innerHTML = window.JS_IS_DEMO ? '<span class="badge-demo">' + esc(t("demoBadge")) + "</span>" : "";
   }
   function refreshDirectory() {
-    return Promise.all([Drive.getDirectory(ME.email), Drive.getFriends(ME.email)]).then(function (res) {
+    return Promise.all([soft(Drive.getDirectory(ME.email), []), soft(Drive.getFriends(ME.email), [])]).then(function (res) {
       res[0].forEach(function (m) { DIR[m.email] = m; });
       DIR[ME.email] = ME;
       MY_FRIENDS = {};
@@ -343,7 +392,7 @@
   var lastStoryGroups = [];
   function renderFeed() {
     LAST_VIEW = renderFeed;
-    Promise.all([Drive.getFeed(ME.email), Drive.getStories(ME.email)]).then(function (res) {
+    Promise.all([soft(Drive.getFeed(ME.email), []), soft(Drive.getStories(ME.email), [])]).then(function (res) {
       var posts = res[0];
       lastStoryGroups = res[1];
       /* Feed cronológico (nº 7/51): abre siempre en lo más reciente. */
@@ -356,7 +405,7 @@
   /* ---------------- publicar ---------------- */
   function renderPublish() {
     LAST_VIEW = renderPublish;
-    Drive.getAlbums(ME.email, ME.email).then(function (albums) {
+    soft(Drive.getAlbums(ME.email, ME.email), []).then(function (albums) {
       albums = albums || [];
       var albumBtns = albums.map(function (a) {
         return '<button class="chip' + (publishDraft.albumId === a.id ? " on" : "") +
@@ -416,7 +465,7 @@
   /* Buscador (Batería 2 nº 37): por nombre, por @usuario y por correo
    * EXACTO (un fragmento de correo no encuentra a nadie). */
   function directoryList(filter) {
-    return Drive.getDirectory(ME.email).then(function (list) {
+    return soft(Drive.getDirectory(ME.email), []).then(function (list) {
       list.forEach(function (m) { DIR[m.email] = m; });
       if (filter && filter.trim()) {
         var q = filter.trim().toLowerCase();
@@ -432,7 +481,7 @@
   }
   function renderFriends() {
     LAST_VIEW = renderFriends;
-    Promise.all([Drive.getIncomingRequests(ME.email), Drive.getFriends(ME.email), directoryList("")])
+    Promise.all([soft(Drive.getIncomingRequests(ME.email), []), soft(Drive.getFriends(ME.email), []), directoryList("")])
       .then(function (res) {
         var reqs = res[0], friends = res[1], dir = res[2];
         var html = '<h2 class="sec">' + esc(t("incomingRequests")) + "</h2>";
@@ -480,7 +529,7 @@
   /* ---------------- mensajes ---------------- */
   function renderMessages() {
     LAST_VIEW = renderMessages;
-    Promise.all([Drive.getConversations(ME.email), Drive.getFriends(ME.email), Drive.getMember(ADMIN)]).then(function (res) {
+    Promise.all([soft(Drive.getConversations(ME.email), []), soft(Drive.getFriends(ME.email), []), soft(Drive.getMember(ADMIN), null)]).then(function (res) {
       var convs = res[0], friends = res[1], admin = res[2];
       var html = '<h2 class="sec">' + esc(t("conversations")) + "</h2>";
       /* Canal directo al admin (nº 46): cualquiera puede escribirle
@@ -509,7 +558,7 @@
     LAST_VIEW = function () { renderChat(other, false); };
     if (freshNav !== false) NAV.push(function () { showTab("messages"); });
     var m = memberOf(other);
-    Drive.getMessages(ME.email, other).then(function (msgs) {
+    soft(Drive.getMessages(ME.email, other), []).then(function (msgs) {
       $("#content").innerHTML = '<button class="back-btn" data-action="back">← ' + esc(t("back")) + "</button>" +
         '<div class="person" style="margin-bottom:14px"><img src="' + m.photo + '" alt=""><div class="sp"><div class="nm">' + esc(m.name) + "</div></div></div>" +
         '<div id="chat-msgs">' + msgs.map(function (x) {
@@ -553,9 +602,9 @@
     if (email === ME.email) { renderMyProfile(true); return; }
     LAST_VIEW = function () { renderProfile(email, false); };
     if (freshNav !== false) NAV.push(function () { showTab(TAB); });
-    Promise.all([Drive.getMember(email), directoryList(""), Drive.getWall(ME.email, email),
-                 Drive.getAlbums(ME.email, email), Drive.getProfileFriends(ME.email, email),
-                 Drive.getIncomingRequests(ME.email)])
+    Promise.all([soft(Drive.getMember(email), null), directoryList(""), soft(Drive.getWall(ME.email, email), null),
+                 soft(Drive.getAlbums(ME.email, email), null), soft(Drive.getProfileFriends(ME.email, email), null),
+                 soft(Drive.getIncomingRequests(ME.email), [])])
       .then(function (res) {
         var m = res[0]; if (!m) { showTab(TAB); return; }
         var dirEntry = DIR[email] || m;
@@ -609,7 +658,7 @@
   function renderMyProfile(fromNav) {
     LAST_VIEW = function () { renderMyProfile(true); };
     if (!fromNav) TAB = "profile";
-    Promise.all([Drive.getWall(ME.email, ME.email), Drive.getAlbums(ME.email, ME.email), Drive.getFriends(ME.email)])
+    Promise.all([soft(Drive.getWall(ME.email, ME.email), []), soft(Drive.getAlbums(ME.email, ME.email), []), soft(Drive.getFriends(ME.email), [])])
       .then(function (res) {
         var wall = res[0] || [], albums = res[1] || [], friends = res[2];
         var html = '<div class="card profile-head" data-testid="my-profile">' +
@@ -662,7 +711,7 @@
   function renderAlbum(owner, albumId, freshNav) {
     LAST_VIEW = function () { renderAlbum(owner, albumId, false); };
     if (freshNav !== false) NAV.push(function () { renderProfile(owner); });
-    Drive.getAlbums(ME.email, owner).then(function (albums) {
+    soft(Drive.getAlbums(ME.email, owner), []).then(function (albums) {
       albums = albums || [];
       var a = albums.filter(function (x) { return x.id === albumId; })[0];
       if (!a) { goBack(); return; }
@@ -700,7 +749,7 @@
   function renderAdmin() {
     LAST_VIEW = renderAdmin;
     if (ME.email !== ADMIN) { showTab("feed"); return; }
-    Promise.all([Drive.adminGetMembers(ME.email), Drive.getAllPosts()]).then(function (res) {
+    Promise.all([soft(Drive.adminGetMembers(ME.email), []), soft(Drive.getAllPosts(), [])]).then(function (res) {
       var members = res[0], posts = res[1];
       var html = '<h2 class="sec">🛡️ ' + esc(t("adminPanel")) + "</h2>" +
         '<h2 class="sec">' + esc(t("members")) + '</h2><div data-testid="admin-members">' +
@@ -759,7 +808,10 @@
       return;
     }
     if (action === "register-open") {
-      if (!window.JS_IS_DEMO) { toast(t("googleReady")); return; }
+      /* Solo existe en el selector de identidades del DEMO. En la app
+       * real el registro se abre solo tras el primer «Entrar con
+       * Google» de un correo sin registro (openRegistration). */
+      if (!window.JS_IS_DEMO) return;
       registerDraft = { photo: null };
       renderRegister();
       return;
@@ -1042,19 +1094,24 @@
   });
   $("#btn-search").addEventListener("click", function () { if (ME) renderSearch(); });
   $("#btn-signin").addEventListener("click", function () {
-    if (window.JS_IS_DEMO) showIdentities();
-    else toast(t("googleReady"));
-  });
-  $("#btn-register-open").addEventListener("click", function () {
-    if (!window.JS_IS_DEMO) { toast(t("googleReady")); return; }
-    registerDraft = { photo: null };
-    renderRegister();
+    if (window.JS_IS_DEMO) { showIdentities(); return; }
+    googleSignInFlow();
   });
 
-  /* ---------------- arranque ---------------- */
+  /* ---------------- arranque ----------------
+   * Sesión persistente (decisión de batería): si hay sesión guardada,
+   * la app entra directa al feed. Si hay cuenta de Google pero falta
+   * el registro de miembro, se abre el registro precargado. */
   applyTheme(currentTheme());
   applyStatic();
   Drive.getSession().then(function (m) {
-    if (m) { ME = m; enterApp(); }
-  });
+    if (m) { ME = m; enterApp(); return null; }
+    return Drive.restoreGoogleSession().then(function () {
+      return Drive.getSession();
+    }).then(function (m2) {
+      if (m2) { ME = m2; enterApp(); return; }
+      var prof = Drive.getGoogleProfile ? Drive.getGoogleProfile() : null;
+      if (prof) openRegistration(prof);
+    });
+  }).catch(function () {});
 })();
