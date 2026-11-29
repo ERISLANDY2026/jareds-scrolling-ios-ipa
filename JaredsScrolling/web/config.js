@@ -17,8 +17,9 @@
  *
  * Ninguna credencial secreta va escrita en el código: el token de
  * acceso de Google se obtiene en tiempo de ejecución tras el inicio de
- * sesión del propio usuario. (El consentimiento OAuth sigue en estado
- * «Testing»: ver CONFIG-GOOGLE.md.)
+ * sesión del propio usuario. (El consentimiento OAuth quedó PUBLICADO
+ * «In production» el 2026-11-29: cualquiera con Gmail puede entrar,
+ * sin lista de prueba; ver CONFIG-GOOGLE.md.)
  */
 window.JS_CONFIG = {
   GOOGLE_CLIENT_ID: "782123277941-b2vi3gh4bbc28cgh0inh51ghk64mp484.apps.googleusercontent.com",
@@ -33,6 +34,23 @@ window.JS_CONFIG = {
    * la consola no lo mostró al crear el cliente — verificar en el
    * primer inicio de sesión real en el iPhone. */
   GOOGLE_IOS_URL_SCHEME_DERIVED: "com.googleusercontent.apps.782123277941-b2vi3gh4bbc28cgh0inh51ghk64mp484",
+  /* Portero (v0.3): aplicación web de Apps Script que corre con la
+   * cuenta del admin y es la vía de registro de los miembros nuevos.
+   * La carpeta raíz es del admin y NO está compartida, y el scope
+   * drive.file no deja ver ni escribir carpetas ajenas: con su propio
+   * token, un miembro nuevo no puede escribir directory/members.json
+   * (fallo real confirmado el 2026-11-29; ver INFORME-ESQUELETO.md
+   * §v0.3). El portero verifica el token de quien llama y escribe en
+   * el Drive del admin con su autoridad.
+   * GATEKEEPER_URL va vacío a propósito: la URL del portero solo
+   * existe tras desplegarlo (paso del dueño, gatekeeper/
+   * INSTRUCCIONES-DESPLIEGUE.md) y la app la resuelve desde
+   * GATEKEEPER_CONFIG_URL — un JSON público en GitHub Pages — y la
+   * cachea 6 horas. Así la URL se activa SIN una nueva versión de la
+   * app. Sin URL resuelta, el adaptador usa la vía directa de Drive
+   * (que sirve al dueño de la carpeta). */
+  GATEKEEPER_URL: "",
+  GATEKEEPER_CONFIG_URL: "https://erislandy2026.github.io/jareds-scrolling-ios-ipa/gatekeeper.json",
   ADMIN_EMAIL: "jacoberis@gmail.com",
   NETWORK_NAME: "Jared's Scrolling"
 };

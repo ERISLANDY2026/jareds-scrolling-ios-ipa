@@ -700,13 +700,29 @@
    *    del admin; la semántica de compartidos entre miembros sigue
    *    pendiente de confirmar con cuentas reales (ver informe).
    * El resto de la orquestación (posts, álbumes, mensajes…) queda como
-   * esqueleto tipado GOOGLE_ADAPTER_PENDING: no se finge backend. */
+   * esqueleto tipado GOOGLE_ADAPTER_PENDING: no se finge backend.
+   *
+   * v0.3 — EL PORTERO: la confirmación llegó el 2026-11-29 con una
+   * cuenta real (jaredgeris@gmail.com): el registro de un miembro
+   * nuevo MUERE porque la carpeta raíz es del admin, no está
+   * compartida, y su token drive.file ni siquiera la ve (la primera
+   * llamada ya devuelve vacío y el alta de «directory» da 404). La
+   * solución es el portero: una aplicación web de Apps Script que
+   * corre con la cuenta del admin (gatekeeper/Code.gs), verifica el
+   * token de Google de quien llama y escribe en el Drive del admin
+   * con su autoridad. registerMember y getMember pasan por el portero
+   * cuando su URL está resuelta (config GATEKEEPER_URL o el JSON
+   * remoto de GATEKEEPER_CONFIG_URL, cacheado 6 h); sin URL, queda la
+   * vía directa de Drive de la v0.2 (sirve al dueño de la carpeta). */
   var LS_G_EMAIL = "js_google_email", LS_G_PROFILE = "js_google_profile", LS_G_AUTH = "js_google_auth";
   function GoogleDriveAdapter(config) {
     this.clientId = config.GOOGLE_CLIENT_ID;
     this.rootId = config.NETWORK_ROOT_FOLDER_ID;
     this.apiBase = "https://www.googleapis.com/drive/v3";
     this.uploadBase = "https://www.googleapis.com/upload/drive/v3";
+    this.gatekeeperConfigUrl = config.GATEKEEPER_CONFIG_URL || null;
+    this._gkUrl = "";
+    this._gkUrlPromise = null;
   }
   /* Token de acceso vigente: el guardado si no caduca; si caducó, se le
    * pide otro a la carcasa (que lo renueva con el refresh token del
@@ -788,6 +804,71 @@
       });
     });
   };
+  /* ==================== el portero (v0.3) ====================
+   * Resolución de la URL del portero: (1) la fijada en config.js
+   * (GATEKEEPER_URL, hoy vacía); (2) la cacheada de una resolución
+   * remota anterior (TTL 6 h, solo valores no vacíos); (3) el JSON
+   * público de GATEKEEPER_CONFIG_URL. Mientras no haya URL, la
+   * resolución devuelve "" y NO se cachea el vacío: cada llamada lo
+   * reintenta, así la URL empieza a funcionar en cuanto el dueño
+   * despliega el portero y se publica en el JSON, sin reinstalar. */
+  GoogleDriveAdapter.prototype._gatekeeperUrl = function () {
+    var bundled = (window.JS_CONFIG && window.JS_CONFIG.GATEKEEPER_URL) || "";
+    if (bundled) return Promise.resolve(bundled);
+    if (this._gkUrl) return Promise.resolve(this._gkUrl);
+    if (this._gkUrlPromise) return this._gkUrlPromise;
+    var self = this;
+    var p = (function () {
+      try {
+        var c = JSON.parse(localStorage.getItem("js_gatekeeper_url") || "null");
+        if (c && c.url && (Date.now() - c.ts) < 6 * 3600e3) { self._gkUrl = c.url; return Promise.resolve(c.url); }
+      } catch (e) {}
+      if (!self.gatekeeperConfigUrl) return Promise.resolve("");
+      var ctrl = ("AbortController" in window) ? new AbortController() : null;
+      var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 5000) : null;
+      return fetch(self.gatekeeperConfigUrl, { cache: "no-store", signal: ctrl ? ctrl.signal : undefined })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (j) {
+          if (timer) clearTimeout(timer);
+          var u = (j && typeof j.gatekeeperUrl === "string") ? j.gatekeeperUrl.trim() : "";
+          if (u) {
+            self._gkUrl = u;
+            try { localStorage.setItem("js_gatekeeper_url", JSON.stringify({ url: u, ts: Date.now() })); } catch (e) {}
+          }
+          return u;
+        })
+        .catch(function () { if (timer) clearTimeout(timer); return ""; });
+    })();
+    this._gkUrlPromise = p.then(function (u) { if (!u) self._gkUrlPromise = null; return u; });
+    return this._gkUrlPromise;
+  };
+  /* Una llamada al portero: POST con el cuerpo JSON como text/plain
+   * (petición «simple», sin preflight CORS: Apps Script no responde
+   * OPTIONS). Lleva el token de acceso de quien llama SOLO para que
+   * el portero verifique su identidad contra tokeninfo de Google.
+   * Resuelve con la respuesta {ok:true,…}; los {ok:false,error} se
+   * convierten en Error(error) con el mismo código que usa la app. */
+  GoogleDriveAdapter.prototype._gatekeeper = function (action, payload) {
+    var self = this;
+    return this._gatekeeperUrl().then(function (url) {
+      if (!url) throw new Error("GATEKEEPER_NOT_CONFIGURED");
+      return self._token().then(function (token) {
+        var body = { action: action, accessToken: token };
+        Object.keys(payload || {}).forEach(function (k) { body[k] = payload[k]; });
+        return fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify(body)
+        }).then(function (r) {
+          if (!r.ok) throw new Error("GATEKEEPER_HTTP_" + r.status);
+          return r.json();
+        }).then(function (res) {
+          if (!res || res.ok !== true) throw new Error((res && res.error) || "GATEKEEPER_ERROR");
+          return res;
+        });
+      });
+    });
+  };
   /* Lecturas reales: localizar un archivo hijo por nombre dentro de una carpeta. */
   GoogleDriveAdapter.prototype._findChild = function (parentId, name) {
     var q = encodeURIComponent("'" + parentId + "' in parents and name = '" + name.replace(/'/g, "\\'") + "' and trashed = false");
@@ -857,7 +938,21 @@
       });
     });
   };
+  /* Consulta de un miembro: con el portero desplegado, la lectura la
+   * hace él (un miembro nuevo no puede leer members.json con su
+   * token: el archivo no es suyo ni está compartido). Si el portero
+   * no está configurado o falla, se cae a la vía directa (que sirve
+   * al dueño de la carpeta). */
   GoogleDriveAdapter.prototype.getMember = function (email) {
+    var self = this;
+    return this._gatekeeperUrl().then(function (url) {
+      if (!url) return self._getMemberDirect(email);
+      return self._gatekeeper("lookup", { email: email }).then(function (res) {
+        return res.member ? JSON.parse(JSON.stringify(res.member)) : null;
+      }).catch(function () { return self._getMemberDirect(email); });
+    });
+  };
+  GoogleDriveAdapter.prototype._getMemberDirect = function (email) {
     var self = this;
     return this._membersFile(false).then(function (r) {
       if (!r.file) return null;
@@ -869,7 +964,11 @@
   };
   /* Registro REAL (Batería 2 nº 1/3/6): mismas validaciones que el mock.
    * El correo llega verificado de la cuenta de Google; el registro se
-   * guarda en directory/members.json y la sesión queda abierta. */
+   * guarda en directory/members.json y la sesión queda abierta.
+   * v0.3: con el portero desplegado, el alta la hace ÉL (verifica el
+   * token, escribe members.json en el Drive del admin y crea la
+   * carpeta del miembro); sin portero, queda la vía directa de la
+   * v0.2, que solo le sirve al dueño de la carpeta raíz. */
   GoogleDriveAdapter.prototype.registerMember = function (data) {
     data = data || {};
     var first = (data.firstName || "").trim(), last = (data.lastName || "").trim();
@@ -880,6 +979,24 @@
     }
     if (!data.photo) return Promise.reject(new Error("PHOTO_REQUIRED"));
     if (!/^[a-z0-9_.]{3,24}$/.test(username)) return Promise.reject(new Error("USERNAME_INVALID"));
+    var self = this;
+    return this._gatekeeperUrl().then(function (url) {
+      if (!url) return self._registerMemberDirect(first, last, email, username, data);
+      return self._gatekeeper("register", { member: {
+        firstName: first, lastName: last, birthdate: data.birthdate,
+        email: email, username: username, photo: data.photo
+      } }).then(function (res) {
+        try { localStorage.setItem(LS_G_EMAIL, email); } catch (e) {}
+        return JSON.parse(JSON.stringify(res.member));
+      });
+    });
+  };
+  /* Vía directa (v0.2): escribe members.json con el token del propio
+   * usuario. Solo funciona si ese usuario es el dueño de la carpeta
+   * raíz (el admin); para cualquier otra cuenta, Drive devuelve la
+   * carpeta como inexistente y el alta muere con DRIVE_HTTP_404 —
+   * el fallo que el portero viene a resolver. */
+  GoogleDriveAdapter.prototype._registerMemberDirect = function (first, last, email, username, data) {
     var self = this;
     return this._membersFile(true).then(function (r) {
       var read = r.file ? self._readJson(r.file.id) : Promise.resolve({});
