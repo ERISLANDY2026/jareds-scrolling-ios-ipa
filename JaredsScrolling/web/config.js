@@ -28,7 +28,7 @@ window.JS_CONFIG = {
   GOOGLE_PROJECT_NUMBER: "782123277941",
   /* Scopes que pide el inicio de sesión (los mismos que usa la
    * carcasa nativa al construir la URL de autorización). */
-  GOOGLE_SCOPES: ["openid", "email", "profile", "https://www.googleapis.com/auth/drive.file"],
+  GOOGLE_SCOPES: ["openid", "email", "profile", "https://www.googleapis.com/auth/drive.file", "https://www.googleapis.com/auth/drive.readonly"],
   /* Esquema de URL iOS para el retorno de Google Sign-In.
    * DERIVADO (client ID invertido, el esquema estándar de Google);
    * la consola no lo mostró al crear el cliente — verificar en el

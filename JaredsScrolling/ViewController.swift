@@ -40,6 +40,15 @@ import LocalAuthentication
 ///                             password, auto} o {ok:false,error:"NONE"}.
 ///   {action:"vaultClearRemembered", requestId} → borra lo recordado.
 ///   {action:"vaultClearAll", requestId}        → borra toda la bóveda.
+///   {action:"openReelEditor", requestId, mode, templateId?,
+///                             soundFilePath?, soundTitle?, locale}
+///                             → editor de reels nativo (v0.8,
+///                             ReelEditor.swift); al cerrar despacha
+///                             {ok:true, videoPath, coverPath, ...} o
+///                             {ok:false, error:"CANCELLED"|"<CODIGO>"}.
+///   {action:"readEditedReel", requestId, path} → {ok:true, base64} del
+///                             archivo editado (video o portada) para
+///                             que la capa web lo suba a Drive.
 /// El medio de las llamadas (v0.6) corre en el propio WebView:
 /// WebRTC + getUserMedia del WKWebView (iOS 14.3+ permite la
 /// captura cuando la app la autoriza; esta carcasa concede el
@@ -73,7 +82,8 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
     private var googleRedirectURI: String { return googleRedirectScheme + ":/oauth2redirect" }
     /// Los mismos scopes que declara web/config.js (GOOGLE_SCOPES).
     private let googleScopes = ["openid", "email", "profile",
-                                "https://www.googleapis.com/auth/drive.file"]
+                                "https://www.googleapis.com/auth/drive.file",
+                                "https://www.googleapis.com/auth/drive.readonly"]
 
     private var authSession: ASWebAuthenticationSession?
     private var pendingVerifier: String?
@@ -217,6 +227,12 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
             if let rid = body["requestId"] as? String {
                 dispatch(requestId: rid, payload: ["ok": true])
             }
+        case "openReelEditor":
+            if let rid = body["requestId"] as? String { openReelEditor(requestId: rid, body: body) }
+        case "readEditedReel":
+            if let rid = body["requestId"] as? String { readEditedReel(requestId: rid, body: body) }
+        case "stashFile":
+            if let rid = body["requestId"] as? String { stashFile(requestId: rid, body: body) }
         default:
             break
         }
@@ -753,6 +769,87 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
             "password": password,
             "auto": auto,
         ])
+    }
+
+    // MARK: - Editor de reels (v0.8, ReelEditor.swift)
+
+    private var reelEditor: ReelEditorViewController?
+
+    /// Presenta el editor a pantalla completa y despacha su resultado
+    /// por el mismo __nativeDispatch que las demás acciones.
+    private func openReelEditor(requestId: String, body: [String: Any]) {
+        guard reelEditor == nil else {
+            dispatch(requestId: requestId, payload: ["ok": false, "error": "EDITOR_BUSY"])
+            return
+        }
+        let editor = ReelEditorViewController()
+        editor.reelMode = (body["mode"] as? String) ?? "create"
+        editor.reelTemplateId = body["templateId"] as? String
+        editor.reelSoundFilePath = body["soundFilePath"] as? String
+        editor.reelSoundTitle = body["soundTitle"] as? String
+        editor.reelLocale = (body["locale"] as? String) ?? "es"
+        editor.modalPresentationStyle = .fullScreen
+        editor.onFinish = { [weak self] result in
+            guard let self = self else { return }
+            self.reelEditor = nil
+            self.dispatch(requestId: requestId, payload: result)
+        }
+        reelEditor = editor
+        present(editor, animated: true)
+    }
+
+    /// La capa web recupera el video/portada editados en base64 (los
+    /// reels están topados a 25 MB, así que es viable). Solo se leen
+    /// archivos dentro del temporal o de Caches de la app.
+    /// v0.8: guarda bytes (base64) que trae la capa web en el
+    /// directorio temporal y devuelve la ruta. Sirve para «usar
+    /// sonido»: la web baja el reel origen de Drive y el editor
+    /// nativo lo recibe como archivo local (soundFilePath). El
+    /// nombre se sanea: sin rutas ni componentes ajenos.
+    private func stashFile(requestId: String, body: [String: Any]) {
+        guard let b64 = body["base64"] as? String, !b64.isEmpty,
+              let data = Data(base64Encoded: b64) else {
+            dispatch(requestId: requestId, payload: ["ok": false, "error": "NO_DATA"])
+            return
+        }
+        let rawName = (body["name"] as? String) ?? "stash.bin"
+        let safeName = rawName.components(separatedBy: CharacterSet(charactersIn: "/\\"))
+            .last?.filter { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_" } ?? "stash.bin"
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("js-stash-" + safeName)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            do {
+                try data.write(to: url, options: .atomic)
+                self.dispatch(requestId: requestId, payload: ["ok": true, "path": url.path])
+            } catch {
+                self.dispatch(requestId: requestId, payload: ["ok": false, "error": "WRITE_FAILED"])
+            }
+        }
+    }
+
+    private func readEditedReel(requestId: String, body: [String: Any]) {
+        guard let path = body["path"] as? String, !path.isEmpty else {
+            dispatch(requestId: requestId, payload: ["ok": false, "error": "NO_PATH"])
+            return
+        }
+        let url = URL(fileURLWithPath: path)
+        let allowed = [FileManager.default.temporaryDirectory,
+                       FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first]
+            .compactMap { $0?.standardizedFileURL.path }
+        let standardized = url.standardizedFileURL.path
+        guard allowed.contains(where: { standardized.hasPrefix($0) }) else {
+            dispatch(requestId: requestId, payload: ["ok": false, "error": "PATH_NOT_ALLOWED"])
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            guard let data = try? Data(contentsOf: url) else {
+                self.dispatch(requestId: requestId, payload: ["ok": false, "error": "READ_FAILED"])
+                return
+            }
+            self.dispatch(requestId: requestId, payload: ["ok": true, "base64": data.base64EncodedString()])
+        }
     }
 
     // MARK: - Keychain (refresh token)

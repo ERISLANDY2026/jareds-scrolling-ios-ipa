@@ -1,4 +1,4 @@
-// Jared's Scrolling — reglas de seguridad de Firestore (v0.7).
+// Jared's Scrolling — reglas de seguridad de Firestore (v0.8).
 //
 // Modelo: el registro de miembros MANDA en el portero/Drive
 // (directory/members.json). Firestore guarda la copia viva: la
@@ -184,6 +184,48 @@ service cloud.firestore {
             && request.resource.data.state == 'ended')
         );
       allow delete: if false;
+    }
+
+    // ---------- reels (v0.8: PÚBLICOS para todos los miembros) ----------
+    // Excepción expresa del dueño al modelo por amistad: cualquier
+    // miembro lee, reacciona y comenta cualquier reel. El video vive
+    // en el Drive de su autor; el documento lleva metadatos y la
+    // referencia al archivo. La autoría nunca cambia en un update.
+    match /reels/{reelId} {
+      allow read: if isMember() && resource.data.deleted == false;
+      allow create: if isMember() && request.resource.data.author == myEmail()
+                    && request.resource.data.deleted == false;
+      allow update: if isMember() && (
+        // El autor (o el admin) toca pie/borrado e interacciones.
+        ((resource.data.author == myEmail() || isAdmin())
+          && request.resource.data.author == resource.data.author
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['caption', 'deleted', 'likes', 'reactions', 'comments']))
+        ||
+        // Likes y reacciones: cualquier miembro.
+        (request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['likes', 'reactions']))
+        ||
+        // Comentario nuevo: cualquier miembro, al final y firmado por él.
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['comments'])
+          && request.resource.data.comments.size() == resource.data.comments.size() + 1
+          && request.resource.data.comments[request.resource.data.comments.size() - 1].author == myEmail())
+      );
+      allow delete: if isAdmin() || (signedIn() && resource.data.author == myEmail());
+    }
+
+    // ---------- álbumes (v0.8: metadatos en Firestore) ----------
+    // Los originales viven en el Drive del dueño (su carpeta
+    // publicada, con ACL por directorio); aquí solo van metadatos y
+    // miniaturas. La privacidad fina (álbum/foto, amigos o red) la
+    // aplica la app sobre estos metadatos, como manda la Batería 2;
+    // el acceso a los archivos lo acota el ACL de Drive.
+    match /albums/{albumId} {
+      allow read: if isMember();
+      allow create: if isMember() && request.resource.data.owner == myEmail();
+      allow update: if isMember() && resource.data.owner == myEmail()
+                    && request.resource.data.owner == resource.data.owner;
+      allow delete: if isAdmin() || (signedIn() && resource.data.owner == myEmail());
     }
 
     // ---------- solicitudes de amistad (v0.7: viven en Firestore) ----------

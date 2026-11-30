@@ -288,6 +288,67 @@
       });
     });
   };
+  /* ================= v0.8: REELS y ÁLBUMES =================
+   * Reels: colección `reels`, PÚBLICA para todos los miembros de la
+   * plataforma (excepción expresa del dueño al modelo por amistad):
+   * el listener trae la colección entera (red pequeña, tope 100).
+   * El video vive en el Drive del autor; el documento lleva solo
+   * metadatos + la referencia al archivo (fileId/owner) + portada
+   * en miniatura. Interacciones (likes/reactions/comments) con la
+   * misma forma y transacción que los posts.
+   * Álbumes: colección `albums` por dueño; los originales viven en
+   * el Drive del dueño y el documento lleva miniaturas + fileIds. */
+  FirestoreTransport.prototype.onReels = function (cb) {
+    var un = this.db.collection("reels").orderBy("ts", "desc").limit(100)
+      .onSnapshot(function (snap) {
+        var out = [];
+        snap.forEach(function (d) { out.push(d.data()); });
+        cb(out);
+      }, function () {});
+    return this._track(un);
+  };
+  FirestoreTransport.prototype.putReel = function (doc) {
+    return this.db.collection("reels").doc(doc.id).set(doc).then(function () { return doc; });
+  };
+  FirestoreTransport.prototype.mutateReel = function (id, fn) {
+    var ref = this.db.collection("reels").doc(id);
+    var email = this.email;
+    return this.db.runTransaction(function (tx) {
+      return tx.get(ref).then(function (snap) {
+        if (!snap.exists) throw new Error("REEL_NOT_FOUND");
+        var next = fn(snap.data(), email);
+        if (!next) throw new Error("MUTATION_ABORTED");
+        tx.set(ref, next);
+        return next;
+      });
+    });
+  };
+  FirestoreTransport.prototype.onAlbums = function (owner, cb) {
+    var un = this.db.collection("albums").where("owner", "==", owner)
+      .onSnapshot(function (snap) {
+        var out = [];
+        snap.forEach(function (d) { out.push(d.data()); });
+        cb(out);
+      }, function () {});
+    return this._track(un);
+  };
+  FirestoreTransport.prototype.putAlbum = function (doc) {
+    if (doc.owner !== this.email) return Promise.reject(new Error("PERMISSION_DENIED"));
+    return this.db.collection("albums").doc(doc.id).set(doc).then(function () { return doc; });
+  };
+  FirestoreTransport.prototype.mutateAlbum = function (id, fn) {
+    var ref = this.db.collection("albums").doc(id);
+    var email = this.email;
+    return this.db.runTransaction(function (tx) {
+      return tx.get(ref).then(function (snap) {
+        if (!snap.exists) throw new Error("ALBUM_NOT_FOUND");
+        var next = fn(snap.data(), email);
+        if (!next) throw new Error("MUTATION_ABORTED");
+        tx.set(ref, next);
+        return next;
+      });
+    });
+  };
   FirestoreTransport.prototype.setPresence = function (email, ts) {
     if (email !== this.email) return Promise.reject(new Error("PERMISSION_DENIED"));
     return this.db.collection("presence").doc(email).set({ ts: ts });

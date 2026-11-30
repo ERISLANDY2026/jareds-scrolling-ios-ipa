@@ -81,6 +81,19 @@ try{document.documentElement.setAttribute("data-theme",localStorage.getItem("js_
   .post-head .del{margin-left:auto;background:none;border:none;color:var(--danger);font-size:16px;}
   .post-text{font-size:15px;line-height:1.45;margin:0 0 10px;white-space:pre-wrap;word-break:break-word;}
   .post-photo{width:100%;border-radius:10px;margin-bottom:10px;}
+  /* v0.8: video en posts, mensajes y reels */
+  .post-video,.reel-media,.msg-video{position:relative;border-radius:10px;overflow:hidden;background:#000;cursor:pointer;margin-bottom:10px;}
+  .post-video img,.reel-media img,.msg-video img{width:100%;height:100%;object-fit:cover;display:block;}
+  .post-video{aspect-ratio:16/10;}
+  .reel-media{aspect-ratio:9/16;max-height:70vh;}
+  .reel-media img{position:absolute;inset:0;}
+  .msg-video{width:210px;max-width:60vw;aspect-ratio:9/14;margin-bottom:4px;}
+  .play-badge{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:54px;height:54px;border-radius:50%;
+    background:rgba(10,10,16,.55);color:#fff;display:flex;align-items:center;justify-content:center;pointer-events:none;}
+  .play-badge svg{width:26px;height:26px;}
+  .post-video-el,.reel-video-el,.msg-video-el{width:100%;border-radius:10px;background:#000;margin-bottom:10px;}
+  .reel-video-el{aspect-ratio:9/16;max-height:70vh;}
+  .msg-video-el{width:230px;max-width:64vw;margin-bottom:4px;}
   .post-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
   .chip{background:var(--surface2);border:1px solid var(--border);color:var(--text);border-radius:999px;
     padding:6px 11px;font-size:13.5px;display:inline-flex;gap:6px;align-items:center;}
@@ -412,6 +425,7 @@ try{document.documentElement.setAttribute("data-theme",localStorage.getItem("js_
 
 <input type="file" id="filePicker" accept="image/*" style="display:none">
 <input type="file" id="audioPicker" accept="audio/*" style="display:none">
+<input type="file" id="videoPicker" accept="video/*" style="display:none">
 <div id="story-viewer"></div>
 <div id="call-overlay"></div>
 <div id="toast"></div>

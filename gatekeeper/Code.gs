@@ -95,7 +95,7 @@
 var ROOT_FOLDER_ID = '11pz1R3I-AMVYgzBDkAltktEgpa6BrmXE';
 var OAUTH_CLIENT_ID = '782123277941-b2vi3gh4bbc28cgh0inh51ghk64mp484.apps.googleusercontent.com';
 var ADMIN_EMAIL = 'jacoberis@gmail.com';
-var GATEKEEPER_VERSION = 5;
+var GATEKEEPER_VERSION = 6;
 var REQUEST_TTL_MS = 30 * 24 * 3600e3;   /* Batería 2 nº 25: caducan a los 30 días */
 var STORY_TTL_MS = 24 * 3600e3;          /* Batería 2 nº 54 */
 var NOTIF_CAP = 100;                     /* avisos guardados por miembro */
@@ -142,7 +142,11 @@ function doPost(e) {
       deleteMyAccount: actionDeleteMyAccount_, updatePrefs: actionUpdatePrefs_,
       adminAnnounce: actionAdminAnnounce_, storyPhoto: actionStoryPhoto_,
       /* v0.7: contraseña de la red */
-      setPassword: actionSetPassword_
+      setPassword: actionSetPassword_,
+      /* v0.8: carpeta publicada propia */
+      setPubFolder: actionSetPubFolder_,
+      /* v0.8: migración al Drive propio */
+      migrationExport: actionMigrationExport_, migrationFile: actionMigrationFile_
     };
     if (!ACTIONS[action]) return jsonOut_({ ok: false, error: 'UNKNOWN_ACTION' });
     var caller = verifyCaller_(payload.accessToken);
@@ -261,6 +265,12 @@ function actionRegister_(payload) {
       record.pwSalt = salt_();
       record.pwHash = pwHash_(record.pwSalt, password);
     }
+    /* v0.8: carpeta publicada propia (opcional al registrarse): la
+     * app crea la carpeta en el Drive DEL MIEMBRO y deja aquí solo
+     * su ID, para que el directorio la localice. */
+    if (typeof md.pubFolderId === 'string' && md.pubFolderId) {
+      record.pubFolderId = md.pubFolderId.slice(0, 128);
+    }
 
     /* Su espacio propio dentro de la red: members/<correo>/ con su
      * profile.json, compartido con el miembro como editor. */
@@ -314,6 +324,7 @@ function publicMember_(rec) {
       { readReceipts: true, ringtone: true })),
     since: rec.since, expelled: !!rec.expelled,
     hasPassword: !!rec.pwHash,
+    pubFolderId: rec.pubFolderId || '',
     isAdmin: rec.email === ADMIN_EMAIL,
     privacy: JSON.parse(JSON.stringify(rec.privacy ||
       { posts: 'friends', albums: 'friends', friendsList: 'friends', requests: 'all', emailVis: 'friends', presenceVis: 'friends' }))
@@ -521,6 +532,9 @@ function actionCreatePost_(payload, caller, members) {
   var data = payload.post || {};
   var text = String(data.text || '');
   var photos = (data.photos || []).filter(Boolean);
+  /* v0.8: el contenido vive en el Drive del miembro — un post con
+   * fotos ya no se archiva aquí (el de solo texto sigue). */
+  if (photos.length) return { ok: false, error: 'USE_OWN_DRIVE' };
   if (text.length > 500) return { ok: false, error: 'TEXT_TOO_LONG' };
   if (photos.length > 4) return { ok: false, error: 'TOO_MANY_PHOTOS' };
   if (!text.trim() && !photos.length) return { ok: false, error: 'EMPTY_POST' };
@@ -654,6 +668,9 @@ function actionAddComment_(payload, caller, members) {
   if (!canComment_(caller, found.author)) return { ok: false, error: 'COMMENT_NOT_ALLOWED' };
   var text = String(payload.text || '').trim();
   if (!text && !payload.photo) return { ok: false, error: 'EMPTY_COMMENT' };
+  /* v0.8: el contenido vive en el Drive del miembro — un comentario
+   * con foto ya no se archiva aquí (el de solo texto sigue). */
+  if (payload.photo) return { ok: false, error: 'USE_OWN_DRIVE' };
   var parentId = null;
   if (payload.parentId) {
     var parent = null;
@@ -731,6 +748,9 @@ function actionSendMessage_(payload, caller, members) {
   if (!text.trim() && !payload.photo && !payload.audio) {
     return { ok: false, error: 'EMPTY_MESSAGE' };
   }
+  /* v0.8: el contenido vive en el Drive del miembro — un mensaje con
+   * foto o audio ya no se archiva aquí (el de solo texto sigue). */
+  if (payload.photo || payload.audio) return { ok: false, error: 'USE_OWN_DRIVE' };
   var folder = memberFolder_(caller, true);
   var msgsRoot = childFolder_(folder, 'messages', true);
   var conv = childFolder_(msgsRoot, to, true);
@@ -905,6 +925,8 @@ function ownAlbum_(caller, payload) {
 }
 
 function actionAddPhotoToAlbum_(payload, caller, members) {
+  /* v0.8: el contenido vive en el Drive del miembro */
+  return { ok: false, error: 'USE_OWN_DRIVE' };
   var entry;
   try { entry = ownAlbum_(caller, payload); } catch (e) { return { ok: false, error: 'ALBUM_NOT_FOUND' }; }
   if (!payload.photo) return { ok: false, error: 'PHOTO_REQUIRED' };
@@ -961,6 +983,8 @@ function actionSetPhotoPrivacy_(payload, caller, members) {
 /* ============================ historias ============================ */
 
 function actionAddStory_(payload, caller, members) {
+  /* v0.8: el contenido vive en el Drive del miembro */
+  return { ok: false, error: 'USE_OWN_DRIVE' };
   if (!payload.photo) return { ok: false, error: 'PHOTO_REQUIRED' };
   var folder = memberFolder_(caller, true);
   var storiesRoot = childFolder_(folder, 'stories', true);
@@ -1094,6 +1118,10 @@ function actionNotifyMail_(payload, caller, members) {
  * autor, sus amigos, el admin, o cualquier miembro si el autor
  * tiene los posts en «Toda la red». */
 function actionPostPhoto_(payload, caller, members) {
+  /* v0.8: el contenido vive en el Drive del miembro — el original
+   * ya no está en el Drive del admin; la app lo lee de la carpeta
+   * publicada de su autor (pubFolderId del directorio). */
+  return { ok: false, error: 'USE_OWN_DRIVE' };
   var postId = String(payload.postId || '');
   var index = Number(payload.index || 0);
   var found = findPost_(caller, postId, members);
@@ -1355,6 +1383,10 @@ function actionAdminAnnounce_(payload, caller, members) {
  * sigue en Drive, en el espacio de su autor. Mismo público que la
  * acción stories: el autor, sus amigos o el admin. */
 function actionStoryPhoto_(payload, caller, members) {
+  /* v0.8: el contenido vive en el Drive del miembro — el original
+   * ya no está en el Drive del admin; la app lo lee de la carpeta
+   * publicada de su autor (pubFolderId del directorio). */
+  return { ok: false, error: 'USE_OWN_DRIVE' };
   var storyId = String(payload.storyId || '');
   if (!storyId) return { ok: false, error: 'REQUIRED_FIELDS' };
   var authors = {};
@@ -1728,4 +1760,109 @@ function actionResetCredentials_(payload) {
   } finally {
     lock.releaseLock();
   }
+}
+
+/* ============================ v0.8: datos en el Drive de cada miembro ============================
+ * Modelo nuevo (REQUISITOS-V0.8-DATOS.md): cada miembro guarda SU
+ * contenido (posts y fotos, álbumes, historias, originales) en una
+ * carpeta de SU PROPIO Google Drive, creada por la app al
+ * registrarse y compartida SOLO con los correos de los miembros
+ * (nunca «cualquiera con el enlace»). El portero ya no recibe ni
+ * guarda archivos nuevos de los miembros: las acciones de subida
+ * responden USE_OWN_DRIVE (guardas en cada una). Al portero le
+ * quedan el registro y el directorio, los hash de contraseñas, los
+ * tokens de LiveKit y los avisos/admin.
+ *
+ * Del modelo nuevo, al portero le tocan tres piezas:
+ *  - pubFolderId: el ID de la carpeta publicada del miembro vive en
+ *    su registro (lo fija el registro con md.pubFolderId, o la
+ *    acción setPubFolder después) y publicMember_ lo expone porque
+ *    el directorio lo necesita para localizarla. Es un ID de
+ *    carpeta, no un secreto.
+ *  - migrationExport / migrationFile: la migración de los miembros
+ *    actuales. La app COPIA el contenido legado de cada miembro
+ *    desde su carpeta en la raíz del admin a su carpeta propia;
+ *    estas dos acciones solo sirven archivos de la carpeta del
+ *    PROPIO llamante, jamás de otro miembro. Nada se borra aquí:
+ *    lo viejo solo se limpia tras verificar la copia.
+ */
+
+/* Fijar o cambiar el ID de mi carpeta publicada (acción con token,
+ * tabla ACTIONS). Persiste como las demás acciones mutantes de
+ * perfil: syncRecord_ (writeMembers_ + profile.json). */
+function actionSetPubFolder_(payload, caller, members) {
+  var pubFolderId = String(payload.pubFolderId || '').trim().slice(0, 128);
+  if (!pubFolderId) return { ok: false, error: 'PUBFOLDER_REQUIRED' };
+  var rec = members[caller];
+  rec.pubFolderId = pubFolderId;
+  syncRecord_(members, caller);
+  return { ok: true, member: publicMember_(rec) };
+}
+
+/* Recorrido recursivo de una carpeta: acumula en `out` los datos
+ * {id, name, mime, size} de cada archivo, hasta el tope dado. */
+function collectFiles_(folder, out, cap, prefix) {
+  var fit = folder.getFiles();
+  while (fit.hasNext() && out.length < cap) {
+    var f = fit.next();
+    out.push({ id: f.getId(), name: f.getName(),
+               mime: f.getMimeType(), size: f.getSize(),
+               path: (prefix || '') + f.getName() });
+  }
+  var dit = folder.getFolders();
+  while (dit.hasNext() && out.length < cap) {
+    var sub = dit.next();
+    collectFiles_(sub, out, cap, (prefix || '') + sub.getName() + '/');
+  }
+}
+
+/* Lista los archivos LEGADOS del llamante: todo lo que el portero
+ * guarda de él en su carpeta de miembro en la raíz del admin,
+ * incluidas las subcarpetas (posts/, albums/, stories/, messages/
+ * y el propio profile.json), con un tope de 500 archivos. Solo la
+ * carpeta del PROPIO llamante: la de ningún otro miembro se toca. */
+function actionMigrationExport_(payload, caller, members) {
+  var folder = memberFolder_(caller, false);
+  if (!folder) return { ok: true, files: [] };
+  var files = [];
+  collectFiles_(folder, files, 500);
+  return { ok: true, files: files };
+}
+
+/* ¿Está `file` dentro de la carpeta `folderId` o de una de sus
+ * subcarpetas? Sube por la cadena de padres (tope de profundidad
+ * 20). File y Folder comparten getParents() en Apps Script. */
+function isInsideFolder_(file, folderId, depth) {
+  if (depth > 20) return false;
+  var parents = file.getParents();
+  while (parents.hasNext()) {
+    var p = parents.next();
+    if (p.getId() === folderId) return true;
+    if (isInsideFolder_(p, folderId, depth + 1)) return true;
+  }
+  return false;
+}
+
+/* Trae UN archivo legado del llamante, en base64, para que la app
+ * lo copie a su Drive propio. El archivo tiene que estar dentro de
+ * la carpeta del PROPIO llamante (o de una subcarpeta suya): si no,
+ * FORBIDDEN (también si el ID no existe: no se confirma ni se niega
+ * nada de carpetas ajenas). Tope de 20 MB por archivo. */
+function actionMigrationFile_(payload, caller, members) {
+  var fileId = String(payload.fileId || '');
+  if (!fileId) return { ok: false, error: 'REQUIRED_FIELDS' };
+  var folder = memberFolder_(caller, false);
+  if (!folder) return { ok: false, error: 'FORBIDDEN' };
+  var file = null;
+  try { file = DriveApp.getFileById(fileId); } catch (e) { file = null; }
+  if (!file) return { ok: false, error: 'FORBIDDEN' };
+  if (!isInsideFolder_(file, folder.getId(), 0)) {
+    return { ok: false, error: 'FORBIDDEN' };
+  }
+  if (file.getSize() > 20 * 1024 * 1024) {
+    return { ok: false, error: 'FILE_TOO_BIG' };
+  }
+  return { ok: true, file: { id: file.getId(), name: file.getName(),
+    mime: file.getMimeType(), size: file.getSize(),
+    b64: Utilities.base64Encode(file.getBlob().getBytes()) } };
 }

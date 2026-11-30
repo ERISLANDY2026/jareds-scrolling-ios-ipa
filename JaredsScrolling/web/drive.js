@@ -659,6 +659,17 @@
     var post = { id: uid("post"), author: me, text: text, photos: photos,
                  location: (data.location || "").trim() || null,
                  ts: Date.now(), likes: [], reactions: {}, comments: [], deleted: false, edited: false };
+    /* v0.8 (demo): los medios se «registran» en el Drive simulado
+     * del autor y el post lleva las referencias, como en real. */
+    var media = photos.map(function (src) {
+      return { kind: "photo", fileId: this._mockRegisterFile(me, "posts", src), owner: me };
+    }.bind(this));
+    if (data.video) {
+      media.push({ kind: "video", fileId: this._mockRegisterFile(me, "posts", data.video.dataUri || ""), owner: me, duration: data.video.duration || 0 });
+      post.video = { duration: data.video.duration || 0, poster: data.video.poster || null };
+      post.videoPoster = data.video.poster || null;
+    }
+    if (media.length) post.media = media;
     this.state.posts.push(post);
     var self = this;
     this._friendsOf(me).forEach(function (f) {
@@ -790,6 +801,14 @@
     var msg = { id: uid("m"), from: me, to: to, text: text || "", ts: Date.now(),
                 photo: opts.photo || null, audio: opts.audio || null,
                 call: opts.call || null, seen: false };
+    /* v0.8 (demo): el adjunto vive en Mensajes/<destinatario> del
+     * Drive simulado del remitente; el mensaje lleva la referencia. */
+    if (opts.video) {
+      msg.media = { kind: "video", fileId: this._mockRegisterFile(me, "msg", opts.video.dataUri || "", to), owner: me, duration: opts.video.duration || 0 };
+      msg.photo = opts.video.poster || null;
+    } else if (opts.photo) {
+      msg.media = { kind: "photo", fileId: this._mockRegisterFile(me, "msg", opts.photo, to), owner: me };
+    }
     this.state.messages.push(msg);
     if (!opts.call) this._notify(to, { type: "message", from: me, text: (text || "").slice(0, 80) });
     this._save();
@@ -975,6 +994,141 @@
    * ajuste no deja verlo), llamadas con un «amigo» que auto-acepta
    * (sala loopback de calls.js), bloqueo, preferencias, exportar y
    * borrar la propia cuenta. */
+  /* ================= v0.8 (Mock): drives por miembro con ACL =====
+   * Espejo del modelo real para la demo: cada miembro tiene su
+   * «Drive» en el estado, con su carpeta publicada (ACL = correos
+   * del directorio, sincronizada) y sus archivos por carpeta. La
+   * lectura de un archivo ajeno exige estar en su ACL (o ser el
+   * destinatario en Mensajes/); lo de Privado/ no lo lee nadie más. */
+  MockDrive.prototype._mockMe = function () {
+    try { return localStorage.getItem(LS_SESSION); } catch (e) { return null; }
+  };
+  MockDrive.prototype._mockDrive = function (email) {
+    this.state.drives = this.state.drives || {};
+    if (!this.state.drives[email]) {
+      this.state.drives[email] = { pubFolderId: "mockpub-" + email, acl: [], files: {} };
+    }
+    return this.state.drives[email];
+  };
+  MockDrive.prototype.setupMyDrive = function () {
+    var me = this._mockMe();
+    var d = this._mockDrive(me);
+    this.syncPublishedAcl();
+    this._save();
+    return Promise.resolve({ pub: d.pubFolderId, root: "mockroot-" + me, msg: "mockmsg-" + me, priv: "mockpriv-" + me });
+  };
+  MockDrive.prototype.syncPublishedAcl = function () {
+    var me = this._mockMe();
+    if (!me || !this.state.members[me]) return Promise.resolve(false);
+    var d = this._mockDrive(me);
+    d.acl = Object.keys(this.state.members).filter(function (e) {
+      return e !== me && !this.state.members[e].expelled;
+    });
+    this._save();
+    return Promise.resolve(true);
+  };
+  MockDrive.prototype._mockRegisterFile = function (owner, folder, src, peer) {
+    var d = this._mockDrive(owner);
+    var fileId = uid("file");
+    d.files[fileId] = { folder: folder, src: src, peer: peer || null };
+    this._save();
+    return fileId;
+  };
+  MockDrive.prototype.fetchDriveFile = function (owner, fileId) {
+    var me = this._mockMe();
+    var d = this.state.drives && this.state.drives[owner];
+    var f = d && d.files[fileId];
+    if (!f) return Promise.reject(new Error("DRIVE_DENIED"));
+    if (owner === me) return Promise.resolve(f.src);
+    if (f.folder === "priv") return Promise.reject(new Error("DRIVE_DENIED"));
+    if (f.folder === "msg") {
+      return f.peer === me ? Promise.resolve(f.src) : Promise.reject(new Error("DRIVE_DENIED"));
+    }
+    return (d.acl || []).indexOf(me) >= 0
+      ? Promise.resolve(f.src) : Promise.reject(new Error("DRIVE_DENIED"));
+  };
+  MockDrive.prototype.resolveMediaSrc = function (owner, media) {
+    if (!media || !media.fileId) return Promise.resolve(null);
+    return this.fetchDriveFile(owner, media.fileId);
+  };
+  MockDrive.prototype.maybeMigrateV8 = function () { return Promise.resolve(false); };
+  MockDrive.prototype.createReel = function (me, data) {
+    this.state.reels = this.state.reels || [];
+    var fileId = this._mockRegisterFile(me, "reels", data.videoDataUri || "");
+    var coverId = data.coverDataUri ? this._mockRegisterFile(me, "reels", data.coverDataUri) : null;
+    var reel = { id: uid("reel"), author: me, fileId: fileId, coverFileId: coverId,
+                 coverThumb: data.coverDataUri || null, caption: data.caption || "",
+                 ts: Date.now(), duration: data.duration || 0,
+                 sound: data.sound || { kind: "original", title: "" },
+                 templateId: data.templateId || null, subtitles: data.subtitles || [],
+                 likes: [], reactions: {}, comments: [], deleted: false };
+    this.state.reels.unshift(reel);
+    this._save();
+    return Promise.resolve(JSON.parse(JSON.stringify(reel)));
+  };
+  MockDrive.prototype.getReels = function () { return Promise.resolve(this.getReelsCached()); };
+  MockDrive.prototype.getReelsCached = function () {
+    return JSON.parse(JSON.stringify((this.state.reels || []).filter(function (r) { return !r.deleted; })
+      .slice().sort(function (a, b) { return b.ts - a.ts; })));
+  };
+  MockDrive.prototype.mutateReel = function (reelId, fn) {
+    var me = this._mockMe();
+    var reel = (this.state.reels || []).filter(function (r) { return r.id === reelId; })[0];
+    if (!reel) return Promise.reject(new Error("REEL_NOT_FOUND"));
+    var next = fn(JSON.parse(JSON.stringify(reel)), me);
+    if (!next) return Promise.reject(new Error("MUTATION_ABORTED"));
+    var idx = this.state.reels.indexOf(reel);
+    this.state.reels[idx] = next;
+    this._save();
+    return Promise.resolve(JSON.parse(JSON.stringify(next)));
+  };
+  MockDrive.prototype.deleteReel = function (me, reelId) {
+    return this.mutateReel(reelId, function (doc, by) {
+      if (doc.author !== by && by !== window.JS_CONFIG.ADMIN_EMAIL) return null;
+      doc.deleted = true; return doc;
+    }).then(function () { return true; });
+  };
+  MockDrive.prototype.toggleLikeReel = function (me, reelId) {
+    var self = this;
+    return this.mutateReel(reelId, function (doc) {
+      doc.likes = doc.likes || [];
+      var i = doc.likes.indexOf(me);
+      if (i < 0) doc.likes.push(me); else doc.likes.splice(i, 1);
+      return doc;
+    }).then(function (doc) {
+      if (doc.author !== me && doc.likes.indexOf(me) >= 0) self._notify(doc.author, { type: "like", from: me, postId: reelId });
+      return doc;
+    });
+  };
+  MockDrive.prototype.toggleReactionReel = function (me, reelId, emoji) {
+    var self = this;
+    return this.mutateReel(reelId, function (doc) {
+      doc.reactions = doc.reactions || {};
+      doc.reactions[emoji] = doc.reactions[emoji] || [];
+      var i = doc.reactions[emoji].indexOf(me);
+      if (i < 0) doc.reactions[emoji].push(me); else doc.reactions[emoji].splice(i, 1);
+      if (!doc.reactions[emoji].length) delete doc.reactions[emoji];
+      return doc;
+    }).then(function (doc) {
+      if (doc.author !== me && (doc.reactions[emoji] || []).indexOf(me) >= 0) {
+        self._notify(doc.author, { type: "reaction", from: me, postId: reelId, text: emoji });
+      }
+      return doc;
+    });
+  };
+  MockDrive.prototype.addReelComment = function (me, reelId, text) {
+    var self = this;
+    var comment = { id: uid("c"), author: me, text: (text || "").trim(), ts: Date.now() };
+    if (!comment.text) return Promise.reject(new Error("EMPTY_COMMENT"));
+    return this.mutateReel(reelId, function (doc) {
+      doc.comments = doc.comments || [];
+      doc.comments.push(comment);
+      return doc;
+    }).then(function (doc) {
+      if (doc.author !== me) self._notify(doc.author, { type: "comment", from: me, postId: reelId, text: comment.text.slice(0, 80) });
+      return doc;
+    });
+  };
   MockDrive.prototype.startRealtime = function () { return Promise.resolve(false); };
   MockDrive.prototype.realtimeActive = function () { return false; };
   MockDrive.prototype.getPendingMessages = function () { return []; };
@@ -1955,30 +2109,58 @@
                  location: data.location || null, ts: Date.now(),
                  photos: photos.slice(), photoCount: photos.length,
                  likes: [], reactions: {}, comments: [], edited: false, deleted: false };
-    var archive = this._gatekeeper("createPost", { post: {
-      id: post.id, text: post.text, location: post.location || "", photos: photos
-    } }).then(function (res) { return res.post; });
-    if (this._rt) {
-      archive.catch(function () { /* la custodia puede fallar sin tumbar el post vivo */ });
-      Promise.all(photos.map(function (src) { return self._makeThumb(src); }))
-        .then(function (thumbs) {
-          return self._rt.transport.putPost({
-            id: post.id, author: me, text: post.text || "",
-            location: post.location || null, ts: post.ts,
-            thumbs: thumbs, photoCount: photos.length,
-            likes: [], reactions: {}, comments: [],
-            edited: false, deleted: false
-          });
-        }).then(function () {
-          (self._friendsCache || []).forEach(function (f) {
-            self._rtNotify(f, { type: "friend_post", from: me, postId: post.id });
-          });
-          self._emit({ kind: "postEcho", id: post.id, status: "confirmed" });
-        }).catch(function () {
-          self._emit({ kind: "postEcho", id: post.id, status: "failed" });
+    if (data.video) post.video = { duration: data.video.duration || 0, poster: data.video.poster || null };
+    /* v0.8: los ORIGINALES suben a MI Publicado/posts (mi Drive,
+     * mi cuota) y el documento de Firestore lleva las referencias
+     * (media[].fileId). El portero ya no recibe archivos. */
+    var work = this._myFolders().then(function (ids) {
+      var media = [];
+      var chain = Promise.resolve();
+      photos.forEach(function (src, i) {
+        chain = chain.then(function () {
+          return self._uploadDataUri(ids.posts, post.id + "-" + i + ".jpg", src)
+            .then(function (up) { media.push({ kind: "photo", fileId: up.id, owner: me }); });
         });
+      });
+      if (data.video) {
+        chain = chain.then(function () {
+          var blob = data.video.blob || self._dataUriToBlob(data.video.dataUri || "");
+          return self._uploadBlob(ids.posts, post.id + "-video.mp4", blob)
+            .then(function (up) {
+              media.push({ kind: "video", fileId: up.id, owner: me, duration: data.video.duration || 0 });
+            });
+        });
+      }
+      return chain.then(function () { return media; });
+    });
+    if (this._rt) {
+      work.then(function (media) {
+        return Promise.all(photos.map(function (src) { return self._makeThumb(src); }))
+          .then(function (thumbs) {
+            var posterJob = (data.video && data.video.poster)
+              ? self._makeThumb(data.video.poster).catch(function () { return null; })
+              : Promise.resolve(null);
+            return posterJob.then(function (poster) {
+              return self._rt.transport.putPost({
+                id: post.id, author: me, text: post.text || "",
+                location: post.location || null, ts: post.ts,
+                thumbs: thumbs, photoCount: photos.length,
+                media: media, videoPoster: poster,
+                likes: [], reactions: {}, comments: [],
+                edited: false, deleted: false
+              });
+            });
+          });
+      }).then(function () {
+        (self._friendsCache || []).forEach(function (f) {
+          self._rtNotify(f, { type: "friend_post", from: me, postId: post.id });
+        });
+        self._emit({ kind: "postEcho", id: post.id, status: "confirmed" });
+      }).catch(function () {
+        self._emit({ kind: "postEcho", id: post.id, status: "failed" });
+      });
     } else {
-      archive.then(function () {
+      work.then(function () {
         self._emit({ kind: "postEcho", id: post.id, status: "confirmed" });
       }, function () {
         self._emit({ kind: "postEcho", id: post.id, status: "failed" });
@@ -1988,26 +2170,28 @@
   };
   GoogleDriveAdapter.prototype.editPost = function (me, postId, data) {
     var self = this;
-    return this._gatekeeper("editPost", { postId: postId, text: (data && data.text) || "" })
-      .then(function (res) {
-        if (self._rt && self._fsPost(postId)) {
-          self._rt.transport.mutatePost(postId, function (doc) {
-            doc.text = res.post.text; doc.edited = true; return doc;
-          }).catch(function () {});
-        }
-        return res.post;
+    /* v0.8: los posts nuevos viven en Firestore (sin copia en el
+     * portero): se editan ahí. Los legados siguen por el portero. */
+    if (this._rt && this._fsPost(postId)) {
+      return this._rt.transport.mutatePost(postId, function (doc, by) {
+        if (doc.author !== by) return null;
+        doc.text = (data && data.text) || ""; doc.edited = true; return doc;
+      }).then(function (doc) {
+        return { id: doc.id, author: doc.author, text: doc.text, edited: true };
       });
+    }
+    return this._gatekeeper("editPost", { postId: postId, text: (data && data.text) || "" })
+      .then(function (res) { return res.post; });
   };
   GoogleDriveAdapter.prototype.deletePost = function (me, postId) {
     var self = this;
-    return this._gatekeeper("deletePost", { postId: postId }).then(function () {
-      if (self._rt && self._fsPost(postId)) {
-        self._rt.transport.mutatePost(postId, function (doc) {
-          doc.deleted = true; return doc;
-        }).catch(function () {});
-      }
-      return true;
-    });
+    if (this._rt && this._fsPost(postId)) {
+      return this._rt.transport.mutatePost(postId, function (doc, by) {
+        if (doc.author !== by && by !== window.JS_CONFIG.ADMIN_EMAIL) return null;
+        doc.deleted = true; return doc;
+      }).then(function () { return true; });
+    }
+    return this._gatekeeper("deletePost", { postId: postId }).then(function () { return true; });
   };
   /* Feed: con tiempo real activo, la fuente viva es la caché de
    * Firestore (los listeners la mantienen al día) y NO se espera al
@@ -2337,6 +2521,38 @@
                 call: opts.call || null,
                 ts: Date.now(), seen: false,
                 participants: [me, to] };
+    if (opts.photo || opts.video) {
+      /* v0.8: el adjunto vive en MI Mensajes/<destinatario> (solo
+       * él lo lee); el mensaje lleva la miniatura/portada y la
+       * referencia. La subida va primero: sin archivo no hay
+       * adjunto que entregar. */
+      var self2 = this;
+      return this._msgFolderFor(to).then(function (folderId) {
+        var upJob, mediaKind;
+        if (opts.video) {
+          mediaKind = "video";
+          var blob = opts.video.blob || self2._dataUriToBlob(opts.video.dataUri || "");
+          upJob = self2._uploadBlob(folderId, msg.id + "-video.mp4", blob);
+        } else {
+          mediaKind = "photo";
+          upJob = self2._uploadDataUri(folderId, msg.id + ".jpg", opts.photo);
+        }
+        return upJob.then(function (up) {
+          msg.media = { kind: mediaKind, fileId: up.id, owner: me,
+                        duration: opts.video ? (opts.video.duration || 0) : 0 };
+          var thumbSrc = opts.video ? (opts.video.poster || null) : opts.photo;
+          var thumbJob = thumbSrc
+            ? self2._makeThumb(thumbSrc).then(function (th) { msg.photo = th; }).catch(function () {})
+            : Promise.resolve();
+          return thumbJob.then(function () {
+            self2._enqueueMessage(msg);
+            var shown = JSON.parse(JSON.stringify(msg));
+            shown.pending = true;
+            return shown;
+          });
+        });
+      });
+    }
     this._enqueueMessage(msg);
     var shown = JSON.parse(JSON.stringify(msg));
     shown.pending = true;
@@ -2391,6 +2607,13 @@
       .then(function (res) {
         if (res.member) self._memberCache[me] = res.member;
         self._mirrorMember();
+        /* v0.8: el original de mi foto de perfil vive en MI
+         * Publicado/perfil (la miniatura sigue en el directorio). */
+        if (data.photo) {
+          self._myFolders().then(function (ids) {
+            return self._uploadDataUri(ids.perfil, "perfil-" + Date.now() + ".jpg", data.photo);
+          }).catch(function () {});
+        }
         return res.member;
       });
   };
@@ -2405,27 +2628,83 @@
         return res.member;
       });
   };
+  /* v0.8: los álbumes NUEVOS viven en Firestore + mi Drive; los
+   * LEGADOS (del portero) se siguen listando fusionados para que
+   * nadie pierda los suyos (solo lectura: el portero v6 ya no
+   * acepta fotos nuevas). La forma devuelta es la de siempre:
+   * photos: [{src, privacy, idx, fileId?}], coverIndex, privacy. */
+  GoogleDriveAdapter.prototype._fsAlbumToApp = function (doc) {
+    return { id: doc.id, owner: doc.owner, name: doc.name || "",
+             privacy: doc.privacy || "friends",
+             coverIndex: (doc.cover == null ? 0 : doc.cover),
+             photos: (doc.photos || []).map(function (p, i) {
+               return { src: p.thumb, privacy: p.privacy || "inherit", idx: i, fileId: p.fileId || null };
+             }),
+             _fs: true };
+  };
   GoogleDriveAdapter.prototype.getAlbums = function (me, owner) {
-    return this._gatekeeper("albums", { email: owner }).then(function (res) {
-      return res.albums === undefined ? null : res.albums;
+    var self = this;
+    var legacy = this._gatekeeper("albums", { email: owner })
+      .then(function (res) { return res.albums || []; })
+      .catch(function () { return []; });
+    if (!this._rt) return legacy;
+    return Promise.all([legacy, this._albumsFor(owner)]).then(function (res) {
+      var byId = {};
+      (res[0] || []).forEach(function (a) { byId[a.id] = a; });
+      (res[1] || []).forEach(function (d) { byId[d.id] = self._fsAlbumToApp(d); });
+      return Object.keys(byId).map(function (k) { return byId[k]; });
     });
   };
   GoogleDriveAdapter.prototype.createAlbum = function (me, name) {
+    if (this._rt) return this.createAlbumFs(me, name).then(function (a) {
+      return { id: a.id, name: a.name, photos: [], privacy: a.privacy, coverIndex: 0, _fs: true };
+    });
     return this._gatekeeper("createAlbum", { name: name }).then(function (res) { return res.album; });
   };
+  GoogleDriveAdapter.prototype._albumIsFs = function (albumId) {
+    var cache = this._albumsCache || {};
+    return Object.keys(cache).some(function (owner) {
+      return (cache[owner] || []).some(function (d) { return d.id === albumId; });
+    });
+  };
   GoogleDriveAdapter.prototype.addPhotoToAlbum = function (me, albumId, photo) {
+    if (this._rt && this._albumIsFs(albumId)) return this.addPhotoToAlbumFs(me, albumId, photo);
+    if (this._rt) {
+      var self = this;
+      return this.addPhotoToAlbumFs(me, albumId, photo).catch(function () {
+        return self._gatekeeper("addPhotoToAlbum", { albumId: albumId, photo: photo })
+          .then(function (res) { return res.count; });
+      });
+    }
     return this._gatekeeper("addPhotoToAlbum", { albumId: albumId, photo: photo })
       .then(function (res) { return res.count; });
   };
   GoogleDriveAdapter.prototype.setAlbumCover = function (me, albumId, index) {
+    if (this._rt && this._albumIsFs(albumId)) {
+      return this.mutateAlbumFs(albumId, function (doc, by) {
+        if (doc.owner !== by) return null; doc.cover = index; return doc;
+      }).then(function () { return true; });
+    }
     return this._gatekeeper("setAlbumCover", { albumId: albumId, index: index })
       .then(function () { return true; });
   };
   GoogleDriveAdapter.prototype.setAlbumPrivacy = function (me, albumId, value) {
+    if (this._rt && this._albumIsFs(albumId)) {
+      return this.mutateAlbumFs(albumId, function (doc, by) {
+        if (doc.owner !== by) return null; doc.privacy = value; return doc;
+      }).then(function () { return true; });
+    }
     return this._gatekeeper("setAlbumPrivacy", { albumId: albumId, value: value })
       .then(function () { return true; });
   };
   GoogleDriveAdapter.prototype.setPhotoPrivacy = function (me, albumId, index, value) {
+    if (this._rt && this._albumIsFs(albumId)) {
+      return this.mutateAlbumFs(albumId, function (doc, by) {
+        if (doc.owner !== by) return null;
+        if (doc.photos && doc.photos[index]) doc.photos[index].privacy = value;
+        return doc;
+      }).then(function () { return true; });
+    }
     return this._gatekeeper("setPhotoPrivacy", { albumId: albumId, index: index, value: value })
       .then(function () { return true; });
   };
@@ -2455,7 +2734,7 @@
       var items = byAuthor[email].slice().sort(function (a, b) { return b.ts - a.ts; });
       return { email: email, latest: items[0].ts,
                items: items.map(function (s) {
-                 return { id: s.id, author: s.author, photo: s.thumb, ts: s.ts, _thumbs: true };
+                 return { id: s.id, author: s.author, photo: s.thumb, ts: s.ts, _thumbs: true, media: s.media || null };
                }) };
     }).sort(function (a, b) { return b.latest - a.latest; });
   };
@@ -2476,20 +2755,28 @@
   GoogleDriveAdapter.prototype.addStory = function (me, photo) {
     var self = this;
     var story = { id: uid("story"), author: me, photo: photo, ts: Date.now() };
-    var archive = this._gatekeeper("addStory", { photo: photo, id: story.id })
-      .then(function (res) { return res.story; });
     if (this._rt) {
-      archive.catch(function () {});
-      this._makeThumb(photo).then(function (thumb) {
-        return self._rt.transport.putStory({ id: story.id, author: me, thumb: thumb, ts: story.ts });
+      /* v0.8: el original sube a MI Publicado/historias y el
+       * documento lleva la referencia; el portero ya no archiva. */
+      this._myFolders().then(function (ids) {
+        return self._uploadDataUri(ids.historias, story.id + ".jpg", photo);
+      }).then(function (up) {
+        story.media = { kind: "photo", fileId: up.id, owner: me };
+        return self._makeThumb(photo);
+      }).then(function (thumb) {
+        return self._rt.transport.putStory({ id: story.id, author: me, thumb: thumb, ts: story.ts,
+                                             media: story.media || null });
       }).catch(function () {});
     }
     return Promise.resolve(story);
   };
-  /* La foto ORIGINAL de una historia pintada con miniatura: se pide
-   * al portero (acción storyPhoto, que la lee del archivo en Drive);
-   * si algo falla, se muestra la miniatura. */
+  /* La foto ORIGINAL de una historia: v0.8 la lee del Drive de su
+   * autor (media.fileId); las legadas, del portero (storyPhoto). */
   GoogleDriveAdapter.prototype.getOriginalStory = function (story) {
+    if (story && story.media && story.media.fileId) {
+      return this.fetchDriveFile(story.author, story.media.fileId)
+        .catch(function () { return story.photo; });
+    }
     if (story && story._thumbs) {
       return this._gatekeeper("storyPhoto", { storyId: story.id })
         .then(function (res) { return res.photo || story.photo; })
@@ -2625,7 +2912,12 @@
                         JSON.stringify(Object.keys(self._membersRt || {}).sort()) ||
                         JSON.stringify(map) !== JSON.stringify(self._membersRt || {});
           self._membersRt = map;
-          if (changed) self._emit({ kind: "directory" });
+          if (changed) {
+            self._emit({ kind: "directory" });
+            /* v0.8: si el directorio cambió (altas/bajas/expulsiones),
+             * mi lista de acceso se resincroniza en segundo plano. */
+            self.syncPublishedAcl().catch(function () {});
+          }
         });
       } catch (e) {}
       try {
@@ -2654,6 +2946,21 @@
       self._refreshRequestsGk(email);
       if (self._legacyTimer) clearInterval(self._legacyTimer);
       self._legacyTimer = setInterval(function () { self._refreshRequestsGk(email); }, 60000);
+      /* v0.8: mi espacio propio — si aún no publiqué mi carpeta,
+       * la creo y la comparto (registro/migración); la lista de
+       * acceso se sincroniza contra el directorio al arrancar, con
+       * cada cambio del directorio y cada 5 min. La migración de
+       * contenido legado corre una sola vez (marca al completar). */
+      var myDoc = (self._membersRt || {})[email] || {};
+      if (myDoc.pubFolderId) self._pubFolderId = myDoc.pubFolderId;
+      if (!self._pubFolderId) {
+        self.setupMyDrive().then(function () { return self.maybeMigrateV8(); }).catch(function () {});
+      } else {
+        self.syncPublishedAcl().catch(function () {});
+        self.maybeMigrateV8().catch(function () {});
+      }
+      if (self._aclTimer) clearInterval(self._aclTimer);
+      self._aclTimer = setInterval(function () { self.syncPublishedAcl().catch(function () {}); }, 300000);
       self.touchPresence(email);
       self._flushOutbox();
       if (self._friendsCache) self._ensureFeedListener();
@@ -2669,6 +2976,7 @@
   GoogleDriveAdapter.prototype._stopRealtime = function () {
     if (this._outboxTimer) { clearTimeout(this._outboxTimer); this._outboxTimer = null; }
     if (this._legacyTimer) { clearInterval(this._legacyTimer); this._legacyTimer = null; }
+    if (this._aclTimer) { clearInterval(this._aclTimer); this._aclTimer = null; }
     this._rt = null;
     this._msgCache = {}; this._msgListeners = {}; this._openConv = null;
     this._convCache = null; this._notifCache = null; this._feedCache = null;
@@ -2700,6 +3008,13 @@
         /* v0.7: el directorio de Firestore enseña si el miembro ya
          * fijó su contraseña (para la migración), jamás el hash. */
         hasPassword: !!m.hasPassword,
+        /* v0.8: el ID de MI carpeta publicada (directorio público
+         * entre miembros: así me localizan) y mi marca de migración. */
+        pubFolderId: m.pubFolderId || self._pubFolderId || "",
+        migratedV8: !!m.migratedV8,
+        /* v0.8: mapa de originales legados (postId → [fileId…] en
+         * MI Publicado/legado/posts/<id>/), tras la migración. */
+        legacyMedia: m.legacyMedia || {},
         blocked: (self._myBlocked || []).slice(),
         notifPrefs: m.notifPrefs || {}, chatPrefs: m.chatPrefs || {}
       }).catch(function () {});
@@ -2803,6 +3118,7 @@
     return { id: doc.id, author: doc.author, text: doc.text || "",
              location: doc.location || null, ts: doc.ts,
              photos: (doc.thumbs || []).slice(), photoCount: doc.photoCount || (doc.thumbs || []).length,
+             media: doc.media || null, videoPoster: doc.videoPoster || null,
              likes: doc.likes || [], reactions: doc.reactions || {},
              comments: doc.comments || [], edited: !!doc.edited, deleted: !!doc.deleted,
              _thumbs: true };
@@ -2932,16 +3248,561 @@
       img.src = dataUri;
     });
   };
-  /* La foto ORIGINAL de un post: si el post se pintó con miniaturas
-   * (Firestore), se pide al portero (acción postPhoto, que la lee de
-   * Drive y exige poder ver el post); si no, la que ya trae el post. */
+  /* La foto ORIGINAL de un post: v0.8 — si el post trae referencia
+   * a un archivo del Drive de su autor (media[].fileId), se lee de
+   * SU carpeta publicada con MI token; los posts legados (sin media)
+   * siguen por el portero (acción postPhoto) hasta que su autor
+   * migre. Si algo falla, la miniatura. */
   GoogleDriveAdapter.prototype.getOriginalPhoto = function (post, idx) {
+    var self = this;
+    var media = post && post.media && post.media[idx];
+    if (media && media.fileId) {
+      return this.fetchDriveFile(post.author, media.fileId)
+        .catch(function () { return (post.photos || [])[idx] || null; });
+    }
     if (post && post._thumbs) {
+      /* v0.8: un post LEGADO (sin media) trae su original del mapa
+       * legacyMedia del AUTOR (su documento de miembro): el archivo
+       * vive en SU Publicado/legado/posts/<id>/. El portero v6 ya no
+       * sirve originales ajenos (USE_OWN_DRIVE). */
+      var authorDoc = (this._memberCache || {})[post.author] || {};
+      var legacyId = authorDoc.legacyMedia && authorDoc.legacyMedia[post.id] &&
+                     authorDoc.legacyMedia[post.id][idx];
+      if (legacyId) {
+        return this.fetchDriveFile(post.author, legacyId)
+          .catch(function () { return (post.photos || [])[idx] || null; });
+      }
       return this._gatekeeper("postPhoto", { postId: post.id, index: idx })
         .then(function (res) { return res.photo || (post.photos || [])[idx] || null; })
         .catch(function () { return (post.photos || [])[idx] || null; });
     }
     return Promise.resolve((post && post.photos || [])[idx] || null);
+  };
+  /* ================= v0.8: MI PROPIO DRIVE =================
+   * Modelo nuevo (orden del dueño): cada miembro guarda SU contenido
+   * en SU Google Drive. Estructura dentro de la carpeta de la app
+   * «Jared's Scrolling» (creada con mi token, scope drive.file):
+   *   Publicado/  — compartido SOLO con los correos del directorio
+   *                 (rol lector; jamás «cualquiera con el enlace»):
+   *                 posts/ albumes/ historias/ reels/ perfil/ legado/
+   *   Mensajes/   — sin compartir en bloque; cada subcarpeta
+   *                 Mensajes/<correo> se comparte SOLO con ese
+   *                 destinatario.
+   *   Privado/    — jamás compartido: borradores y originales sin
+   *                 postear. Nada sin postear entra en Publicado.
+   * La lista de acceso de Publicado se sincroniza contra el
+   * directorio (Firestore) en segundo plano: altas entran, bajas y
+   * expulsados salen, en silencio. Los demás leen mi contenido con
+   * SU token (scope drive.readonly) por el ID de carpeta que el
+   * directorio publica (pubFolderId). */
+  var DRIVE_API = "https://www.googleapis.com/drive/v3";
+  var DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3";
+  GoogleDriveAdapter.prototype._driveApi = function (method, path, opts) {
+    opts = opts || {};
+    var self = this;
+    return this._token().then(function (token) {
+      var headers = { "Authorization": "Bearer " + token };
+      var init = { method: method, headers: headers };
+      if (opts.json !== undefined) {
+        headers["Content-Type"] = "application/json";
+        init.body = JSON.stringify(opts.json);
+      }
+      if (opts.body !== undefined) init.body = opts.body;
+      return fetch(DRIVE_API + path, init).then(function (r) {
+        if (!r.ok) {
+          var err = new Error("DRIVE_HTTP_" + r.status);
+          err.status = r.status;
+          throw err;
+        }
+        if (opts.raw) return r;
+        return r.status === 204 ? {} : r.json();
+      });
+    });
+  };
+  GoogleDriveAdapter.prototype._dataUriToBlob = function (dataUri) {
+    var m = /^data:([^;,]+)?(;base64)?,(.*)$/.exec(dataUri || "");
+    if (!m) return new Blob([dataUri || ""], { type: "application/octet-stream" });
+    var mime = m[1] || "application/octet-stream";
+    if (m[2]) {
+      var bin = atob(m[3]);
+      var arr = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      return new Blob([arr], { type: mime });
+    }
+    return new Blob([decodeURIComponent(m[3])], { type: mime });
+  };
+  GoogleDriveAdapter.prototype._driveList = function (q) {
+    return this._driveApi("GET", "/files?q=" + encodeURIComponent(q) +
+      "&fields=" + encodeURIComponent("files(id,name,mimeType,size)") + "&pageSize=100")
+      .then(function (res) { return res.files || []; });
+  };
+  GoogleDriveAdapter.prototype._findOrCreateFolder = function (name, parentId) {
+    var self = this;
+    var q = "name = '" + name.replace(/'/g, "\\'") + "' and '" + parentId +
+            "' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false";
+    return this._driveList(q).then(function (files) {
+      if (files.length) return files[0].id;
+      return self._driveApi("POST", "/files", { json: {
+        name: name, mimeType: "application/vnd.google-apps.folder",
+        parents: [parentId]
+      } }).then(function (f) { return f.id; });
+    });
+  };
+  GoogleDriveAdapter.prototype._myFolders = function () {
+    if (this._foldersP) return this._foldersP;
+    var self = this;
+    var me = this._me;
+    var stored = null;
+    try { stored = JSON.parse(localStorage.getItem("js_v08_folders_" + me) || "null"); } catch (e) {}
+    var build = function () {
+      return self._findOrCreateFolder("Jared's Scrolling", "root").then(function (root) {
+        return Promise.all([
+          self._findOrCreateFolder("Publicado", root),
+          self._findOrCreateFolder("Mensajes", root),
+          self._findOrCreateFolder("Privado", root)
+        ]).then(function (tops) {
+          var pub = tops[0];
+          return Promise.all([
+            self._findOrCreateFolder("posts", pub),
+            self._findOrCreateFolder("albumes", pub),
+            self._findOrCreateFolder("historias", pub),
+            self._findOrCreateFolder("reels", pub),
+            self._findOrCreateFolder("perfil", pub),
+            self._findOrCreateFolder("legado", pub)
+          ]).then(function (subs) {
+            var ids = { root: root, pub: pub, msg: tops[1], priv: tops[2],
+                        posts: subs[0], albumes: subs[1], historias: subs[2],
+                        reels: subs[3], perfil: subs[4], legado: subs[5] };
+            self._folderIds = ids;
+            self._pubFolderId = pub;
+            try { localStorage.setItem("js_v08_folders_" + me, JSON.stringify(ids)); } catch (e) {}
+            return ids;
+          });
+        });
+      });
+    };
+    /* Si ya los creé una vez, verifico que la carpeta publicada
+     * sigue existiendo (pudo borrarse); si no, reconstruyo. */
+    this._foldersP = (stored && stored.pub)
+      ? this._driveApi("GET", "/files/" + stored.pub + "?fields=id,trashed")
+          .then(function (f) {
+            if (f && !f.trashed) { self._folderIds = stored; self._pubFolderId = stored.pub; return stored; }
+            return build();
+          }).catch(function () { return build(); })
+      : build();
+    return this._foldersP;
+  };
+  /* Alta de mi espacio: carpetas + publicar mi pubFolderId en el
+   * directorio (portero y espejo de Firestore) + primera sync de ACL. */
+  GoogleDriveAdapter.prototype.setupMyDrive = function () {
+    var self = this;
+    return this._myFolders().then(function (ids) {
+      var jobs = [];
+      jobs.push(self._gatekeeper("setPubFolder", { pubFolderId: ids.pub }).catch(function () {}));
+      if (self._rt && self._rt.transport && self._rt.transport.updateMyMember) {
+        jobs.push(self._rt.transport.updateMyMember({ pubFolderId: ids.pub }).catch(function () {}));
+      }
+      return Promise.all(jobs).then(function () {
+        return self.syncPublishedAcl(true).then(function () { return ids; });
+      });
+    });
+  };
+  GoogleDriveAdapter.prototype._directoryEmails = function () {
+    var out = [];
+    var map = this._membersRt || {};
+    var me = this._me;
+    Object.keys(map).forEach(function (email) {
+      var m = map[email];
+      if (email !== me && m && !m.expelled) out.push(email);
+    });
+    return out;
+  };
+  /* Sincronización de la lista de acceso de mi carpeta publicada
+   * contra el directorio: entran los miembros actuales, salen los
+   * que ya no están (bajas y EXPULSADOS). En silencio, en segundo
+   * plano, con el consentimiento único del registro. Jamás se crea
+   * un permiso «anyone»: solo usuarios concretos con rol lector. */
+  GoogleDriveAdapter.prototype.syncPublishedAcl = function (force) {
+    var self = this;
+    var now = Date.now();
+    if (this._aclSyncing) return this._aclSyncing;
+    if (!force && this._aclAt && now - this._aclAt < 30000) return Promise.resolve(false);
+    this._aclAt = now;
+    var run = this._myFolders().then(function (ids) {
+      return self._driveApi("GET", "/files/" + ids.pub +
+        "/permissions?fields=" + encodeURIComponent("permissions(id,emailAddress,role,type)"))
+        .then(function (res) {
+          var current = res.permissions || [];
+          var wanted = {};
+          self._directoryEmails().forEach(function (e) { wanted[e.toLowerCase()] = e; });
+          var have = {};
+          var jobs = [];
+          current.forEach(function (p) {
+            if (p.role === "owner") return;
+            var em = (p.emailAddress || "").toLowerCase();
+            if (p.type === "anyone" || p.type === "domain") {
+              /* Nunca debió existir: se retira siempre. */
+              jobs.push(self._driveApi("DELETE", "/files/" + ids.pub + "/permissions/" + p.id).catch(function () {}));
+              return;
+            }
+            if (em && wanted[em]) { have[em] = true; return; }
+            /* Ya no es miembro (baja o expulsión): fuera. */
+            jobs.push(self._driveApi("DELETE", "/files/" + ids.pub + "/permissions/" + p.id).catch(function () {}));
+          });
+          Object.keys(wanted).forEach(function (em) {
+            if (have[em]) return;
+            jobs.push(self._driveApi("POST", "/files/" + ids.pub +
+              "/permissions?sendNotificationEmail=false",
+              { json: { type: "user", role: "reader", emailAddress: wanted[em] } }).catch(function () {}));
+          });
+          return Promise.all(jobs).then(function () { return true; });
+        });
+    }).catch(function () { return false; });
+    this._aclSyncing = run.then(function (r) { self._aclSyncing = null; return r; });
+    return this._aclSyncing;
+  };
+  /* Subcarpeta de mensajes con UN destinatario: vive bajo Mensajes/
+   * (fuera del árbol publicado) y se comparte solo con él. */
+  GoogleDriveAdapter.prototype._msgFolderFor = function (peer) {
+    var self = this;
+    this._msgFolders = this._msgFolders || {};
+    if (this._msgFolders[peer]) return this._msgFolders[peer];
+    var p = this._myFolders().then(function (ids) {
+      return self._findOrCreateFolder(peer, ids.msg).then(function (fid) {
+        return self._driveApi("GET", "/files/" + fid +
+          "/permissions?fields=" + encodeURIComponent("permissions(id,emailAddress,role,type)"))
+          .then(function (res) {
+            var has = (res.permissions || []).some(function (x) {
+              return (x.emailAddress || "").toLowerCase() === peer.toLowerCase() && x.role !== "owner";
+            });
+            if (has) return fid;
+            return self._driveApi("POST", "/files/" + fid +
+              "/permissions?sendNotificationEmail=false",
+              { json: { type: "user", role: "reader", emailAddress: peer } })
+              .then(function () { return fid; });
+          }).catch(function () { return fid; });
+      });
+    });
+    this._msgFolders[peer] = p;
+    return p;
+  };
+  GoogleDriveAdapter.prototype._uploadBlob = function (folderId, name, blob) {
+    var self = this;
+    return this._token().then(function (token) {
+      var meta = new Blob([JSON.stringify({ name: name, parents: [folderId] })],
+                          { type: "application/json" });
+      var form = new FormData();
+      form.append("metadata", meta);
+      form.append("file", blob);
+      return fetch(DRIVE_UPLOAD + "/files?uploadType=multipart&fields=id,size,name", {
+        method: "POST",
+        headers: { "Authorization": "Bearer " + token },
+        body: form
+      }).then(function (r) {
+        if (!r.ok) { var e = new Error("DRIVE_UPLOAD_" + r.status); e.status = r.status; throw e; }
+        return r.json();
+      });
+    });
+  };
+  GoogleDriveAdapter.prototype._uploadDataUri = function (folderId, name, dataUri) {
+    return this._uploadBlob(folderId, name, this._dataUriToBlob(dataUri));
+  };
+  /* Leer un archivo del Drive de otro miembro (o el mío) con MI
+   * token: devuelve una URL de objeto lista para <img>/<video>.
+   * Si el dueño no me compartió su carpeta (o me expulsaron y su
+   * app ya sincronizó), Drive responde 403/404 → DRIVE_DENIED. */
+  GoogleDriveAdapter.prototype.fetchDriveFile = function (owner, fileId) {
+    var self = this;
+    this._fileUrlCache = this._fileUrlCache || {};
+    if (this._fileUrlCache[fileId]) return Promise.resolve(this._fileUrlCache[fileId]);
+    return this._driveApi("GET", "/files/" + fileId + "?alt=media", { raw: true })
+      .then(function (r) { return r.blob(); })
+      .then(function (blob) {
+        var url = URL.createObjectURL(blob);
+        self._fileUrlCache[fileId] = url;
+        return url;
+      })
+      .catch(function (e) {
+        var denied = !!e && (e.status === 403 || e.status === 404);
+        var err = new Error(denied ? "DRIVE_DENIED" : "DRIVE_READ_FAILED");
+        err.status = e && e.status;
+        throw err;
+      });
+  };
+  /* Azúcar para las vistas: resuelve la URL reproducible de un
+   * medio (post/mensaje/reel) desde el Drive de su autor. */
+  GoogleDriveAdapter.prototype.resolveMediaSrc = function (owner, media) {
+    if (!media || !media.fileId) return Promise.resolve(null);
+    return this.fetchDriveFile(owner, media.fileId);
+  };
+  /* Migración v0.8 (los 2 miembros actuales): al primer arranque,
+   * la app crea mi carpeta, la comparte según el directorio y COPIA
+   * mi contenido legado desde la raíz del admin (el portero lo
+   * exporta: lista + bytes, solo lo MÍO) a mi Publicado/legado (y a
+   * Publicado/posts enlazando los posts cuyo id venga en el
+   * nombre). Cada archivo se VERIFICA por tamaño tras subirlo.
+   * Nada se borra de la raíz: la limpieza es un paso posterior del
+   * admin, con la copia ya verificada. Sin re-registro ni duplicar:
+   * soy el mismo miembro; si algo falla, se reintenta en el
+   * siguiente arranque (la marca solo se pone al completar). */
+  GoogleDriveAdapter.prototype.maybeMigrateV8 = function () {
+    var self = this;
+    var me = this._me;
+    if (!me) return Promise.resolve(false);
+    var flag = "js_v08_migrated_" + me;
+    try { if (localStorage.getItem(flag)) return Promise.resolve(false); } catch (e) {}
+    return this.setupMyDrive().then(function (ids) {
+      return self._gatekeeper("migrationExport", {}).then(function (res) {
+        var files = (res && res.files) || [];
+        /* v0.8: la copia PRESERVA la ruta (posts/<id>/photo-N.jpg,
+         * albums/<id>/…) en subcarpetas de Publicado/legado, y con
+         * ella se construye el mapa de originales legados
+         * (legacyMedia: postId → [fileId…]) que se publica en MI
+         * documento de miembro: cualquier lector trae el original
+         * de un post legado desde MI carpeta publicada. */
+        var subCache = { "": ids.legado };
+        var legacyMedia = {};
+        var folderForPath = function (path) {
+          var parts = path.split("/").slice(0, -1);
+          var chain = Promise.resolve(ids.legado);
+          var key = "";
+          parts.forEach(function (part) {
+            var myKey = (key ? key + "/" : "") + part;
+            key = myKey;
+            chain = chain.then(function (parentId) {
+              if (subCache[myKey]) return subCache[myKey];
+              return self._findOrCreateFolder(part, parentId).then(function (id) {
+                subCache[myKey] = id;
+                return id;
+              });
+            });
+          });
+          return chain;
+        };
+        var chain = Promise.resolve(0);
+        files.forEach(function (f) {
+          chain = chain.then(function (done) {
+            return self._gatekeeper("migrationFile", { fileId: f.id }).then(function (fr) {
+              if (!fr || !fr.file || !fr.file.b64) return done;
+              var dataUri = "data:" + (fr.file.mime || "application/octet-stream") +
+                            ";base64," + fr.file.b64;
+              var relPath = f.path || fr.file.name || f.name;
+              return folderForPath(relPath).then(function (destId) {
+                return self._uploadDataUri(destId, fr.file.name || f.name, dataUri)
+                  .then(function (up) {
+                    if (Number(up.size) !== Number(f.size)) return done;
+                    var pm = /^posts\/([^/]+)\/photo-(\d+)\.jpg$/.exec(relPath);
+                    if (pm && up.id) {
+                      legacyMedia[pm[1]] = legacyMedia[pm[1]] || [];
+                      legacyMedia[pm[1]][parseInt(pm[2], 10) - 1] = up.id;
+                    }
+                    return done + 1;
+                  });
+              });
+            }).catch(function () { return done; });
+          });
+        });
+        return chain.then(function (verified) {
+          if (verified < files.length) return false; /* reintento al próximo arranque */
+          try { localStorage.setItem(flag, String(Date.now())); } catch (e) {}
+          if (self._rt && self._rt.transport && self._rt.transport.updateMyMember) {
+            var patch = { migratedV8: true };
+            if (Object.keys(legacyMedia).length) patch.legacyMedia = legacyMedia;
+            self._rt.transport.updateMyMember(patch).catch(function () {});
+          }
+          return true;
+        });
+      }).catch(function () { return false; });
+    }).catch(function () { return false; });
+  };
+  /* ================= v0.8: REELS =================
+   * El video vive en MI Publicado/reels; el documento de Firestore
+   * lleva metadatos + fileId + portada en miniatura. Los reels son
+   * PÚBLICOS para todos los miembros (excepción del dueño): el
+   * listener trae la colección entera y las interacciones reusan
+   * las formas de los posts (likes [], reactions {}, comments []). */
+  GoogleDriveAdapter.prototype.createReel = function (me, data) {
+    var self = this;
+    return this._myFolders().then(function (ids) {
+      var videoBlob = data.videoBlob || self._dataUriToBlob(data.videoDataUri || "");
+      return self._uploadBlob(ids.reels, "reel-" + Date.now() + ".mp4", videoBlob)
+        .then(function (up) {
+          var reel = { id: uid("reel"), author: me, fileId: up.id,
+            coverFileId: null, coverThumb: null,
+            caption: data.caption || "", ts: Date.now(),
+            duration: data.duration || 0,
+            sound: data.sound || { kind: "original", title: "" },
+            templateId: data.templateId || null,
+            subtitles: data.subtitles || [],
+            likes: [], reactions: {}, comments: [], deleted: false };
+          var coverJob = data.coverDataUri
+            ? self._uploadDataUri(ids.reels, "cover-" + Date.now() + ".jpg", data.coverDataUri)
+                .then(function (cup) { reel.coverFileId = cup.id; })
+                .catch(function () {})
+            : Promise.resolve();
+          return coverJob.then(function () {
+            var thumbJob = data.coverDataUri
+              ? self._makeThumb(data.coverDataUri).then(function (th) { reel.coverThumb = th; }).catch(function () {})
+              : Promise.resolve();
+            return thumbJob.then(function () {
+              if (self._rt) return self._rt.transport.putReel(reel).then(function () { return reel; });
+              return reel;
+            });
+          });
+        });
+    });
+  };
+  GoogleDriveAdapter.prototype._ensureReelsListener = function () {
+    if (!this._rt || this._reelsDocs !== undefined && this._reelsDocs !== null) return;
+    var self = this;
+    this._reelsDocs = [];
+    try {
+      this._rt.transport.onReels(function (docs) {
+        self._reelsDocs = docs || [];
+        self._emit({ kind: "reels" });
+      });
+    } catch (e) {}
+  };
+  GoogleDriveAdapter.prototype.getReels = function () {
+    this._ensureReelsListener();
+    return Promise.resolve(this.getReelsCached());
+  };
+  GoogleDriveAdapter.prototype.getReelsCached = function () {
+    return (this._reelsDocs || []).filter(function (r) { return !r.deleted; })
+      .slice().sort(function (a, b) { return b.ts - a.ts; });
+  };
+  GoogleDriveAdapter.prototype.mutateReel = function (reelId, fn) {
+    if (!this._rt) return Promise.reject(new Error("NO_RT"));
+    return this._rt.transport.mutateReel(reelId, fn);
+  };
+  GoogleDriveAdapter.prototype.deleteReel = function (me, reelId) {
+    return this.mutateReel(reelId, function (doc, by) {
+      if (doc.author !== by && by !== window.JS_CONFIG.ADMIN_EMAIL) return null;
+      doc.deleted = true;
+      return doc;
+    }).then(function () { return true; });
+  };
+  /* Interacciones de reels (v0.8): las mismas de los posts, pero
+   * abiertas a TODO miembro (los reels son públicos en la red). El
+   * eco local pinta al instante; el transporte confirma. */
+  GoogleDriveAdapter.prototype._reelLocalFlip = function (reelId, flip) {
+    this._reelsDocs = (this._reelsDocs || []).map(function (d) {
+      if (d.id !== reelId) return d;
+      var copy = JSON.parse(JSON.stringify(d));
+      return flip(copy) || copy;
+    });
+    this._emit({ kind: "reels" });
+  };
+  GoogleDriveAdapter.prototype.toggleLikeReel = function (me, reelId) {
+    var self = this;
+    var flip = function (doc) {
+      doc.likes = doc.likes || [];
+      var i = doc.likes.indexOf(me);
+      if (i < 0) doc.likes.push(me); else doc.likes.splice(i, 1);
+      return doc;
+    };
+    this._reelLocalFlip(reelId, flip);
+    if (!this._rt) return Promise.reject(new Error("NO_RT"));
+    return this._rt.transport.mutateReel(reelId, flip).then(function (doc) {
+      if (doc.author !== me && doc.likes.indexOf(me) >= 0) {
+        self._rtNotify(doc.author, { type: "like", from: me, postId: reelId });
+      }
+      return doc;
+    });
+  };
+  GoogleDriveAdapter.prototype.toggleReactionReel = function (me, reelId, emoji) {
+    var self = this;
+    var flip = function (doc) {
+      doc.reactions = doc.reactions || {};
+      doc.reactions[emoji] = doc.reactions[emoji] || [];
+      var i = doc.reactions[emoji].indexOf(me);
+      if (i < 0) doc.reactions[emoji].push(me); else doc.reactions[emoji].splice(i, 1);
+      if (!doc.reactions[emoji].length) delete doc.reactions[emoji];
+      return doc;
+    };
+    this._reelLocalFlip(reelId, flip);
+    if (!this._rt) return Promise.reject(new Error("NO_RT"));
+    return this._rt.transport.mutateReel(reelId, flip).then(function (doc) {
+      if (doc.author !== me && (doc.reactions[emoji] || []).indexOf(me) >= 0) {
+        self._rtNotify(doc.author, { type: "reaction", from: me, postId: reelId, text: emoji });
+      }
+      return doc;
+    });
+  };
+  GoogleDriveAdapter.prototype.addReelComment = function (me, reelId, text) {
+    var self = this;
+    var comment = { id: uid("c"), author: me, text: (text || "").trim(), ts: Date.now() };
+    if (!comment.text) return Promise.reject(new Error("EMPTY_COMMENT"));
+    var push = function (doc) {
+      doc.comments = doc.comments || [];
+      doc.comments.push(comment);
+      return doc;
+    };
+    this._reelLocalFlip(reelId, push);
+    if (!this._rt) return Promise.reject(new Error("NO_RT"));
+    return this._rt.transport.mutateReel(reelId, push).then(function (doc) {
+      if (doc.author !== me) {
+        self._rtNotify(doc.author, { type: "comment", from: me, postId: reelId, text: comment.text.slice(0, 80) });
+      }
+      return doc;
+    });
+  };
+  /* ================= v0.8: ÁLBUMES EN FIRESTORE =================
+   * Los metadatos del álbum viven en Firestore (colección albums);
+   * los originales, en MI Publicado/albumes/<albumId>/. La
+   * privacidad fina (álbum/foto) se aplica en la app sobre los
+   * metadatos, como manda la Batería 2. */
+  GoogleDriveAdapter.prototype._albumsFor = function (owner) {
+    var self = this;
+    this._albumsCache = this._albumsCache || {};
+    this._albumsWaiters = this._albumsWaiters || {};
+    if (!this._rt) return Promise.resolve(null);
+    if (this._albumsCache[owner]) return Promise.resolve(this._albumsCache[owner]);
+    if (this._albumsWaiters[owner]) return this._albumsWaiters[owner];
+    var p = new Promise(function (resolve) {
+      var done = false;
+      try {
+        self._rt.transport.onAlbums(owner, function (docs) {
+          self._albumsCache[owner] = docs || [];
+          self._emit({ kind: "albums", owner: owner });
+          if (!done) { done = true; resolve(self._albumsCache[owner]); }
+        });
+      } catch (e) { resolve(null); }
+      setTimeout(function () { if (!done) { done = true; resolve(self._albumsCache[owner] || null); } }, 4000);
+    });
+    this._albumsWaiters[owner] = p;
+    return p;
+  };
+  GoogleDriveAdapter.prototype.getAlbumsFs = function (me, owner) {
+    return this._albumsFor(owner);
+  };
+  GoogleDriveAdapter.prototype.createAlbumFs = function (me, name) {
+    var album = { id: uid("album"), owner: me, name: name || "",
+                  privacy: "friends", cover: null, photos: [], ts: Date.now() };
+    if (!this._rt) return Promise.reject(new Error("NO_RT"));
+    return this._rt.transport.putAlbum(album).then(function () { return album; });
+  };
+  GoogleDriveAdapter.prototype.addPhotoToAlbumFs = function (me, albumId, photoDataUri) {
+    var self = this;
+    return this._myFolders().then(function (ids) {
+      return self._findOrCreateFolder(albumId, ids.albumes).then(function (folderId) {
+        return self._uploadDataUri(folderId, "foto-" + Date.now() + ".jpg", photoDataUri)
+          .then(function (up) {
+            return self._makeThumb(photoDataUri).then(function (thumb) {
+              return self._rt.transport.mutateAlbum(albumId, function (doc, by) {
+                if (doc.owner !== by) return null;
+                doc.photos = doc.photos || [];
+                doc.photos.push({ fileId: up.id, thumb: thumb, privacy: "inherit", ts: Date.now() });
+                return doc;
+              }).then(function (doc) { return (doc.photos || []).length; });
+            });
+          });
+      });
+    });
+  };
+  GoogleDriveAdapter.prototype.mutateAlbumFs = function (albumId, fn) {
+    if (!this._rt) return Promise.reject(new Error("NO_RT"));
+    return this._rt.transport.mutateAlbum(albumId, fn);
   };
   /* ------------------------- presencia -------------------------
    * BOMBILLO (v0.6, especificación del dueño): verde si está en

@@ -77,6 +77,10 @@
   var CHAT_OPEN = null;   // correo del chat abierto (o null)
   var NOTIF_OPEN = false; // vista de avisos abierta
   var POST_CACHE = {};    // postId -> post (para abrir la foto original)
+  var MSG_MEDIA = {};     // v0.8: msgId -> media (video de un mensaje)
+  var REEL_CACHE = {};    // v0.8: reelId -> reel
+  var OPEN_REEL_COMMENTS = {};
+  var ALBUM_VIEW = null;  // v0.8: álbum en pantalla {owner, album}
   var VOICE_REC = null;   // {other, startedAt, timer} grabando, o null
   var presenceTimer = null;
   /* v0.6 — pase de velocidad, presencia, llamadas y Ajustes:
@@ -156,6 +160,47 @@
     });
   }
   function pickPhoto(cb) { fileCb = cb; $("#filePicker").click(); }
+  /* v0.8: selector de video + sonda (duración y portada). Devuelve
+   * {dataUri, duration, sizeBytes, poster} o rechaza con el código
+   * de tope (VIDEO_TOO_LONG / VIDEO_TOO_BIG) según los topes que el
+   * llamante pase en caps {maxSec, maxBytes}. */
+  var VIDEO_CAPS = { post: { maxSec: 180, maxBytes: 100 * 1024 * 1024 },
+                     msg: { maxSec: 120, maxBytes: 50 * 1024 * 1024 },
+                     reel: { maxSec: 60, maxBytes: 25 * 1024 * 1024 } };
+  var videoCb = null;
+  function pickVideo(caps, cb) { videoCb = { caps: caps, cb: cb }; var p = $("#videoPicker"); if (p) p.click(); }
+  $("#videoPicker").addEventListener("change", function () {
+    var f = this.files && this.files[0];
+    var job = videoCb; videoCb = null; this.value = "";
+    if (!f || !job) return;
+    if (f.size > job.caps.maxBytes) { toast(t("videoTooBig")); return; }
+    var url = URL.createObjectURL(f);
+    var v = document.createElement("video");
+    v.preload = "metadata"; v.muted = true; v.playsInline = true;
+    v.onloadedmetadata = function () {
+      var dur = v.duration || 0;
+      if (dur > job.caps.maxSec + 0.5) { URL.revokeObjectURL(url); toast(t("videoTooLong")); return; }
+      v.currentTime = Math.min(0.6, Math.max(0, dur / 2));
+    };
+    v.onseeked = function () {
+      var poster = null;
+      try {
+        var cv = document.createElement("canvas");
+        cv.width = v.videoWidth || 360; cv.height = v.videoHeight || 640;
+        cv.getContext("2d").drawImage(v, 0, 0, cv.width, cv.height);
+        poster = cv.toDataURL("image/jpeg", 0.7);
+      } catch (e) {}
+      var rd = new FileReader();
+      rd.onload = function () {
+        URL.revokeObjectURL(url);
+        job.cb({ dataUri: rd.result, duration: Math.round(dur0(v)), sizeBytes: f.size, poster: poster });
+      };
+      rd.readAsDataURL(f);
+      function dur0(vv) { return vv.duration || 0; }
+    };
+    v.onerror = function () { URL.revokeObjectURL(url); toast(t("videoUnavailable")); };
+    v.src = url;
+  });
   /* Nota de voz: se adjunta un archivo de audio (la grabación dentro
    * de la propia vista web no se promete: en WKWebView no es fiable;
    * el adjunto sí viaja y se reproduce en el chat). */
@@ -656,6 +701,12 @@
       registerDraft = { photo: null };
       $("#register-box").style.display = "none";
       enterApp();
+      /* v0.8: el miembro nuevo crea SU carpeta en SU Drive y la
+       * comparte con el directorio — en segundo plano, con el único
+       * permiso general del registro (nunca se vuelve a pedir). */
+      if (Drive.setupMyDrive) {
+        Drive.setupMyDrive().catch(function () {});
+      }
     }).catch(function (err) {
       var code = String(err && err.message || "");
       var map = { USERNAME_TAKEN: "usernameTaken", USERNAME_INVALID: "usernameInvalid",
@@ -668,7 +719,7 @@
   /* ---------------- entrada a la app ---------------- */
   function buildTabbar() {
     var tabs = [
-      ["feed", "home", t("feed")], ["publish", "plusCircle", t("publish")], ["friends", "users", t("friends")],
+      ["feed", "home", t("feed")], ["reels", "video", t("reels")], ["publish", "plusCircle", t("publish")], ["friends", "users", t("friends")],
       ["messages", "chat", t("messages")], ["profile", "user", t("profile")]
     ];
     if (ME.email === ADMIN) tabs.push(["admin", "shield", t("admin")]);
@@ -750,6 +801,12 @@
       refreshBell();
     } else if (evt.kind === "conversations") {
       if (TAB === "messages" && !CHAT_OPEN && !NAV.length) renderMessages();
+    } else if (evt.kind === "reels") {
+      /* v0.8: los reels se repintan desde la caché si la pestaña
+       * está abierta (sin interrumpir un comentario en curso). */
+      var typingR = document.activeElement && document.activeElement.getAttribute &&
+                    document.activeElement.getAttribute("data-testid") === "reel-comment-input";
+      if (TAB === "reels" && !NAV.length && !typingR) paintReels(Drive.getReelsCached());
     } else if (evt.kind === "feed") {
       /* Repintar el feed desde la caché: no se interrumpe a quien
        * está escribiendo un comentario ni editando un post. */
@@ -780,6 +837,7 @@
     TAB = tab; NAV = []; CHAT_OPEN = null; NOTIF_OPEN = false;
     buildTabbar();
     if (tab === "feed") renderFeed();
+    else if (tab === "reels") renderReels();
     else if (tab === "publish") renderPublish();
     else if (tab === "friends") renderFriends();
     else if (tab === "messages") renderMessages();
@@ -803,6 +861,17 @@
     return '<div class="post-photos">' + photos.map(function (src, i) {
       return '<img data-action="photo-open" data-idx="' + i + '" src="' + src + '" alt="">';
     }).join("") + "</div>";
+  }
+  /* v0.8: el video de un post. Se pinta la portada con el botón de
+   * reproducir; al tocarlo se trae el archivo del Drive del autor
+   * (con MI token) y se reproduce ahí mismo. */
+  function postVideoHtml(p) {
+    var hasVideo = (p.media && p.media.some(function (m) { return m.kind === "video"; })) || p.video;
+    if (!hasVideo) return "";
+    var poster = p.videoPoster || (p.video && p.video.poster) || "";
+    return '<div class="post-video" data-testid="post-video" data-action="post-video-open" data-post-id="' + p.id + '">' +
+      (poster ? '<img src="' + poster + '" alt="">' : "") +
+      '<span class="play-badge">' + icon("video") + "</span></div>";
   }
   /* Visor de foto a pantalla completa con la ORIGINAL. */
   function openPhotoViewer(src) {
@@ -867,7 +936,7 @@
         '<button class="btn ghost small" data-action="post-edit-cancel">' + esc(t("cancel")) + "</button></div>";
     } else {
       bodyHtml = (p.text ? '<p class="post-text">' + richText(p.text) + "</p>" : "") +
-        (p.location ? '<div class="post-loc">' + icon("pin") + " " + esc(p.location) + "</div>" : "") + postPhotosHtml(p);
+        (p.location ? '<div class="post-loc">' + icon("pin") + " " + esc(p.location) + "</div>" : "") + postPhotosHtml(p) + postVideoHtml(p);
     }
     return '<article class="card' + (p.pending ? " post-pending" : "") + '" data-testid="post" data-post-id="' + p.id + '" data-author="' + esc(p.author) + '">' +
       '<div class="post-head"><img class="av" src="' + a.photo + '" alt="" data-action="open-profile" data-email="' + esc(p.author) + '">' +
@@ -885,6 +954,110 @@
       p.likes.length + "</span></button>" + reactionChips +
       '<button class="chip" data-action="comments-toggle">' + icon("comment") + " " + esc(t("comments")) + " (" + p.comments.length + ")</button>" +
       "</div>" + commentsHtml + "</article>";
+  }
+
+  /* ---------------- reels (v0.8) ----------------
+   * Feed vertical de videos cortos. PÚBLICOS para todos los
+   * miembros de la plataforma (excepción expresa del dueño al
+   * modelo por amistad): cualquiera ve, reacciona y comenta. El
+   * video vive en el Drive de su autor; aquí solo viajan los
+   * metadatos (Firestore) y la referencia al archivo. */
+  var REEL_DRAFT = { video: null, caption: "", sound: null, soundPath: null, soundTitle: null, templateId: null };
+  function bridgeCall(action, payload) {
+    if (window.__NativeBridge && window.__NativeBridge.available()) {
+      return window.__NativeBridge.call(action, payload || {});
+    }
+    return Promise.resolve(null);
+  }
+  function renderReels() {
+    LAST_VIEW = renderReels;
+    paintReels(Drive.getReelsCached ? Drive.getReelsCached() : []);
+    if (Drive.getReels) Drive.getReels().then(function (reels) { paintReels(reels); }).catch(function () {});
+  }
+  function paintReels(reels) {
+    if (TAB !== "reels" || NAV.length) return;
+    reels = (reels || []).filter(function (r) { return !r.deleted; });
+    reels.forEach(function (r) { REEL_CACHE[r.id] = r; });
+    var html = '<div style="display:flex;align-items:center;justify-content:space-between">' +
+      '<h2 class="sec">' + esc(t("reels")) + "</h2>" +
+      '<button class="btn small" data-action="reel-new" data-testid="reel-new">' + icon("plusCircle") + " " + esc(t("newReel")) + "</button></div>";
+    if (!reels.length) html += '<div class="empty" data-testid="reels-empty">' + esc(t("noReels")) + "</div>";
+    html += reels.map(reelCard).join("");
+    $("#content").innerHTML = html;
+  }
+  function reelCard(r) {
+    var a = memberOf(r.author);
+    var liked = (r.likes || []).indexOf(ME.email) >= 0;
+    var reactionChips = REACTIONS.map(function (e) {
+      var list = (r.reactions && r.reactions[e]) || [];
+      var on = list.indexOf(ME.email) >= 0;
+      return '<button class="chip' + (on ? " on" : "") + '" data-action="reel-react" data-reel-id="' + r.id + '" data-emoji="' + e + '">' + e +
+        (list.length ? ' <span class="n">' + list.length + "</span>" : "") + "</button>";
+    }).join("");
+    var commentsHtml = "";
+    if (OPEN_REEL_COMMENTS[r.id]) {
+      commentsHtml = '<div class="comments" data-testid="reel-comments">' +
+        (r.comments || []).map(function (c) {
+          var cm = memberOf(c.author);
+          return '<div class="comment"><img src="' + cm.photo + '" alt=""><div><span class="who">' + esc(cm.name) + "</span>" + esc(c.text) + "</div></div>";
+        }).join("") +
+        '<div class="row-input"><input data-testid="reel-comment-input" placeholder="' + esc(t("writeComment")) + '">' +
+        '<button class="btn small" data-action="reel-comment-send" data-reel-id="' + r.id + '">' + esc(t("send")) + "</button></div></div>";
+    }
+    var soundLine = r.sound && r.sound.title ? '<div class="post-loc">' + icon("mic") + " " + esc(r.sound.title) + "</div>" : "";
+    return '<article class="card reel-card" data-testid="reel" data-reel-id="' + r.id + '">' +
+      '<div class="post-head"><img class="av" src="' + a.photo + '" alt="" data-action="open-profile" data-email="' + esc(r.author) + '">' +
+      '<div><div class="nm" data-action="open-profile" data-email="' + esc(r.author) + '">' + esc(a.name) +
+      (r.author === ADMIN ? adminBadge() : "") + '</div><div class="tm">' + relTime(r.ts) + "</div></div>" +
+      (r.author === ME.email || ME.email === ADMIN ? '<button class="del" data-action="reel-delete" data-reel-id="' + r.id + '" title="' + esc(t("deleteReel")) + '">' + icon("trash") + "</button>" : "") + "</div>" +
+      '<div class="reel-media" data-testid="reel-media" data-action="reel-open" data-reel-id="' + r.id + '">' +
+      (r.coverThumb ? '<img src="' + r.coverThumb + '" alt="">' : "") + '<span class="play-badge">' + icon("video") + "</span></div>" +
+      (r.caption ? '<p class="post-text">' + richText(r.caption) + "</p>" : "") + soundLine +
+      '<div class="post-actions">' +
+      '<button class="chip' + (liked ? " on" : "") + '" data-action="reel-like" data-reel-id="' + r.id + '">' + icon("heart") +
+      ' <span class="n" data-testid="reel-like-count">' + (r.likes || []).length + "</span></button>" + reactionChips +
+      '<button class="chip" data-action="reel-comments-toggle" data-reel-id="' + r.id + '">' + icon("comment") + " " + esc(t("comments")) + " (" + (r.comments || []).length + ")</button>" +
+      '<button class="chip" data-action="reel-use-sound" data-reel-id="' + r.id + '">' + icon("mic") + " " + esc(t("useSound")) + "</button>" +
+      (r.templateId ? '<button class="chip" data-action="reel-use-template" data-reel-id="' + r.id + '">' + icon("plusCircle") + " " + esc(t("useTemplate")) + "</button>" : "") +
+      "</div>" + commentsHtml + "</article>";
+  }
+  /* Pantalla previa a subir un reel: avisa que será visible para
+   * TODA la plataforma y ofrece el editor nativo (o, sin cascarón,
+   * elegir un video ya hecho). */
+  function renderReelUpload() {
+    LAST_VIEW = renderReelUpload;
+    var native = !!(window.__NativeBridge && window.__NativeBridge.available());
+    var bits = "";
+    if (REEL_DRAFT.sound) bits += '<div style="margin-top:8px"><span class="chip on">' + icon("mic") + " " + esc(REEL_DRAFT.sound.title || t("useSound")) + "</span></div>";
+    if (REEL_DRAFT.templateId) bits += '<div style="margin-top:8px"><span class="chip on">' + esc(t("template")) + ": " + esc(REEL_DRAFT.templateId) + "</span></div>";
+    if (REEL_DRAFT.video) bits += '<div class="previews"><figure>' + (REEL_DRAFT.video.poster ? '<img data-testid="reel-draft-poster" src="' + REEL_DRAFT.video.poster + '" alt="">' : "") + "</figure>" +
+      '<span class="char-count">' + esc(t("videoAttached", { s: REEL_DRAFT.video.duration || 0 })) + "</span></div>";
+    $("#content").innerHTML =
+      '<button class="btn ghost small" data-action="back">' + "← " + esc(t("back")) + "</button>" +
+      '<h2 class="sec">' + esc(t("newReel")) + "</h2>" +
+      '<div class="card"><div class="empty" data-testid="reel-public-notice" style="padding:4px 0">' + icon("users") + " " + esc(t("reelPublicNotice")) + "</div>" +
+      '<textarea class="ta" data-testid="reel-caption" maxlength="500" placeholder="' + esc(t("reelCaptionPh")) + '"></textarea>' + bits +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">' +
+      (native ? '<button class="btn" data-action="reel-editor-open" data-testid="reel-editor-open">' + icon("video") + " " + esc(t("openEditor")) + "</button>"
+              : '<button class="btn ghost" data-action="reel-pick" data-testid="reel-pick">' + icon("video") + " " + esc(t("pickVideo")) + "</button>" +
+                '<button class="btn" data-action="reel-publish" data-testid="reel-publish">' + esc(t("publishReel")) + "</button>") +
+      "</div></div>";
+    var cap = $("[data-testid='reel-caption']");
+    cap.value = REEL_DRAFT.caption || "";
+    cap.addEventListener("input", function () { REEL_DRAFT.caption = cap.value; });
+  }
+  function publishReelFromDraft() {
+    if (!REEL_DRAFT.video) { toast(t("pickVideoFirst")); return; }
+    var data = { videoDataUri: REEL_DRAFT.video.dataUri, duration: REEL_DRAFT.video.duration || 0,
+                 coverDataUri: REEL_DRAFT.video.poster || null,
+                 caption: (REEL_DRAFT.caption || "").trim(),
+                 sound: REEL_DRAFT.sound || null, templateId: REEL_DRAFT.templateId || null };
+    REEL_DRAFT = { video: null, caption: "", sound: null, soundPath: null, soundTitle: null, templateId: null };
+    Drive.createReel(ME.email, data).then(function () {
+      toast(t("reelPublished"));
+      NAV = [];
+      showTab("reels");
+    }).catch(function (err) { toast(String(err.message)); });
   }
 
   /* ---------------- historias (nº 54) ---------------- */
@@ -1024,8 +1197,13 @@
         '<div class="char-count" data-testid="char-count">' + t("charCount", { n: (publishDraft.text || "").length }) + " · " + esc(t("photosMax")) + "</div>" +
         '<input class="search-input" style="margin:10px 0 0" data-testid="post-location" placeholder="' + esc(t("addLocation")) + '">' +
         previews +
+        (publishDraft.video ?
+          '<div class="previews"><figure>' + (publishDraft.video.poster ? '<img data-testid="post-video-preview" src="' + publishDraft.video.poster + '" alt="">' : "") +
+          '<button class="rm" data-action="video-remove">×</button></figure>' +
+          '<span class="char-count">' + esc(t("videoAttached", { s: publishDraft.video.duration || 0 })) + "</span></div>" : "") +
         '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">' +
         '<button class="btn ghost small" data-action="photo-new">' + icon("camera") + " " + esc(t("addPhoto")) + "</button>" +
+        '<button class="btn ghost small" data-action="photo-video" data-testid="post-video-btn">' + icon("video") + " " + esc(t("addVideo")) + "</button>" +
         '<button class="btn" data-action="publish-submit" data-testid="publish-btn" style="margin-left:auto">' + esc(t("post")) + "</button></div>" +
         (albums.length ? '<div style="margin-top:14px"><div class="empty" style="padding:0 0 6px">' + esc(t("fromAlbum")) +
           ' · ' + esc(t("chooseFromAlbum")) + '</div><div style="display:flex;gap:6px;flex-wrap:wrap">' + albumBtns + "</div>" + albumPhotos + "</div>" : "") +
@@ -1291,7 +1469,11 @@
           icon(x.call.type === "video" ? "video" : "phone") + " " + esc(label) + esc(dur) + "</div>";
       }
       var inner = "";
-      if (x.photo) inner += '<img class="msg-photo" data-testid="msg-photo" src="' + x.photo + '" alt="">';
+      if (x.media && x.media.kind === "video") {
+        MSG_MEDIA[x.id] = x.media;
+        inner += '<div class="msg-video" data-testid="msg-video" data-action="msg-video-open" data-msg-id="' + x.id + '">' +
+          (x.photo ? '<img src="' + x.photo + '" alt="">' : "") + '<span class="play-badge">' + icon("video") + "</span></div>";
+      } else if (x.photo) inner += '<img class="msg-photo" data-testid="msg-photo" src="' + x.photo + '" alt="">';
       if (x.audio) inner += '<audio class="msg-audio" data-testid="msg-audio" controls src="' + x.audio + '"></audio>';
       if (x.text) inner += esc(x.text);
       if (x.failed) inner += '<span class="msg-status failed" data-testid="msg-failed">' + esc(t("msgFailed")) +
@@ -1358,6 +1540,7 @@
   function chatBarHtml(other) {
     return '<div class="chat-bar">' +
       '<button class="icon-btn chat-attach" data-action="chat-photo" data-email="' + esc(other) + '" title="' + esc(t("sendPhoto")) + '">' + icon("camera") + '</button>' +
+      '<button class="icon-btn chat-attach" data-action="chat-video" data-testid="chat-video-btn" data-email="' + esc(other) + '" title="' + esc(t("sendVideo")) + '">' + icon("video") + '</button>' +
       '<button class="icon-btn chat-attach" data-action="chat-voice" data-email="' + esc(other) + '" title="' + esc(t("recordVoice")) + '">' + icon("mic") + '</button>' +
       '<input data-testid="chat-input" placeholder="' + esc(t("writeMessage")) + '">' +
       '<button class="btn small" data-action="chat-send" data-email="' + esc(other) + '">' + icon("send") + " " + esc(t("send")) + "</button></div>";
@@ -1945,6 +2128,10 @@
       prefRow("notif", "adminAnnouncements", "notifAnnouncements") + "</div>";
     /* Acceso (v0.7) */
     html += accessCardHtml();
+    /* Mi espacio (v0.8): mi contenido vive en MI Google Drive. */
+    html += '<div class="card"><h3 class="set-h">' + icon("shield") + " " + esc(t("mySpace")) + "</h3>" +
+      '<p class="empty" style="padding:0">' + esc(t("mySpaceText")) + "</p>" +
+      '<div style="margin-top:10px"><button class="btn ghost small" data-action="space-sync" data-testid="space-sync">' + esc(t("syncSpaceAccess")) + "</button></div></div>";
     /* Llamadas y mensajes */
     html += '<div class="card"><h3 class="set-h">' + icon("chat") + " " + esc(t("settingsChat")) + "</h3>" +
       prefRow("chat", "readReceipts", "prefReadReceipts") +
@@ -1987,6 +2174,7 @@
       albums = albums || [];
       var a = albums.filter(function (x) { return x.id === albumId; })[0];
       if (!a) { goBack(); return; }
+      ALBUM_VIEW = { owner: owner, album: a };
       var own = owner === ME.email;
       var html = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
         '<h2 class="sec" data-testid="album-page" data-album-id="' + a.id + '">' + icon("folder") + " " + esc(a.name) + "</h2>";
@@ -2006,7 +2194,7 @@
           privBtn = '<button class="priv" data-action="photo-privacy" data-album-id="' + a.id + '" data-idx="' + ph.idx +
             '" data-priv="' + pv + '" title="' + esc(t("photoPrivacy")) + '">' + esc(lbl) + "</button>";
         }
-        return '<figure><img data-testid="album-photo" src="' + ph.src + '" alt="">' + privBtn +
+        return '<figure><img data-testid="album-photo" data-action="album-photo-open" data-idx="' + ph.idx + '" src="' + ph.src + '" alt="">' + privBtn +
           (ph.idx === a.coverIndex ? '<span class="cov">' + esc(t("cover")) + "</span>" : "") +
           (own && ph.idx !== a.coverIndex ? '<button class="setcov" data-action="album-set-cover" data-album-id="' + a.id + '" data-idx="' + ph.idx + '">' + esc(t("setCover")) + "</button>" : "") +
           "</figure>";
@@ -2240,6 +2428,14 @@
         if (publishDraft.photos.length >= MAX_PHOTOS) { toast(t("photosMax")); break; }
         pickPhoto(function (dataUrl) { publishDraft.photos.push(dataUrl); renderPublish(); });
         break;
+      case "photo-video":
+        savePublishText();
+        pickVideo(VIDEO_CAPS.post, function (v) { publishDraft.video = v; renderPublish(); });
+        break;
+      case "video-remove":
+        publishDraft.video = null;
+        renderPublish();
+        break;
       case "photo-remove":
         savePublishText();
         publishDraft.photos.splice(parseInt(el.getAttribute("data-idx"), 10), 1);
@@ -2261,8 +2457,9 @@
         var textP = (ta.value || "").trim();
         var locEl = $("[data-testid='post-location']");
         var loc = locEl ? (locEl.value || "").trim() : "";
-        if (!textP && !publishDraft.photos.length) break;
-        var draftData = { text: textP, photos: publishDraft.photos.slice(), location: loc };
+        if (!textP && !publishDraft.photos.length && !publishDraft.video) break;
+        var draftData = { text: textP, photos: publishDraft.photos.slice(), location: loc,
+                          video: publishDraft.video || null };
         publishDraft = { photos: [], albumId: null, text: "", location: "" };
         /* v0.6: el post se pinta AL INSTANTE en el feed como
          * pendiente (PENDING_POSTS); la confirmación llega por el
@@ -2325,6 +2522,24 @@
         });
         break;
       }
+      case "chat-video": {
+        var otherVd = el.getAttribute("data-email");
+        pickVideo(VIDEO_CAPS.msg, function (v) {
+          Drive.sendMessage(ME.email, otherVd, "", { video: v }).then(function () {
+            paintChatMessages(otherVd);
+          }).catch(function () { toast(t("genericError")); });
+        });
+        break;
+      }
+      case "msg-video-open": {
+        var mediaM = MSG_MEDIA[el.getAttribute("data-msg-id")];
+        if (!mediaM) break;
+        Drive.resolveMediaSrc(mediaM.owner, mediaM).then(function (src) {
+          if (!src) { toast(t("videoUnavailable")); return; }
+          el.outerHTML = '<video class="msg-video-el" data-testid="msg-video-el" src="' + src + '" controls autoplay playsinline></video>';
+        }).catch(function () { toast(t("videoUnavailable")); });
+        break;
+      }
       case "chat-voice": {
         /* v0.5: grabar dentro de la app (carcasa); si no se puede,
          * startVoiceRecording cae al selector de archivos. */
@@ -2340,6 +2555,168 @@
           Drive.getOriginalPhoto(postP, parseInt(el.getAttribute("data-idx"), 10) || 0)
             .then(function (src) { openPhotoViewer(src); });
         }
+        break;
+      }
+      case "album-photo-open": {
+        if (!ALBUM_VIEW) break;
+        var aph = (ALBUM_VIEW.album.photos || []).filter(function (x) {
+          return x.idx === parseInt(el.getAttribute("data-idx"), 10);
+        })[0];
+        if (!aph) break;
+        if (aph.fileId && Drive.fetchDriveFile) {
+          Drive.fetchDriveFile(ALBUM_VIEW.owner, aph.fileId).then(function (src) {
+            openPhotoViewer(src || aph.src);
+          }).catch(function () { openPhotoViewer(aph.src); });
+        } else openPhotoViewer(aph.src);
+        break;
+      }
+      case "space-sync":
+        if (Drive.syncPublishedAcl) {
+          Drive.syncPublishedAcl(true).then(function () { toast(t("spaceSynced")); })
+            .catch(function () { toast(t("genericError")); });
+        }
+        break;
+      case "reel-new":
+        REEL_DRAFT = { video: null, caption: "", sound: null, soundPath: null, soundTitle: null, templateId: null };
+        NAV.push(renderReels);
+        renderReelUpload();
+        break;
+      case "reel-open": {
+        var reelO = REEL_CACHE[el.getAttribute("data-reel-id")];
+        if (!reelO || !reelO.fileId) break;
+        Drive.resolveMediaSrc(reelO.author, { kind: "video", fileId: reelO.fileId, owner: reelO.author }).then(function (src) {
+          if (!src) { toast(t("videoUnavailable")); return; }
+          el.outerHTML = '<video class="reel-video-el" data-testid="reel-video" src="' + src + '" controls autoplay loop playsinline poster="' +
+            esc(reelO.coverThumb || "") + '"></video>';
+        }).catch(function () { toast(t("videoUnavailable")); });
+        break;
+      }
+      case "reel-like":
+        Drive.toggleLikeReel(ME.email, el.getAttribute("data-reel-id")).then(function () { paintReels(Drive.getReelsCached()); }).catch(function () {});
+        break;
+      case "reel-react":
+        Drive.toggleReactionReel(ME.email, el.getAttribute("data-reel-id"), el.getAttribute("data-emoji")).then(function () { paintReels(Drive.getReelsCached()); }).catch(function () {});
+        break;
+      case "reel-comments-toggle": {
+        var rcId = el.getAttribute("data-reel-id");
+        OPEN_REEL_COMMENTS[rcId] = !OPEN_REEL_COMMENTS[rcId];
+        paintReels(Drive.getReelsCached());
+        break;
+      }
+      case "reel-comment-send": {
+        var rsId = el.getAttribute("data-reel-id");
+        var card = el.closest("[data-reel-id]");
+        var inp = card ? card.querySelector("[data-testid='reel-comment-input']") : null;
+        var txt = inp ? (inp.value || "").trim() : "";
+        if (!txt) break;
+        Drive.addReelComment(ME.email, rsId, txt).then(function () { paintReels(Drive.getReelsCached()); })
+          .catch(function (err) { toast(String(err.message)); });
+        break;
+      }
+      case "reel-delete": {
+        var rdId = el.getAttribute("data-reel-id");
+        confirmModal(t("confirmDeleteReel")).then(function (ok) {
+          if (!ok) return;
+          Drive.deleteReel(ME.email, rdId).then(function () { paintReels(Drive.getReelsCached()); })
+            .catch(function (err) { toast(String(err.message)); });
+        });
+        break;
+      }
+      case "reel-use-template": {
+        var rt = REEL_CACHE[el.getAttribute("data-reel-id")];
+        REEL_DRAFT = { video: null, caption: "", sound: null, soundPath: null, soundTitle: null, templateId: rt ? rt.templateId : null };
+        NAV.push(renderReels);
+        renderReelUpload();
+        break;
+      }
+      case "reel-use-sound": {
+        var ru = REEL_CACHE[el.getAttribute("data-reel-id")];
+        if (!ru) break;
+        var soundRef = { kind: "reel", title: (ru.sound && ru.sound.title) || (ru.caption ? ru.caption.slice(0, 40) : t("originalSound")), sourceReelId: ru.id };
+        REEL_DRAFT = { video: null, caption: "", sound: soundRef, soundPath: null, soundTitle: soundRef.title, templateId: null };
+        if (window.__NativeBridge && window.__NativeBridge.available() && !window.JS_IS_DEMO) {
+          /* El editor nativo necesita el audio como archivo local:
+           * se baja el reel origen y se guarda temporal vía puente. */
+          toast(t("preparingSound"));
+          Drive.resolveMediaSrc(ru.author, { kind: "video", fileId: ru.fileId, owner: ru.author }).then(function (src) {
+            return fetch(src).then(function (r) { return r.blob(); });
+          }).then(function (blob) {
+            return new Promise(function (resolve) {
+              var rd = new FileReader();
+              rd.onload = function () { resolve(String(rd.result).split(",")[1] || ""); };
+              rd.readAsDataURL(blob);
+            });
+          }).then(function (b64) {
+            return bridgeCall("stashFile", { name: "sound-" + ru.id + ".mp4", base64: b64 });
+          }).then(function (res) {
+            if (res && res.ok && res.path) REEL_DRAFT.soundPath = res.path;
+            else REEL_DRAFT.sound = null; /* sin archivo no se promete el sonido */
+            NAV.push(renderReels);
+            renderReelUpload();
+          }).catch(function () {
+            REEL_DRAFT.sound = null;
+            toast(t("soundUnavailable"));
+            NAV.push(renderReels);
+            renderReelUpload();
+          });
+        } else {
+          NAV.push(renderReels);
+          renderReelUpload();
+        }
+        break;
+      }
+      case "reel-pick":
+        pickVideo(VIDEO_CAPS.reel, function (v) { REEL_DRAFT.video = v; renderReelUpload(); });
+        break;
+      case "reel-publish":
+        publishReelFromDraft();
+        break;
+      case "reel-editor-open": {
+        var payload = { mode: "create", locale: window.I18N.lang === "en" ? "en-US" : "es-ES" };
+        if (REEL_DRAFT.templateId) payload.templateId = REEL_DRAFT.templateId;
+        if (REEL_DRAFT.soundPath) { payload.soundFilePath = REEL_DRAFT.soundPath; payload.soundTitle = REEL_DRAFT.soundTitle || ""; }
+        if (REEL_DRAFT.sound && REEL_DRAFT.sound.sourceReelId) payload.soundReelId = REEL_DRAFT.sound.sourceReelId;
+        bridgeCall("openReelEditor", payload).then(function (res) {
+          if (!res || !res.ok) {
+            if (res && res.error === "REEL_TOO_LONG") toast(t("videoTooLong"));
+            else if (res && res.error === "REEL_TOO_BIG") toast(t("videoTooBig"));
+            else if (res && res.error !== "CANCELLED") toast(t("editorUnavailable"));
+            return;
+          }
+          var jobs = [bridgeCall("readEditedReel", { path: res.videoPath })];
+          if (res.coverPath) jobs.push(bridgeCall("readEditedReel", { path: res.coverPath }));
+          Promise.all(jobs).then(function (reads) {
+            var vRead = reads[0];
+            if (!vRead || !vRead.ok || !vRead.base64) { toast(t("editorUnavailable")); return; }
+            var coverUri = reads[1] && reads[1].ok && reads[1].base64 ? "data:image/jpeg;base64," + reads[1].base64 : null;
+            var data = { videoDataUri: "data:video/mp4;base64," + vRead.base64,
+                         duration: res.durationSec || 0, coverDataUri: coverUri,
+                         caption: (REEL_DRAFT.caption || "").trim(),
+                         sound: res.sound || REEL_DRAFT.sound || null,
+                         templateId: res.templateId || REEL_DRAFT.templateId || null,
+                         subtitles: res.subtitles || [] };
+            REEL_DRAFT = { video: null, caption: "", sound: null, soundPath: null, soundTitle: null, templateId: null };
+            Drive.createReel(ME.email, data).then(function () {
+              toast(t("reelPublished"));
+              NAV = [];
+              showTab("reels");
+            }).catch(function (err) { toast(String(err.message)); });
+          });
+        });
+        break;
+      }
+      case "post-video-open": {
+        var postV = POST_CACHE[el.getAttribute("data-post-id")];
+        if (!postV) break;
+        var mediaV = (postV.media || []).filter(function (m) { return m.kind === "video"; })[0];
+        var srcJob = mediaV
+          ? Drive.resolveMediaSrc(postV.author, mediaV)
+          : Promise.resolve(postV.video && postV.video.dataUri || null);
+        srcJob.then(function (src) {
+          if (!src) { toast(t("videoUnavailable")); return; }
+          el.outerHTML = '<video class="post-video-el" data-testid="post-video-el" src="' + src +
+            '" controls autoplay playsinline></video>';
+        }).catch(function () { toast(t("videoUnavailable")); });
         break;
       }
       case "notif-open": {
