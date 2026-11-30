@@ -14,10 +14,19 @@ import AVFoundation
 ///   {action:"googleRestoreSession", requestId} → renueva desde Keychain.
 ///   {action:"googleAccessToken", requestId}    → token vigente/renovado.
 ///   {action:"googleSignOut", requestId}        → borra la sesión nativa.
-///   {action:"capabilities", requestId}         → {voice: true} (v0.5).
+///   {action:"capabilities", requestId}         → {voice: true, calls: true}.
 ///   {action:"voiceStart", requestId}           → graba nota de voz.
 ///   {action:"voiceStop", requestId}            → {audio: dataURI m4a}.
 ///   {action:"voiceCancel", requestId}          → descarta la grabación.
+///   {action:"callAudioStart", requestId}       → sesión de audio de
+///                             llamada (playAndRecord/voiceChat, v0.6).
+///   {action:"callSpeaker", requestId}          → altavoz encendido.
+///   {action:"callAudioEnd", requestId}         → cierra la sesión.
+/// El medio de las llamadas (v0.6) corre en el propio WebView:
+/// WebRTC + getUserMedia del WKWebView (iOS 14.3+ permite la
+/// captura cuando la app la autoriza; esta carcasa concede el
+/// permiso de captura a su propio contenido vía WKUIDelegate y el
+/// sistema pide cámara/micrófono con los textos del Info.plist).
 /// Las respuestas de tokens incluyen también el idToken (v0.5): la
 /// capa web lo usa como credencial de Google para Firebase Auth.
 /// Nativo → JS: window.__nativeDispatch(requestId, base64delJSON), que
@@ -29,7 +38,7 @@ import AVFoundation
 /// token de acceso se entrega a la capa web por el puente. Las
 /// navegaciones http(s) de marco principal dentro del WebView se
 /// presentan en una vista modal con botón «Done».
-class ViewController: UIViewController, WKNavigationDelegate, WKScriptMessageHandler,
+class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler,
                       ASWebAuthenticationPresentationContextProviding {
 
     private var webView: WKWebView!
@@ -68,6 +77,10 @@ class ViewController: UIViewController, WKNavigationDelegate, WKScriptMessageHan
 
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
+        /* v0.6: el video de las llamadas se reproduce sin gesto
+         * previo (la llamada entrante se acepta con un toque, pero
+         * el video remoto llega después, sin interacción nueva). */
+        config.mediaTypesRequiringUserActionForPlayback = []
         let content = WKUserContentController()
         content.add(self, name: "bridge")
         config.userContentController = content
@@ -86,6 +99,7 @@ class ViewController: UIViewController, WKNavigationDelegate, WKScriptMessageHan
         super.viewDidLoad()
         view.backgroundColor = ViewController.ink
         webView.navigationDelegate = self
+        webView.uiDelegate = self
         webView.scrollView.bounces = false
         webView.isOpaque = false
         webView.backgroundColor = ViewController.ink
@@ -126,7 +140,22 @@ class ViewController: UIViewController, WKNavigationDelegate, WKScriptMessageHan
             }
         case "capabilities":
             if let rid = body["requestId"] as? String {
-                dispatch(requestId: rid, payload: ["voice": true])
+                dispatch(requestId: rid, payload: ["voice": true, "calls": true])
+            }
+        case "callAudioStart":
+            startCallAudio()
+            if let rid = body["requestId"] as? String {
+                dispatch(requestId: rid, payload: ["ok": true])
+            }
+        case "callSpeaker":
+            try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.speaker)
+            if let rid = body["requestId"] as? String {
+                dispatch(requestId: rid, payload: ["ok": true])
+            }
+        case "callAudioEnd":
+            endCallAudio()
+            if let rid = body["requestId"] as? String {
+                dispatch(requestId: rid, payload: ["ok": true])
             }
         case "voiceStart":
             if let rid = body["requestId"] as? String { startVoiceRecording(requestId: rid) }
@@ -140,6 +169,47 @@ class ViewController: UIViewController, WKNavigationDelegate, WKScriptMessageHan
         default:
             break
         }
+    }
+
+    // MARK: - Llamadas (v0.6): permiso de captura y sesión de audio
+
+    /// El contenido propio (la app empaquetada) puede usar cámara y
+    /// micrófono dentro del WebView: sin esta concesión, WebKit
+    /// deniega getUserMedia aunque el sistema haya dado el permiso.
+    /// El permiso del SISTEMA lo sigue pidiendo iOS con los textos
+    /// de NSCameraUsageDescription / NSMicrophoneUsageDescription.
+    @available(iOS 15.0, *)
+    func webView(_ webView: WKWebView,
+                 requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                 initiatedByFrame frame: WKFrameInfo,
+                 type: WKMediaCaptureType,
+                 decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        decisionHandler(.grant)
+    }
+
+    /// Sesión de audio para llamadas: dúplex con supresión de eco
+    /// (.voiceChat) y Bluetooth manos libres si está disponible.
+    private func startCallAudio() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            if #available(iOS 17.0, *) {
+                try session.setCategory(.playAndRecord, mode: .voiceChat,
+                                        options: [.allowBluetoothHFP, .defaultToSpeaker])
+            } else {
+                try session.setCategory(.playAndRecord, mode: .voiceChat,
+                                        options: [.allowBluetooth, .defaultToSpeaker])
+            }
+            try session.setActive(true)
+        } catch {
+            /* Si la sesión falla, el medio del WebView sigue su curso
+             * con la configuración por defecto del sistema. */
+        }
+    }
+
+    private func endCallAudio() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.overrideOutputAudioPort(.none)
+        try? session.setActive(false, options: [.notifyOthersOnDeactivation])
     }
 
     // MARK: - Grabación de notas de voz (AVAudioRecorder)

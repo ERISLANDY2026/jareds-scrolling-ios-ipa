@@ -60,6 +60,14 @@ window.JS_CONFIG = {
    * cliente: la seguridad la ponen las reglas de Firestore. */
   FIREBASE_CONFIG: null,
   FIREBASE_CONFIG_URL: "https://erislandy2026.github.io/jareds-scrolling-ios-ipa/firebase.json",
+  /* Llamadas (v0.6): la dirección del servidor de LiveKit Cloud y
+   * su API key (identificador público del proyecto; el SECRETO vive
+   * solo en las Script Properties del portero, que acuña los
+   * tokens) se resuelven en tiempo de ejecución desde
+   * LIVEKIT_CONFIG_URL — JSON público en GitHub Pages
+   * (docs/livekit.json), cacheado 6 h, mismo patrón. */
+  LIVEKIT_CONFIG: null,
+  LIVEKIT_CONFIG_URL: "https://erislandy2026.github.io/jareds-scrolling-ios-ipa/livekit.json",
   ADMIN_EMAIL: "jacoberis@gmail.com",
   NETWORK_NAME: "Jared's Scrolling"
 };

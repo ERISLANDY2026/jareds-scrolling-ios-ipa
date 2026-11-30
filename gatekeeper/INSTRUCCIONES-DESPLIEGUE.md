@@ -52,6 +52,31 @@ No crees una implementación nueva (eso cambia la URL). Haz:
 **Implementar → Gestionar implementaciones → ✏️ Editar → Versión:
 Nueva versión → Implementar.** La URL queda la misma.
 
+## Actualización v4 (v0.6 — llamadas, bloqueo y ajustes)
+
+El código v4 añade: tokens de llamada de LiveKit, bloqueo total
+entre miembros, «borrar mi cuenta», preferencias granulares de
+Ajustes, anuncios del admin y la foto original de las historias.
+Para activarlo:
+
+1. Sustituye el contenido de `Code.gs` por el de esta carpeta.
+2. **Script Properties de LiveKit** (solo la primera vez): en el
+   editor de Apps Script → ⚙️ Configuración del proyecto →
+   Propiedades de secuencia de comandos → añade tres propiedades:
+   - `LIVEKIT_API_KEY` — la clave API del proyecto LiveKit
+     «Jared's Scrolling».
+   - `LIVEKIT_API_SECRET` — el secreto de ESA clave. **Vive solo
+     aquí**: no va en la app, ni en el repo, ni en ningún documento.
+   - `LIVEKIT_WS_URL` — la dirección wss del proyecto LiveKit.
+3. Redespliega como **Nueva versión** (Implementar → Gestionar
+   implementaciones → ✏️ Editar → Versión: Nueva versión →
+   Implementar). La URL no cambia.
+4. Comprueba la salud abriendo la URL del portero en el navegador:
+   debe responder `"version": 4`.
+
+Sin las propiedades de LiveKit, todo lo demás funciona igual y las
+llamadas responden «aún no activadas» en la app.
+
 ## Notas honestas
 
 - El acceso «Cualquier persona» NO deja la puerta abierta a abusos: el

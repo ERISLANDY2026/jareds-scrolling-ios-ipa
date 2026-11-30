@@ -19,9 +19,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.5</string>
+	<string>0.6</string>
 	<key>CFBundleVersion</key>
-	<string>5</string>
+	<string>6</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -38,9 +38,9 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>Take photos to post and to fill your albums in Jared's Scrolling.</string>
+	<string>Take photos to post and to fill your albums, and use the camera in video calls with your friends in Jared's Scrolling. / Haz fotos para publicar y para tus álbumes, y usa la cámara en las videollamadas con tus amigos en Jared's Scrolling.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Record voice notes to send in your Jared's Scrolling chats. / Graba notas de voz para enviarlas en tus chats de Jared's Scrolling.</string>
+	<string>Record voice notes and talk in voice and video calls with your friends in Jared's Scrolling. / Graba notas de voz y habla en las llamadas y videollamadas con tus amigos en Jared's Scrolling.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Choose photos to post, for your profile and for your albums.</string>
 	<key>UILaunchStoryboardName</key>

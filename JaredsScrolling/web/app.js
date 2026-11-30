@@ -46,7 +46,17 @@
     image: '<rect x="3.5" y="5" width="17" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="M4 17.5 9.5 12l3.5 3.5 2.8-2.8 4.7 4.8"/>',
     check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
     article: '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 9.5h8M8 13h5.5"/>',
-    gear: '<circle cx="12" cy="12" r="3.2"/><path d="M12 3.5v2.6M12 17.9v2.6M3.5 12h2.6M17.9 12h2.6M6 6l1.8 1.8M16.2 16.2 18 18M18 6l-1.8 1.8M7.8 16.2 6 18"/>'
+    gear: '<circle cx="12" cy="12" r="3.2"/><path d="M12 3.5v2.6M12 17.9v2.6M3.5 12h2.6M17.9 12h2.6M6 6l1.8 1.8M16.2 16.2 18 18M18 6l-1.8 1.8M7.8 16.2 6 18"/>',
+    phone: '<path d="M5.5 4h4l1.5 4.5L8.6 10a13 13 0 0 0 5.4 5.4l1.5-2.4L20 14.5v4A2 2 0 0 1 17.8 20.5C10 19.7 4.3 14 3.5 6.2A2 2 0 0 1 5.5 4z"/>',
+    video: '<rect x="3" y="7" width="12.5" height="10" rx="2.5"/><path d="M15.5 10.8 20.5 7.5v9l-5-3.3"/>',
+    phoneDown: '<g transform="rotate(135 12 12)"><path d="M5.5 4h4l1.5 4.5L8.6 10a13 13 0 0 0 5.4 5.4l1.5-2.4L20 14.5v4A2 2 0 0 1 17.8 20.5C10 19.7 4.3 14 3.5 6.2A2 2 0 0 1 5.5 4z"/></g>',
+    micOff: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/><path d="M4.5 4.5l15 15"/>',
+    videoOff: '<rect x="3" y="7" width="12.5" height="10" rx="2.5"/><path d="M15.5 10.8 20.5 7.5v9l-5-3.3"/><path d="M4 4l16 16"/>',
+    speaker: '<path d="M4 10v4h3.5L12 18.5v-13L7.5 10z"/><path d="M15.5 9.5a3.6 3.6 0 0 1 0 5M18 7a7 7 0 0 1 0 10"/>',
+    switchCam: '<path d="M4.5 9a8 8 0 0 1 14-2.2M19.5 15a8 8 0 0 1-14 2.2"/><path d="M18.8 3.4v3.6h-3.6M5.2 20.6V17h3.6"/>',
+    ban: '<circle cx="12" cy="12" r="8.6"/><path d="M6 6l12 12"/>',
+    download: '<path d="M12 4v10.5M7.5 11 12 15.5 16.5 11"/><path d="M4.5 19.5h15"/>',
+    book: '<path d="M5 4.5A1.5 1.5 0 0 1 6.5 3H19v15H6.7A1.7 1.7 0 0 0 5 19.7z"/><path d="M5 17.5V4.5M19 18H6.7A1.7 1.7 0 0 0 5 19.7V21h13.5"/>'
   };
   function icon(name) {
     return '<svg class="ic-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
@@ -69,6 +79,15 @@
   var POST_CACHE = {};    // postId -> post (para abrir la foto original)
   var VOICE_REC = null;   // {other, startedAt, timer} grabando, o null
   var presenceTimer = null;
+  /* v0.6 — pase de velocidad, presencia, llamadas y Ajustes:
+   * PENDING_POSTS: mis posts aún en vuelo (pintado optimista);
+   * FRIENDS_LIST / REQ_CACHE: últimas listas conocidas para pintar
+   * Amigos/Mensajes al instante; CALL: la llamada en curso. */
+  var PENDING_POSTS = [];
+  var FRIENDS_LIST = [];
+  var REQ_CACHE = [];
+  var CALL = null;
+  var presenceUiTimer = null;
   var publishDraft = { photos: [], albumId: null };
   var registerDraft = { photo: null };
   var fileCb = null;
@@ -305,17 +324,31 @@
       ["messages", "chat", t("messages")], ["profile", "user", t("profile")]
     ];
     if (ME.email === ADMIN) tabs.push(["admin", "shield", t("admin")]);
+    /* v0.6: los Ajustes viven en su propia pestaña con engranaje en
+     * la barra inferior (orden del dueño: fuera de Perfil). */
+    tabs.push(["settings", "gear", t("settings")]);
     $("#tabbar").innerHTML = tabs.map(function (tb) {
       return '<button data-action="tab" data-tab="' + tb[0] + '" data-testid="tab-' + tb[0] +
         '" class="' + (TAB === tb[0] ? "active" : "") + '"><span class="ic">' + icon(tb[1]) + "</span>" + esc(tb[2]) + "</button>";
     }).join("");
     $("#app-demo-badge").innerHTML = window.JS_IS_DEMO ? '<span class="badge-demo">' + esc(t("demoBadge")) + "</span>" : "";
   }
+  /* Fusiona un directorio recién traído con la caché: entra lo
+   * nuevo y SALE lo que ya no está (expulsados y bloqueados no
+   * pueden quedar fantasmas en la caché local). */
+  function mergeDirectory(list) {
+    var seen = {};
+    (list || []).forEach(function (m) { DIR[m.email] = m; seen[m.email] = true; });
+    Object.keys(DIR).forEach(function (e) {
+      if (e !== ME.email && !seen[e]) delete DIR[e];
+    });
+  }
   function refreshDirectory() {
     return Promise.all([soft(Drive.getDirectory(ME.email), []), soft(Drive.getFriends(ME.email), [])]).then(function (res) {
-      res[0].forEach(function (m) { DIR[m.email] = m; });
+      mergeDirectory(res[0]);
       DIR[ME.email] = ME;
       MY_FRIENDS = {};
+      FRIENDS_LIST = res[1] || [];
       res[1].forEach(function (f) { MY_FRIENDS[f.email] = true; });
     });
   }
@@ -325,16 +358,34 @@
     buildTabbar();
     /* v0.5: arranca el tiempo real (si Firebase se resuelve) y el
      * latido de presencia. Si no arranca, la app sigue por el
-     * portero como en la v0.4 — nada de esto bloquea la entrada. */
+     * portero como en la v0.4 — nada de esto bloquea la entrada.
+     * v0.6: el latido baja a ~25 s y la ventana de «en línea» a 60 s
+     * (bombillo rápido); al ocultar/cerrar la app mi presencia se
+     * retira en el acto y al volver se renueva. */
     Drive.onRealtimeEvent = handleRealtimeEvent;
+    Drive.onActionError = function () { toast(t("genericError")); };
     if (Drive.startRealtime) Drive.startRealtime(ME.email);
     if (!presenceTimer) {
       presenceTimer = setInterval(function () {
         if (ME && Drive.touchPresence) Drive.touchPresence(ME.email);
-      }, 45000);
+      }, 25000);
+    }
+    if (!presenceUiTimer) {
+      /* El bombillo también envejece en local: si alguien salió sin
+       * avisar, su marca vence a los 60 s y el punto pasa a rojo sin
+       * esperar ningún evento. */
+      presenceUiTimer = setInterval(function () { if (ME) paintPresenceBulbs(); }, 15000);
     }
     refreshDirectory().then(function () { showTab("feed"); refreshBell(); });
   }
+  document.addEventListener("visibilitychange", function () {
+    if (!ME || !Drive.clearPresence) return;
+    if (document.hidden) Drive.clearPresence(ME.email);
+    else if (Drive.touchPresence) Drive.touchPresence(ME.email);
+  });
+  window.addEventListener("pagehide", function () {
+    if (ME && Drive.clearPresence) Drive.clearPresence(ME.email);
+  });
   /* Lo que llega por los listeners de Firestore: repintar SOLO lo
    * que el usuario está mirando, desde la caché del adaptador (sin
    * peticiones nuevas). Nada de sondeos: esta función solo corre
@@ -352,9 +403,18 @@
     } else if (evt.kind === "conversations") {
       if (TAB === "messages" && !CHAT_OPEN && !NAV.length) renderMessages();
     } else if (evt.kind === "feed") {
-      var anyComments = Object.keys(OPEN_COMMENTS).some(function (k) { return OPEN_COMMENTS[k]; });
-      if (TAB === "feed" && !NAV.length && !anyComments && !EDIT_POST_ID) renderFeed();
+      /* Repintar el feed desde la caché: no se interrumpe a quien
+       * está escribiendo un comentario ni editando un post. */
+      var typing = document.activeElement && document.activeElement.getAttribute &&
+                   document.activeElement.getAttribute("data-testid") === "comment-input";
+      if (TAB === "feed" && !NAV.length && !typing && !EDIT_POST_ID) renderFeed();
+      else if (TAB === "profile" && !NAV.length && !typing && !EDIT_POST_ID) { /* el muro se repinta con la vista */ }
+    } else if (evt.kind === "postEcho") {
+      onPostEcho(evt);
+    } else if (evt.kind === "calls") {
+      onCallsEvent(evt.calls || []);
     } else if (evt.kind === "presence") {
+      paintPresenceBulbs();
       if (CHAT_OPEN) paintChatPresence(CHAT_OPEN);
       else if (TAB === "messages" && !NAV.length) renderMessages();
     }
@@ -367,6 +427,7 @@
     else if (tab === "friends") renderFriends();
     else if (tab === "messages") renderMessages();
     else if (tab === "profile") renderMyProfile();
+    else if (tab === "settings") renderSettings();
     else if (tab === "admin") renderAdmin();
     window.scrollTo(0, 0);
   }
@@ -416,6 +477,8 @@
         var html = '<div class="comment" data-testid="comment" data-comment-id="' + c.id + '" style="margin-left:' + (Math.min(depth, 3) * 16) + 'px">' +
           '<img src="' + cm.photo + '" alt=""><div><span class="who">' + esc(cm.name) + "</span>" + esc(c.text) +
           (c.photo ? '<img class="comment-photo" data-testid="comment-photo" src="' + c.photo + '" alt="">' : "") +
+          (c.failed ? '<span class="msg-status failed" data-testid="comment-failed">' + esc(t("commentFailed")) + '</span> <button class="reply-btn" data-action="comment-retry" data-comment-id="' + c.id + '">' + esc(t("retry")) + "</button>"
+                    : (c.pending ? '<span class="msg-status" data-testid="comment-pending">' + esc(t("sendingMsg")) + "</span>" : "")) +
           (canComment ? '<br><button class="reply-btn" data-action="comment-reply" data-comment-id="' + c.id + '" data-name="' + esc(cm.name) + '">' + esc(t("reply")) + "</button>" : "") +
           "</div></div>";
         return html + threadHtml(c.id, depth + 1);
@@ -449,7 +512,7 @@
       bodyHtml = (p.text ? '<p class="post-text">' + richText(p.text) + "</p>" : "") +
         (p.location ? '<div class="post-loc">' + icon("pin") + " " + esc(p.location) + "</div>" : "") + postPhotosHtml(p);
     }
-    return '<article class="card" data-testid="post" data-post-id="' + p.id + '" data-author="' + esc(p.author) + '">' +
+    return '<article class="card' + (p.pending ? " post-pending" : "") + '" data-testid="post" data-post-id="' + p.id + '" data-author="' + esc(p.author) + '">' +
       '<div class="post-head"><img class="av" src="' + a.photo + '" alt="" data-action="open-profile" data-email="' + esc(p.author) + '">' +
       '<div><div class="nm" data-action="open-profile" data-email="' + esc(p.author) + '">' + esc(a.name) +
       (p.author === ADMIN ? adminBadge() : "") + "</div>" +
@@ -457,6 +520,9 @@
       (mine && EDIT_POST_ID !== p.id ? '<button class="edit-btn" data-action="post-edit" title="' + esc(t("editPost")) + '">' + icon("pencil") + '</button>' : "") +
       (canDelete ? '<button class="del" data-action="delete-post" title="' + esc(t("deletePost")) + '">' + icon("trash") + '</button>' : "") + "</div>" +
       bodyHtml +
+      (p.failed ? '<div class="post-status failed" data-testid="post-failed">' + esc(t("postFailed")) +
+          ' <button class="chip" data-action="post-retry" data-post-id="' + p.id + '">' + esc(t("retry")) + "</button></div>"
+                : (p.pending ? '<div class="post-status" data-testid="post-pending">' + esc(t("sendingMsg")) + "</div>" : "")) +
       '<div class="post-actions">' +
       '<button class="chip' + (liked ? " on" : "") + '" data-action="like">' + icon("heart") + ' <span class="n" data-testid="like-count">' +
       p.likes.length + "</span></button>" + reactionChips +
@@ -493,18 +559,82 @@
         '<button class="btn small" data-action="story-reply-send" data-email="' + esc(email) + '">' + esc(t("send")) + "</button></div>" : "") +
       '<button class="btn ghost close" data-action="story-close" data-testid="story-close">' + esc(t("cancel")) + "</button>";
     viewer.classList.add("show");
+    /* v0.6: si la historia trae miniatura (camino rápido), la foto
+     * original llega en segundo plano y sustituye a la miniatura. */
+    if (g.items[0]._thumbs && Drive.getOriginalStory) {
+      Drive.getOriginalStory(g.items[0]).then(function (src) {
+        var img = viewer.querySelector("[data-testid='story-img']");
+        if (img && src) img.src = src;
+      }).catch(function () {});
+    }
   }
   var lastStoryGroups = [];
+  var STORIES_KNOWN = false;
+  /* El feed se pinta AL INSTANTE desde la caché local (v0.6): mis
+   * posts aún en vuelo van primero (pendientes; si fallan, marcados
+   * con reintento) y detrás lo que los listeners ya trajeron. El
+   * refresco de fondo repinta cuando llega algo nuevo. */
+  function feedPostsMerged() {
+    var fetched = [];
+    try { fetched = Drive.getFeedCached(ME.email) || []; } catch (e) { fetched = []; }
+    var inFetched = function (p) {
+      return fetched.some(function (f) {
+        return f.id === p.id || (f.author === p.author && f.text === p.text &&
+          (f.photos || []).length === (p.photos || []).length &&
+          Math.abs((f.ts || 0) - p.ts) < 60000);
+      });
+    };
+    var flying = PENDING_POSTS.filter(function (p) { return !inFetched(p); });
+    PENDING_POSTS = PENDING_POSTS.filter(function (p) { return !inFetched(p) || p.failed; });
+    return flying.concat(fetched);
+  }
+  function onPostEcho(evt) {
+    var p = PENDING_POSTS.filter(function (x) { return x.id === evt.id; })[0];
+    if (!p) return;
+    if (evt.status === "failed") { p.failed = true; p.pending = true; }
+    else { PENDING_POSTS = PENDING_POSTS.filter(function (x) { return x.id !== evt.id; }); }
+    if (TAB === "feed" && !NAV.length) paintFeed();
+  }
+  function paintFeed() {
+    var posts = feedPostsMerged();
+    var cachedGroups = null;
+    try { cachedGroups = Drive.getStoriesCached ? Drive.getStoriesCached(ME.email) : null; } catch (e) {}
+    if (cachedGroups && (cachedGroups.length || STORIES_KNOWN)) lastStoryGroups = cachedGroups;
+    $("#content").innerHTML = storiesStrip(lastStoryGroups) +
+      '<button class="btn ghost small" data-action="refresh" style="margin-bottom:12px">' + icon("refresh") + " " + esc(t("refresh")) + "</button>" +
+      (posts.length ? posts.map(postCard).join("") : '<p class="empty">' + esc(t("noPostsYet")) + "</p>");
+    refreshBell();
+  }
   function renderFeed() {
     LAST_VIEW = renderFeed;
-    Promise.all([soft(Drive.getFeed(ME.email), []), soft(Drive.getStories(ME.email), [])]).then(function (res) {
-      var posts = res[0];
-      lastStoryGroups = res[1];
-      /* Feed cronológico (nº 7/51): abre siempre en lo más reciente. */
-      $("#content").innerHTML = storiesStrip(lastStoryGroups) +
-        '<button class="btn ghost small" data-action="refresh" style="margin-bottom:12px">' + icon("refresh") + " " + esc(t("refresh")) + "</button>" +
-        (posts.length ? posts.map(postCard).join("") : '<p class="empty">' + esc(t("noPostsYet")) + "</p>");
-      refreshBell();
+    paintFeed();
+    Promise.all([soft(Drive.getFeed(ME.email), null), soft(Drive.getStories(ME.email), null)]).then(function (res) {
+      if (res[1]) { lastStoryGroups = res[1]; STORIES_KNOWN = true; }
+      if (TAB === "feed" && !NAV.length && !EDIT_POST_ID) paintFeed();
+    });
+  }
+
+  /* ---------------- bombillo de presencia (v0.6) ----------------
+   * Punto junto al NOMBRE: VERDE en línea, ROJO fuera de línea, y
+   * SIN punto cuando el ajuste presenceVis de esa persona no me
+   * deja verlo. Lo alimentan el listener de presencia (empuja en
+   * ~1 s) y un repintado local cada 15 s que envejece las marcas
+   * (ventana de 60 s) aunque no llegue ningún evento. */
+  function presenceSlot(email) {
+    return '<span class="presence-slot" data-presence-for="' + esc(email) + '" data-state=""></span>';
+  }
+  function paintPresenceBulbs() {
+    var slots = $$("[data-presence-for]");
+    if (!slots.length || !Drive.getPresenceState) return;
+    var emails = slots.map(function (s) { return s.getAttribute("data-presence-for"); });
+    var states = {};
+    try { states = Drive.getPresenceState(emails) || {}; } catch (e) {}
+    slots.forEach(function (s) {
+      var st = states[s.getAttribute("data-presence-for")] || "hidden";
+      var want = st === "online" ? "on" : (st === "offline" ? "off" : "");
+      if (s.getAttribute("data-state") === want) return;
+      s.setAttribute("data-state", want);
+      s.innerHTML = want ? '<span class="bulb ' + want + '" data-testid="presence-dot"></span>' : "";
     });
   }
 
@@ -564,55 +694,98 @@
     else if (m.privacy && m.privacy.requests === "none") act = '<span class="chip">' + icon("lock") + " " + esc(t("requestsPaused")) + "</span>";
     else act = '<button class="btn small" data-action="friend-add" data-email="' + esc(m.email) + '">' + esc(t("addFriend")) + "</button>";
     return '<div class="person" data-testid="person" data-email="' + esc(m.email) + '" data-action="open-profile" data-email-link="' + esc(m.email) + '">' +
-      '<img src="' + m.photo + '" alt=""><div class="sp"><div class="nm">' + esc(m.name) +
+      '<img src="' + m.photo + '" alt=""><div class="sp"><div class="nm">' + esc(m.name) + presenceSlot(m.email) +
       (m.email === ADMIN ? adminBadge() : "") + '</div><div class="un">' + (m.username ? "@" + esc(m.username) : "") +
       '</div><div class="ph">' + esc(m.phrase || "") + "</div></div>" + act + "</div>";
   }
   /* Buscador (Batería 2 nº 37): por nombre, por @usuario y por correo
-   * EXACTO (un fragmento de correo no encuentra a nadie). */
+   * EXACTO (un fragmento de correo no encuentra a nadie). v0.6: se
+   * responde desde el directorio YA conocido (pintado al instante) y
+   * la red refresca el directorio en segundo plano. */
   function directoryList(filter) {
-    return soft(Drive.getDirectory(ME.email), []).then(function (list) {
-      list.forEach(function (m) { DIR[m.email] = m; });
+    var applyFilter = function (list) {
       if (filter && filter.trim()) {
         var q = filter.trim().toLowerCase();
         var qu = q.replace(/^@+/, "");
-        list = list.filter(function (m) {
+        return list.filter(function (m) {
           return m.name.toLowerCase().indexOf(q) >= 0 ||
                  (m.username || "").indexOf(qu) >= 0 ||
                  m.email.toLowerCase() === q;
         });
       }
       return list;
+    };
+    var cached = Object.keys(DIR).filter(function (e) { return e !== ME.email; })
+      .map(function (e) { return DIR[e]; });
+    soft(Drive.getDirectory(ME.email), []).then(function (list) { mergeDirectory(list); });
+    if (cached.length) return Promise.resolve(applyFilter(cached));
+    return soft(Drive.getDirectory(ME.email), []).then(function (list) {
+      mergeDirectory(list);
+      return applyFilter(list);
     });
   }
+  /* Amigos: se pinta AL INSTANTE desde lo ya conocido (solicitudes,
+   * amigos y directorio cacheados al entrar y tras cada acción) y se
+   * refresca en segundo plano; el refresco solo repinta si el
+   * buscador no está en uso, para no robarle el texto a nadie. */
   function renderFriends() {
     LAST_VIEW = renderFriends;
-    Promise.all([soft(Drive.getIncomingRequests(ME.email), []), soft(Drive.getFriends(ME.email), []), directoryList("")])
+    paintFriends();
+    Promise.all([soft(Drive.getIncomingRequests(ME.email), null), soft(Drive.getFriends(ME.email), null),
+                 soft(Drive.getDirectory(ME.email), null)])
       .then(function (res) {
-        var reqs = res[0], friends = res[1], dir = res[2];
-        var html = '<h2 class="sec">' + esc(t("incomingRequests")) + "</h2>";
-        html += reqs.length ? reqs.map(function (r) {
-          return '<div class="person" data-testid="request" data-request-id="' + r.id + '"><img src="' + r.member.photo + '" alt="">' +
-            '<div class="sp"><div class="nm">' + esc(r.member.name) + '</div><div class="ph">' + esc(r.member.email) + "</div></div>" +
-            '<button class="btn small" data-action="req-accept" data-request-id="' + r.id + '">' + esc(t("accept")) + "</button>" +
-            '<button class="btn ghost small" data-action="req-reject" data-request-id="' + r.id + '">' + esc(t("reject")) + "</button></div>";
-        }).join("") : '<p class="empty">' + esc(t("noRequests")) + "</p>";
-        html += '<h2 class="sec">' + esc(t("searchPeople")) + "</h2>" +
-          '<input class="search-input" data-testid="people-search" placeholder="' + esc(t("searchByAll")) + '">' +
-          '<div id="dir-list">' + (dir.length ? dir.map(personRow).join("") : '<p class="empty">' + esc(t("noResults")) + "</p>") + "</div>";
-        html += '<h2 class="sec">' + esc(t("myFriends")) + "</h2>";
-        html += friends.length ? friends.map(function (f) {
-          return '<div class="person" data-testid="friend" data-email="' + esc(f.email) + '" data-action="open-profile" data-email-link="' + esc(f.email) + '">' +
-            '<img src="' + f.photo + '" alt=""><div class="sp"><div class="nm">' + esc(f.name) + '</div><div class="ph">' + esc(f.phrase || "") + "</div></div></div>";
-        }).join("") : '<p class="empty">' + esc(t("noFriendsYet")) + "</p>";
-        $("#content").innerHTML = html;
+        if (res[0]) REQ_CACHE = res[0];
+        if (res[1]) { FRIENDS_LIST = res[1]; MY_FRIENDS = {}; res[1].forEach(function (f) { MY_FRIENDS[f.email] = true; }); }
+        if (res[2]) mergeDirectory(res[2]);
+        if (TAB !== "friends" || NAV.length) return;
         var input = $("[data-testid='people-search']");
-        input.addEventListener("input", function () {
-          directoryList(input.value).then(function (list) {
-            $("#dir-list").innerHTML = list.length ? list.map(personRow).join("") : '<p class="empty">' + esc(t("noResults")) + "</p>";
-          });
-        });
+        if (input && (input.value || document.activeElement === input)) return;
+        /* Solo se repinta si algo CAMBIÓ: repintar lo mismo
+         * reemplazaría filas que el usuario está a punto de tocar.
+         * Pero los bombillos de presencia SÍ se refrescan siempre:
+         * un cambio de visibilidad (p. ej. a «Nadie») no altera la
+         * firma y el bombillo quedaría con el estado viejo. */
+        if (friendsSignature() === FRIENDS_SIG) { paintPresenceBulbs(); return; }
+        paintFriends();
       });
+  }
+  var FRIENDS_SIG = "";
+  function friendsSignature() {
+    var dirSig = Object.keys(DIR).sort().map(function (e) {
+      return e + ":" + (DIR[e].relation || "");
+    }).join(",");
+    return JSON.stringify([REQ_CACHE.map(function (r) { return r.id; }),
+      FRIENDS_LIST.map(function (f) { return f.email; }), dirSig]);
+  }
+  function paintFriends() {
+    var reqs = REQ_CACHE, friends = FRIENDS_LIST;
+    var dir = Object.keys(DIR).filter(function (e) { return e !== ME.email; })
+      .map(function (e) { return DIR[e]; });
+    var html = '<h2 class="sec">' + esc(t("incomingRequests")) + "</h2>";
+    html += reqs.length ? reqs.map(function (r) {
+      return '<div class="person" data-testid="request" data-request-id="' + r.id + '"><img src="' + r.member.photo + '" alt="">' +
+        '<div class="sp"><div class="nm">' + esc(r.member.name) + '</div><div class="ph">' + esc(r.member.email) + "</div></div>" +
+        '<button class="btn small" data-action="req-accept" data-request-id="' + r.id + '">' + esc(t("accept")) + "</button>" +
+        '<button class="btn ghost small" data-action="req-reject" data-request-id="' + r.id + '">' + esc(t("reject")) + "</button></div>";
+    }).join("") : '<p class="empty">' + esc(t("noRequests")) + "</p>";
+    html += '<h2 class="sec">' + esc(t("searchPeople")) + "</h2>" +
+      '<input class="search-input" data-testid="people-search" placeholder="' + esc(t("searchByAll")) + '">' +
+      '<div id="dir-list">' + (dir.length ? dir.map(personRow).join("") : '<p class="empty">' + esc(t("noResults")) + "</p>") + "</div>";
+    html += '<h2 class="sec">' + esc(t("myFriends")) + "</h2>";
+    html += friends.length ? friends.map(function (f) {
+      return '<div class="person" data-testid="friend" data-email="' + esc(f.email) + '" data-action="open-profile" data-email-link="' + esc(f.email) + '">' +
+        '<img src="' + f.photo + '" alt=""><div class="sp"><div class="nm">' + esc(f.name) + presenceSlot(f.email) + '</div><div class="ph">' + esc(f.phrase || "") + "</div></div></div>";
+    }).join("") : '<p class="empty">' + esc(t("noFriendsYet")) + "</p>";
+    $("#content").innerHTML = html;
+    FRIENDS_SIG = friendsSignature();
+    paintPresenceBulbs();
+    var input = $("[data-testid='people-search']");
+    input.addEventListener("input", function () {
+      directoryList(input.value).then(function (list) {
+        var box = $("#dir-list");
+        if (box) { box.innerHTML = list.length ? list.map(personRow).join("") : '<p class="empty">' + esc(t("noResults")) + "</p>"; paintPresenceBulbs(); }
+      });
+    });
   }
   function renderSearch(freshNav) {
     NOTIF_OPEN = false;
@@ -681,49 +854,94 @@
   }
 
   /* ---------------- mensajes ---------------- */
+  /* Mensajes: se pinta AL INSTANTE desde las cachés (conversaciones
+   * del listener, amigos y directorio ya conocidos) y se refresca en
+   * segundo plano — cambiar a esta pestaña ya no espera a la red. */
   function renderMessages() {
     LAST_VIEW = renderMessages;
     NOTIF_OPEN = false;
-    Promise.all([soft(Drive.getConversations(ME.email), []), soft(Drive.getFriends(ME.email), []), soft(Drive.getMember(ADMIN), null)]).then(function (res) {
-      var convs = res[0], friends = res[1], admin = res[2];
-      var presence = Drive.getPresence ? Drive.getPresence(convs.map(function (c) { return c["with"]; })) : {};
-      var html = '<h2 class="sec">' + esc(t("conversations")) + "</h2>";
-      /* Canal directo al admin (nº 46): cualquiera puede escribirle
-       * aunque no sea su amigo. Es la excepción a «mensajes solo entre
-       * amigos». El admin NO puede leer mensajes ajenos (nº 41): su
-       * panel no tiene acceso a conversaciones de otros. */
-      if (ME.email !== ADMIN && admin) {
-        html += '<div class="person" data-testid="contact-admin" data-action="open-chat" data-email="' + esc(ADMIN) + '" data-email-link="' + esc(ADMIN) + '">' +
-          '<img src="' + admin.photo + '" alt=""><div class="sp"><div class="nm">' + esc(admin.name) + adminBadge() +
-          '</div><div class="chat-list-msg">' + icon("shield") + " " + esc(t("contactAdmin")) + "</div></div></div>";
-      }
-      if (friends.length) {
-        html += '<div class="friends-strip">' + friends.map(function (f) {
-          return '<button class="fr" data-action="open-chat" data-email="' + esc(f.email) + '"><img src="' + f.photo + '" alt=""><span class="nm">' + esc(f.name.split(" ")[0]) + "</span></button>";
-        }).join("") + "</div>";
-      }
-      html += convs.length ? convs.map(function (c) {
-        var preview = c.last.text || (c.last.photo ? t("photoMsg") : (c.last.audio ? t("voiceMsg") : ""));
-        return '<div class="person" data-testid="conversation" data-email="' + esc(c.with) + '" data-action="open-chat" data-email-link="' + esc(c.with) + '">' +
-          '<img src="' + c.member.photo + '" alt=""><div class="sp"><div class="nm">' + esc(c.member.name) +
-          (presence[c["with"]] ? '<span class="online-dot" data-testid="presence-dot"></span>' : "") +
-          '</div><div class="chat-list-msg">' + esc(preview) + "</div></div>" +
-          (c.unread ? '<span class="unread-badge" data-testid="conv-unread">' + c.unread + "</span>" : "") + "</div>";
-      }).join("") : '<p class="empty">' + esc(t("noConversations")) + "</p>";
-      $("#content").innerHTML = html;
+    MSGS_SIG = ""; /* el primer pintado de la vista es siempre completo */
+    paintMessages();
+    Promise.all([soft(Drive.getConversations(ME.email), null), soft(Drive.getFriends(ME.email), null),
+                 soft(Drive.getMember(ADMIN), null)]).then(function (res) {
+      if (res[1]) { FRIENDS_LIST = res[1]; }
+      if (res[2]) DIR[ADMIN] = res[2];
+      if (TAB === "messages" && !CHAT_OPEN && !NAV.length) paintMessages();
     });
+  }
+  var MSGS_SIG = "";
+  function callPreviewText(call) {
+    if (!call) return "";
+    if (call.outcome === "completed") return t("callLogCompleted");
+    if (call.outcome === "declined") return t("callLogDeclined");
+    return t("callLogMissed");
+  }
+  function paintMessages() {
+    var convs = [];
+    try { convs = Drive.getConversationsCached(ME.email) || []; } catch (e) { convs = []; }
+    var friends = FRIENDS_LIST;
+    var admin = DIR[ADMIN] || null;
+    var presence = Drive.getPresenceState ? Drive.getPresenceState(convs.map(function (c) { return c["with"]; })) : {};
+    /* Firma anti-repintado: si nada cambió (ni conversaciones, ni
+     * no leídos, ni presencia), no se toca el DOM — repintar lo
+     * mismo reemplazaría la fila que el usuario va a tocar. */
+    var sig = JSON.stringify([convs.map(function (c) {
+      return [c["with"], c.last.ts, c.unread, c.last.call ? c.last.call.outcome : ""];
+    }), friends.map(function (f) { return f.email; }), presence, !!admin]);
+    if (sig === MSGS_SIG && $("#content").querySelector("[data-testid='conversation'], .friends-strip, .empty")) return;
+    MSGS_SIG = sig;
+    var html = '<h2 class="sec">' + esc(t("conversations")) + "</h2>";
+    /* Canal directo al admin (nº 46): cualquiera puede escribirle
+     * aunque no sea su amigo. Es la excepción a «mensajes solo entre
+     * amigos». El admin NO puede leer mensajes ajenos (nº 41): su
+     * panel no tiene acceso a conversaciones de otros. */
+    if (ME.email !== ADMIN && admin) {
+      html += '<div class="person" data-testid="contact-admin" data-action="open-chat" data-email="' + esc(ADMIN) + '" data-email-link="' + esc(ADMIN) + '">' +
+        '<img src="' + admin.photo + '" alt=""><div class="sp"><div class="nm">' + esc(admin.name) + adminBadge() +
+        '</div><div class="chat-list-msg">' + icon("shield") + " " + esc(t("contactAdmin")) + "</div></div></div>";
+    }
+    if (friends.length) {
+      html += '<div class="friends-strip">' + friends.map(function (f) {
+        return '<button class="fr" data-action="open-chat" data-email="' + esc(f.email) + '"><img src="' + f.photo + '" alt=""><span class="nm">' + esc(f.name.split(" ")[0]) + "</span></button>";
+      }).join("") + "</div>";
+    }
+    html += convs.length ? convs.map(function (c) {
+      var preview = c.last.call ? callPreviewText(c.last.call)
+        : (c.last.text || (c.last.photo ? t("photoMsg") : (c.last.audio ? t("voiceMsg") : "")));
+      var st = presence[c["with"]] || "hidden";
+      var bulb = st === "online" ? '<span class="bulb on" data-testid="presence-dot"></span>'
+               : (st === "offline" ? '<span class="bulb off" data-testid="presence-dot"></span>' : "");
+      return '<div class="person" data-testid="conversation" data-email="' + esc(c.with) + '" data-action="open-chat" data-email-link="' + esc(c.with) + '">' +
+        '<img src="' + c.member.photo + '" alt=""><div class="sp"><div class="nm">' + esc(c.member.name) + bulb +
+        '</div><div class="chat-list-msg">' + esc(preview) + "</div></div>" +
+        (c.unread ? '<span class="unread-badge" data-testid="conv-unread">' + c.unread + "</span>" : "") + "</div>";
+    }).join("") : '<p class="empty">' + esc(t("noConversations")) + "</p>";
+    $("#content").innerHTML = html;
   }
   function chatMsgsHtml(msgs) {
     return msgs.map(function (x) {
+      if (x.call) {
+        var dur = x.call.durationMs ? " · " + fmtDuration(x.call.durationMs) : "";
+        var label = x.call.outcome === "completed" ? t("callLogCompleted")
+          : (x.call.outcome === "declined" ? t("callLogDeclined") : t("callLogMissed"));
+        return '<div class="msg-call" data-testid="msg-call" data-outcome="' + esc(x.call.outcome || "") + '">' +
+          icon(x.call.type === "video" ? "video" : "phone") + " " + esc(label) + esc(dur) + "</div>";
+      }
       var inner = "";
       if (x.photo) inner += '<img class="msg-photo" data-testid="msg-photo" src="' + x.photo + '" alt="">';
       if (x.audio) inner += '<audio class="msg-audio" data-testid="msg-audio" controls src="' + x.audio + '"></audio>';
       if (x.text) inner += esc(x.text);
-      if (x.pending) inner += '<span class="msg-status" data-testid="msg-status">' + esc(t("sendingMsg")) + "</span>";
-      return '<div class="bubble ' + (x.from === ME.email ? "me" : "them") + (x.pending ? " pending" : "") + '"' +
-        (x.pending ? ' data-testid="msg-pending"' : ' data-testid="msg"') + ">" + inner + "</div>" +
+      if (x.failed) inner += '<span class="msg-status failed" data-testid="msg-failed">' + esc(t("msgFailed")) +
+        ' <button class="retry-btn" data-action="msg-retry" data-msg-id="' + esc(x.id) + '" data-email="' + esc(x.to) + '">' + esc(t("retry")) + "</button></span>";
+      else if (x.pending) inner += '<span class="msg-status" data-testid="msg-status">' + esc(t("sendingMsg")) + "</span>";
+      return '<div class="bubble ' + (x.from === ME.email ? "me" : "them") + (x.pending ? " pending" : "") + (x.failed ? " failed" : "") + '"' +
+        (x.failed ? ' data-testid="msg-failed-bubble"' : (x.pending ? ' data-testid="msg-pending"' : ' data-testid="msg"')) + ">" + inner + "</div>" +
         (x.from === ME.email && x.seen ? '<div class="msg-seen" data-testid="msg-seen">' + icon("check") + icon("check") + "</div>" : "");
     }).join("");
+  }
+  function fmtDuration(ms) {
+    var s = Math.round((ms || 0) / 1000);
+    return Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2);
   }
   /* Repinta SOLO la zona de mensajes del chat abierto (v0.5): así un
    * mensaje que llega en vivo no destruye lo que el usuario está
@@ -742,24 +960,36 @@
   function paintChatPresence(other) {
     var el = $("#chat-presence");
     if (!el || CHAT_OPEN !== other) return;
-    var on = Drive.getPresence && Drive.getPresence([other])[other];
-    el.innerHTML = on ? '<span class="online-dot" data-testid="presence-dot"></span> ' + esc(t("onlineNow")) : "";
+    var st = "hidden";
+    try { st = (Drive.getPresenceState ? Drive.getPresenceState([other])[other] : null) || "hidden"; } catch (e) {}
+    el.innerHTML = st === "online" ? '<span class="bulb on" data-testid="presence-dot"></span> ' + esc(t("onlineNow"))
+      : (st === "offline" ? '<span class="bulb off" data-testid="presence-dot"></span> ' + esc(t("offlineNow")) : "");
   }
+  /* El chat se pinta AL INSTANTE (v0.6): cabecera con bombillo y
+   * botones de llamada, mensajes desde lo vivo/cacheado, y el
+   * histórico completo refresca en segundo plano sin bloquear. */
   function renderChat(other, freshNav) {
     LAST_VIEW = function () { renderChat(other, false); };
     NOTIF_OPEN = false;
     CHAT_OPEN = other;
     if (freshNav !== false) NAV.push(function () { showTab("messages"); });
     var m = memberOf(other);
-    soft(Drive.getMessages(ME.email, other), []).then(function (msgs) {
+    $("#content").innerHTML = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
+      '<div class="person" style="margin-bottom:14px"><img src="' + m.photo + '" alt=""><div class="sp"><div class="nm">' + esc(m.name) + "</div>" +
+      '<div class="ph" id="chat-presence"></div></div>' +
+      '<div class="chat-call-btns">' +
+      '<button class="icon-btn" data-action="call-voice" data-email="' + esc(other) + '" data-testid="call-voice-btn" title="' + esc(t("callVoice")) + '">' + icon("phone") + "</button>" +
+      '<button class="icon-btn" data-action="call-video" data-email="' + esc(other) + '" data-testid="call-video-btn" title="' + esc(t("callVideo")) + '">' + icon("video") + "</button>" +
+      "</div></div>" +
+      '<div id="chat-msgs"></div>' +
+      '<div id="chat-bar-zone">' + chatBarHtml(other) + "</div>";
+    paintChatPresence(other);
+    paintChatMessages(other);
+    window.scrollTo(0, document.body.scrollHeight);
+    soft(Drive.getMessages(ME.email, other), []).then(function () {
       if (CHAT_OPEN !== other) return;
-      $("#content").innerHTML = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
-        '<div class="person" style="margin-bottom:14px"><img src="' + m.photo + '" alt=""><div class="sp"><div class="nm">' + esc(m.name) + "</div>" +
-        '<div class="ph" id="chat-presence"></div></div></div>' +
-        '<div id="chat-msgs">' + chatMsgsHtml(msgs) + "</div>" +
-        '<div id="chat-bar-zone">' + chatBarHtml(other) + "</div>";
+      paintChatMessages(other);
       paintChatPresence(other);
-      window.scrollTo(0, document.body.scrollHeight);
     });
   }
   function chatBarHtml(other) {
@@ -792,11 +1022,11 @@
       }, 500);
     }).catch(function () {
       /* Sin grabación posible (demo, sin puente o permiso denegado):
-       * se ofrece el adjunto de audio de siempre. */
+       * se ofrece el adjunto de audio de siempre. Al elegirlo, la
+       * nota se pinta AL INSTANTE como enviando (v0.6). */
       pickAudio(function (dataUrl) {
         Drive.sendMessage(ME.email, other, "", { audio: dataUrl }).then(function () {
-          NAV.pop();
-          renderChat(other);
+          paintChatMessages(other);
         }).catch(function () { toast(t("genericError")); });
       });
     });
@@ -806,18 +1036,288 @@
     var rec = VOICE_REC;
     VOICE_REC = null;
     if (rec.timer) clearInterval(rec.timer);
+    var zone = $("#chat-bar-zone");
     if (!send) {
       Drive.voiceRecordCancel();
-      var zone = $("#chat-bar-zone");
       if (zone && CHAT_OPEN === rec.other) zone.innerHTML = chatBarHtml(rec.other);
       return;
     }
+    /* v0.6: la barra vuelve al instante y, en cuanto la carcasa
+     * entrega el audio, la burbuja se pinta como «enviando» sin
+     * esperar a que la subida confirme (va en segundo plano). */
+    if (zone && CHAT_OPEN === rec.other) zone.innerHTML = chatBarHtml(rec.other);
     Drive.voiceRecordStop().then(function (res) {
       Drive.sendMessage(ME.email, rec.other, "", { audio: res.audio }).then(function () {
-        NAV.pop();
-        renderChat(rec.other);
+        paintChatMessages(rec.other);
       });
     }).catch(function () { toast(t("genericError")); });
+  }
+
+  /* ==================== llamadas de voz y video (v0.6) ====================
+   * Señalización por Firestore (adaptador) y medio por LiveKit
+   * (calls.js). La pantalla de llamada es un overlay propio
+   * (#call-overlay) con tres estados: saliente (timbre), entrante
+   * (aceptar/rechazar) y en llamada (mute, altavoz, cámara, cambiar
+   * cámara, colgar). El registro en el chat lo escribe SOLO quien
+   * llama, al llegar el estado terminal. Sin Apple Developer no hay
+   * push con la app cerrada: el timbre suena con la app abierta. */
+  function nativeCall(action) {
+    if (window.__NativeBridge && window.__NativeBridge.available()) {
+      return window.__NativeBridge.call(action).catch(function () { return null; });
+    }
+    return Promise.resolve(null);
+  }
+  var toneCtx = null, toneTimer = null;
+  function toneStart(freq) {
+    toneStop();
+    try {
+      toneCtx = new (window.AudioContext || window.webkitAudioContext)();
+      var beep = function () {
+        if (!toneCtx) return;
+        var o = toneCtx.createOscillator(), g = toneCtx.createGain();
+        o.frequency.value = freq; o.type = "sine";
+        g.gain.setValueAtTime(0.0001, toneCtx.currentTime);
+        g.gain.exponentialRampToValueAtTime(0.12, toneCtx.currentTime + 0.05);
+        g.gain.exponentialRampToValueAtTime(0.0001, toneCtx.currentTime + 0.7);
+        o.connect(g); g.connect(toneCtx.destination);
+        o.start(); o.stop(toneCtx.currentTime + 0.75);
+      };
+      beep();
+      toneTimer = setInterval(beep, 1800);
+    } catch (e) {}
+  }
+  function toneStop() {
+    if (toneTimer) { clearInterval(toneTimer); toneTimer = null; }
+    if (toneCtx) { try { toneCtx.close(); } catch (e) {} toneCtx = null; }
+  }
+  function myChatPrefs() { return (ME && ME.chatPrefs) || {}; }
+
+  function startCall(other, type) {
+    if (CALL) return;
+    if (!window.JS_IS_DEMO && Drive.realtimeActive && !Drive.realtimeActive()) {
+      toast(t("callsNotSetup")); return;
+    }
+    if (window.JSCalls && !JSCalls.probe()) { toast(t("callsUnavailable")); return; }
+    var m = memberOf(other);
+    CALL = { id: null, "with": other, type: type, dir: "out", state: "dialing",
+             room: null, startedAt: 0, logged: false, durTimer: null, ringTimer: null };
+    renderCallOverlay();
+    Drive.createCall(ME.email, other, type).then(function (call) {
+      if (!CALL || CALL.state === "closed") return;
+      CALL.id = call.id;
+      CALL.state = "ringing";
+      renderCallOverlay();
+      toneStart(440);
+      Drive.watchCall(call.id, onCallDoc);
+      connectCallMedia(call.id, other);
+      /* Timbre sin respuesta en 45 s → llamada perdida. */
+      CALL.ringTimer = setTimeout(function () {
+        if (CALL && CALL.id === call.id && CALL.state === "ringing") {
+          Drive.updateCallState(call.id, { state: "missed", endedAt: Date.now(), endedBy: ME.email })
+            .catch(function () {});
+        }
+      }, 45000);
+    }).catch(function (err) {
+      var code = String((err && err.message) || "");
+      finishCallUi();
+      toast(code.indexOf("NOT_FRIENDS") >= 0 || code.indexOf("BLOCKED") >= 0 ? t("callNotFriends") : t("callFailed"));
+    });
+  }
+  /* Entrantes: el listener de mis llamadas avisa; si estoy libre,
+   * suena el timbre (salvo que lo apagué en Ajustes). */
+  function onCallsEvent(calls) {
+    if (!ME || CALL) return;
+    var incoming = (calls || []).filter(function (c) {
+      return c.to === ME.email && c.state === "ringing";
+    }).sort(function (a, b) { return b.createdAt - a.createdAt; })[0];
+    if (!incoming) return;
+    CALL = { id: incoming.id, "with": incoming.from, type: incoming.type, dir: "in",
+             state: "ringing", room: null, startedAt: 0, logged: false, durTimer: null, ringTimer: null };
+    renderCallOverlay();
+    if (myChatPrefs().ringtone !== false) toneStart(520);
+    Drive.watchCall(incoming.id, onCallDoc);
+  }
+  function onCallDoc(doc) {
+    if (!doc) return;
+    /* Terminal: la contabilidad (registro en el chat / aviso de
+     * perdida) NO depende de que la UI siga viva — la capa de medio
+     * puede haber cerrado ya el overlay al detectar que el otro se
+     * fue (onParticipantLeft → endCall), y si este documento se
+     * descartara por «sin CALL», el registro nunca se escribiría. */
+    if (doc.state === "declined" || doc.state === "missed" || doc.state === "ended") {
+      var outcome = doc.state === "ended" ? "completed" : doc.state;
+      if (CALL && doc.id === CALL.id) finishCallUi();
+      onCallTerminal(doc, outcome);
+      return;
+    }
+    if (!CALL || doc.id !== CALL.id) return;
+    if (doc.state === "accepted" && CALL.state === "ringing") {
+      CALL.state = "incall";
+      CALL.startedAt = doc.answeredAt || Date.now();
+      toneStop();
+      if (CALL.ringTimer) { clearTimeout(CALL.ringTimer); CALL.ringTimer = null; }
+      renderCallOverlay();
+      startDurationTimer();
+      if (CALL.dir === "in") connectCallMedia(CALL.id, CALL["with"]);
+    }
+  }
+  /* El registro en el chat lo escribe quien llamó; la perdida la
+   * anota además como aviso interno en el teléfono que no contestó. */
+  var lastTerminalCallId = null;
+  function onCallTerminal(doc, outcome) {
+    if (lastTerminalCallId === doc.id) return;
+    lastTerminalCallId = doc.id;
+    var durationMs = (doc.answeredAt && doc.endedAt) ? (doc.endedAt - doc.answeredAt) : 0;
+    if (doc.from === ME.email) {
+      Drive.sendMessage(ME.email, doc.to, "", { call: {
+        type: doc.type, outcome: outcome, durationMs: durationMs
+      } }).catch(function () {});
+      if (CHAT_OPEN === doc.to) setTimeout(function () { paintChatMessages(doc.to); }, 350);
+    } else if (outcome === "missed") {
+      Drive.notifySelf(ME.email, { type: "call", from: doc.from }).catch(function () {});
+      toast(t("missedCall"));
+    }
+  }
+  function connectCallMedia(callId, other) {
+    if (!CALL) return;
+    var cfgP = window.JS_IS_DEMO ? Promise.resolve({ wsUrl: "demo://local" })
+                                 : JSCalls.resolveConfig();
+    cfgP.then(function (cfg) {
+      if (!cfg || !cfg.wsUrl) throw new Error("LIVEKIT_NOT_CONFIGURED");
+      return Drive.getLiveKitToken(ME.email, other, callId).then(function (tk) {
+        return JSCalls.createRoomFor(tk.wsUrl || cfg.wsUrl).then(function (room) {
+          if (!CALL || CALL.id !== callId) { room.disconnect(); return; }
+          CALL.room = room;
+          room.onRemoteTrack(function (kind, track) {
+            if (kind === "video") {
+              /* La pista puede llegar ANTES de que el overlay pinte
+               * el estado «en llamada» (donde vive el <video>): se
+               * guarda y se adjunta en cada render, no una sola vez. */
+              if (CALL && CALL.id === callId) CALL.remoteTrack = track;
+              attachRemotePreview();
+            }
+          });
+          room.onParticipantLeft(function () {
+            if (CALL && CALL.state === "incall") endCall();
+          });
+          room.onDisconnected(function () {});
+          return room.connect(tk.wsUrl || cfg.wsUrl, tk.token).then(function () {
+            nativeCall("callAudioStart");
+            return room.setMic(true);
+          }).then(function () {
+            if (CALL && CALL.type === "video") {
+              return room.setCam(true).then(function () { attachLocalPreview(); });
+            }
+          });
+        });
+      });
+    }).catch(function () {
+      if (CALL && CALL.id === callId && CALL.state !== "incall") {
+        toast(t("callsNotSetup"));
+      }
+    });
+  }
+  function attachLocalPreview() {
+    if (!CALL || !CALL.room || !CALL.room.localVideoTrack) return;
+    var track = CALL.room.localVideoTrack();
+    var el = $("#call-local-video");
+    if (el && track && track.attach) track.attach(el);
+  }
+  function attachRemotePreview() {
+    if (!CALL || !CALL.remoteTrack) return;
+    var el = $("#call-remote-video");
+    if (el && CALL.remoteTrack.attach) CALL.remoteTrack.attach(el);
+  }
+  function startDurationTimer() {
+    if (!CALL) return;
+    CALL.durTimer = setInterval(function () {
+      var el = $("#call-duration");
+      if (el && CALL && CALL.startedAt) el.textContent = fmtDuration(Date.now() - CALL.startedAt);
+    }, 1000);
+  }
+  function finishCallUi() {
+    toneStop();
+    if (CALL) {
+      if (CALL.ringTimer) clearTimeout(CALL.ringTimer);
+      if (CALL.durTimer) clearInterval(CALL.durTimer);
+      if (CALL.room) { try { CALL.room.disconnect(); } catch (e) {} }
+    }
+    CALL = null;
+    nativeCall("callAudioEnd");
+    var ov = $("#call-overlay");
+    if (ov) { ov.classList.remove("show"); ov.innerHTML = ""; }
+  }
+  function acceptCall() {
+    if (!CALL || CALL.dir !== "in") return;
+    toneStop();
+    Drive.updateCallState(CALL.id, { state: "accepted", answeredAt: Date.now() })
+      .catch(function () { toast(t("callFailed")); });
+  }
+  function declineCall() {
+    if (!CALL) return;
+    var id = CALL.id;
+    finishCallUi();
+    if (id) Drive.updateCallState(id, { state: "declined", endedAt: Date.now(), endedBy: ME.email }).catch(function () {});
+  }
+  function endCall() {
+    if (!CALL) return;
+    var c = CALL;
+    finishCallUi();
+    if (!c.id) return;
+    if (c.state === "incall") {
+      Drive.updateCallState(c.id, { state: "ended", endedAt: Date.now(), endedBy: ME.email }).catch(function () {});
+    } else if (c.dir === "out") {
+      Drive.updateCallState(c.id, { state: "missed", endedAt: Date.now(), endedBy: ME.email }).catch(function () {});
+    } else {
+      Drive.updateCallState(c.id, { state: "declined", endedAt: Date.now(), endedBy: ME.email }).catch(function () {});
+    }
+  }
+  function renderCallOverlay() {
+    var ov = $("#call-overlay");
+    if (!ov || !CALL) return;
+    var m = memberOf(CALL["with"]);
+    var state = CALL.state === "dialing" ? "ringing" : CALL.state;
+    ov.setAttribute("data-testid", "call-overlay");
+    ov.setAttribute("data-state", state);
+    ov.setAttribute("data-ringtone", myChatPrefs().ringtone === false ? "off" : "on");
+    var html = "";
+    if (state === "ringing" && CALL.dir === "in") {
+      html = '<div class="call-card" data-testid="call-incoming">' +
+        '<img class="call-av" src="' + m.photo + '" alt="">' +
+        '<div class="call-nm">' + esc(m.name) + "</div>" +
+        '<div class="call-sub">' + esc(CALL.type === "video" ? t("incomingVideoCall") : t("incomingCall")) + "</div>" +
+        '<div class="call-row">' +
+        '<button class="call-btn decline" data-action="call-decline" data-testid="call-decline">' + icon("phoneDown") + "<span>" + esc(t("reject")) + "</span></button>" +
+        '<button class="call-btn accept" data-action="call-accept" data-testid="call-accept">' + icon(CALL.type === "video" ? "video" : "phone") + "<span>" + esc(t("accept")) + "</span></button>" +
+        "</div></div>";
+    } else if (state === "ringing") {
+      html = '<div class="call-card">' +
+        '<img class="call-av" src="' + m.photo + '" alt="">' +
+        '<div class="call-nm">' + esc(m.name) + "</div>" +
+        '<div class="call-sub">' + esc(CALL.type === "video" ? t("callingVideo") : t("calling")) + "</div>" +
+        '<div class="call-row">' +
+        '<button class="call-btn decline" data-action="call-end" data-testid="call-end">' + icon("phoneDown") + "<span>" + esc(t("cancel")) + "</span></button>" +
+        "</div></div>";
+    } else if (state === "incall") {
+      var st = CALL.room ? CALL.room.localState() : { mic: true, cam: CALL.type === "video", facing: "front" };
+      html = '<div class="call-stage">' +
+        (CALL.type === "video" ? '<video id="call-remote-video" class="call-remote" data-testid="call-remote-video" autoplay playsinline></video>' +
+                                 '<video id="call-local-video" class="call-local" data-testid="call-local-video" autoplay playsinline muted></video>' : "") +
+        '<div class="call-top"><img class="call-av small" src="' + m.photo + '" alt="">' +
+        '<div><div class="call-nm">' + esc(m.name) + '</div>' +
+        '<div class="call-sub" id="call-duration" data-testid="call-duration">0:00</div></div></div>' +
+        '<div class="call-controls">' +
+        '<button class="call-btn ctrl' + (st.mic ? "" : " off") + '" data-action="call-mute" data-testid="call-mute">' + icon(st.mic ? "mic" : "micOff") + "<span>" + esc(t("mute")) + "</span></button>" +
+        '<button class="call-btn ctrl" data-action="call-speaker" data-testid="call-speaker">' + icon("speaker") + "<span>" + esc(t("speaker")) + "</span></button>" +
+        (CALL.type === "video" ?
+          '<button class="call-btn ctrl' + (st.cam ? "" : " off") + '" data-action="call-cam" data-testid="call-cam">' + icon(st.cam ? "video" : "videoOff") + "<span>" + esc(t("camera")) + "</span></button>" +
+          '<button class="call-btn ctrl" data-action="call-switch" data-testid="call-switch">' + icon("switchCam") + "<span>" + esc(t("switchCamera")) + "</span></button>" : "") +
+        '<button class="call-btn decline" data-action="call-end" data-testid="call-end">' + icon("phoneDown") + "<span>" + esc(t("endCall")) + "</span></button>" +
+        "</div></div>";
+    }
+    ov.innerHTML = html;
+    ov.classList.add("show");
+    if (state === "incall" && CALL.type === "video") { attachLocalPreview(); attachRemotePreview(); }
   }
 
   /* ---------------- perfiles ---------------- */
@@ -837,7 +1337,7 @@
   function friendsStrip(friends) {
     if (!friends.length) return '<p class="empty">' + esc(t("noFriendsYet")) + "</p>";
     return '<div class="friends-strip">' + friends.map(function (f) {
-      return '<button class="fr" data-action="open-profile" data-email="' + esc(f.email) + '"><img src="' + f.photo + '" alt=""><span class="nm">' + esc(f.name.split(" ")[0]) + "</span></button>";
+      return '<button class="fr" data-action="open-profile" data-email="' + esc(f.email) + '"><img src="' + f.photo + '" alt=""><span class="nm">' + esc(f.name.split(" ")[0]) + presenceSlot(f.email) + "</span></button>";
     }).join("") + "</div>";
   }
   function emailVisible(m, relation) {
@@ -865,7 +1365,9 @@
         var acts = "";
         if (relation === "friend") {
           acts = '<span class="chip on">' + icon("check") + " " + esc(t("friendsNow")) + "</span>" +
-            '<button class="btn small" data-action="open-chat" data-email="' + esc(email) + '">' + icon("chat") + " " + esc(t("message")) + "</button>";
+            '<button class="btn small" data-action="open-chat" data-email="' + esc(email) + '">' + icon("chat") + " " + esc(t("message")) + "</button>" +
+            '<button class="btn ghost small" data-action="call-voice" data-email="' + esc(email) + '" data-testid="call-voice-btn">' + icon("phone") + " " + esc(t("callVoice")) + "</button>" +
+            '<button class="btn ghost small" data-action="call-video" data-email="' + esc(email) + '" data-testid="call-video-btn">' + icon("video") + " " + esc(t("callVideo")) + "</button>";
         } else if (relation === "outgoing") {
           acts = '<span class="chip">' + esc(t("requestSent")) + "</span>";
         } else if (relation === "incoming" && incoming) {
@@ -878,11 +1380,16 @@
         }
         if (email === ADMIN) {
           /* Contacto directo con el admin para cualquiera (nº 46). */
-          acts += '<button class="btn ghost small" data-action="open-chat" data-email="' + esc(email) + '">' + icon("shield") + " " + esc(t("contactAdmin")) + "</button>";
+          acts += '<button class="btn ghost small" data-action="open-chat" data-email="' + esc(email) + '">' + icon("shield") + " " + esc(t("contactAdmin")) + "</button>" +
+            '<button class="btn ghost small" data-action="call-voice" data-email="' + esc(email) + '" data-testid="call-voice-btn">' + icon("phone") + " " + esc(t("callVoice")) + "</button>" +
+            '<button class="btn ghost small" data-action="call-video" data-email="' + esc(email) + '" data-testid="call-video-btn">' + icon("video") + " " + esc(t("callVideo")) + "</button>";
         }
+        /* Bloqueo total (Batería 2): desde el perfil de cualquiera. */
+        acts += '<button class="btn danger small" data-action="block-user" data-email="' + esc(email) + '" data-testid="block-btn">' + icon("ban") + " " + esc(t("blockUser")) + "</button>";
         var html = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
           '<div class="card profile-head" data-testid="profile-page" data-email="' + esc(email) + '">' +
-          '<img class="big" src="' + m.photo + '" alt=""><div class="nm">' + esc(m.name) +
+          '<div class="profile-cover" data-testid="profile-cover">' + (m.cover ? '<img src="' + m.cover + '" alt="">' : "") + "</div>" +
+          '<img class="big" src="' + m.photo + '" alt=""><div class="nm">' + esc(m.name) + presenceSlot(email) +
           (email === ADMIN ? adminBadge() : "") + "</div>" +
           (m.username ? '<div class="un">@' + esc(m.username) + "</div>" : "") +
           '<div class="ph">' + esc(m.phrase || "") + "</div>" +
@@ -895,6 +1402,7 @@
         html += '<h2 class="sec">' + esc(t("myFriends")) + "</h2>";
         html += friends === null ? lockCard("friends") : friendsStrip(friends);
         $("#content").innerHTML = html;
+        paintPresenceBulbs();
         window.scrollTo(0, 0);
       });
   }
@@ -912,7 +1420,9 @@
     Promise.all([soft(Drive.getWall(ME.email, ME.email), []), soft(Drive.getAlbums(ME.email, ME.email), []), soft(Drive.getFriends(ME.email), [])])
       .then(function (res) {
         var wall = res[0] || [], albums = res[1] || [], friends = res[2];
+        FRIENDS_LIST = friends || [];
         var html = '<div class="card profile-head" data-testid="my-profile">' +
+          '<div class="profile-cover" data-testid="profile-cover">' + (ME.cover ? '<img src="' + ME.cover + '" alt="">' : "") + "</div>" +
           '<img class="big" src="' + ME.photo + '" alt=""><div class="nm" data-testid="my-name">' + esc(ME.name) +
           (ME.email === ADMIN ? adminBadge() : "") + "</div>" +
           (ME.username ? '<div class="un" data-testid="my-username">@' + esc(ME.username) + "</div>" : "") +
@@ -926,26 +1436,10 @@
           '<div class="card" style="margin-top:12px"><div class="field"><label>' + esc(t("albumName")) + '</label>' +
           '<input data-testid="album-name" placeholder="' + esc(t("albumName")) + '"></div>' +
           '<button class="btn small" data-action="album-create">' + icon("plusCircle") + " " + esc(t("newAlbum")) + "</button></div>";
-        html += '<h2 class="sec">' + esc(t("settings")) + "</h2>" +
-          '<div class="card"><div class="set-row"><div class="lbl">' + esc(t("language")) + '</div><div class="seg">' +
-          ["es", "en"].map(function (l) {
-            return '<button data-action="lang-set" data-lang="' + l + '" class="' + (I18N.lang === l ? "active" : "") + '">' +
-              (l === "es" ? "Español" : "English") + "</button>";
-          }).join("") + "</div></div>" +
-          '<div class="set-row" data-testid="theme-row"><div class="lbl">' + esc(t("theme")) + '</div><div class="seg">' +
-          [["dark", "themeDark"], ["light", "themeLight"]].map(function (o) {
-            return '<button data-action="theme-set" data-value="' + o[0] + '" class="' +
-              (currentTheme() === o[0] ? "active" : "") + '">' + esc(t(o[1])) + "</button>";
-          }).join("") + "</div></div>" +
-          '<h3 style="margin:18px 0 10px;font-size:15px">' + icon("lock") + " " + esc(t("privacy")) + "</h3>" +
-          privacyRow("posts", "privPosts", [["friends", "optFriends"], ["network", "optNetwork"]]) +
-          privacyRow("albums", "privAlbums", [["friends", "optFriends"], ["network", "optNetwork"]]) +
-          privacyRow("friendsList", "privFriends", [["friends", "optFriends"], ["network", "optNetwork"], ["onlyme", "optOnlyMe"]]) +
-          privacyRow("requests", "privRequests", [["all", "optAll"], ["none", "optNobody"]]) +
-          privacyRow("emailVis", "privEmail", [["nobody", "optNobodySee"], ["friends", "optFriends"], ["network", "optNetwork"]]) +
-          privacyRow("presenceVis", "privPresence", [["friends", "optFriends"], ["network", "optNetwork"], ["nobody", "optNobodySee"]]) +
-          '<button class="btn danger" data-action="signout" style="margin-top:8px">' + esc(t("signOut")) + "</button></div>";
+        /* v0.6: los Ajustes YA NO viven al final de Perfil — tienen
+         * su propia pestaña (engranaje) en la barra inferior. */
         $("#content").innerHTML = html;
+        paintPresenceBulbs();
         if (!fromNav) window.scrollTo(0, 0);
       });
   }
@@ -955,8 +1449,124 @@
       '<div class="field"><label>' + esc(t("phrase")) + '</label>' +
       '<input data-testid="edit-phrase" value="' + esc(ME.phrase || "") + '"></div>' +
       '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost small" data-action="avatar-change">' + icon("image") + " " + esc(t("changePhoto")) + "</button>" +
+      '<button class="btn ghost small" data-action="cover-change">' + icon("image") + " " + esc(t("changeCover")) + "</button>" +
       '<button class="btn small" data-action="profile-save">' + esc(t("save")) + "</button>" +
       '<button class="btn ghost small" data-action="profile-cancel">' + esc(t("cancel")) + "</button></div></div>";
+  }
+
+  /* ==================== AJUSTES (v0.6) ====================
+   * Pantalla ÚNICA de ajustes tras el engranaje de la barra
+   * inferior (fuera de Perfil, por orden del dueño). REGLA: cada
+   * interruptor hace algo real y persiste — nada decorativo:
+   *  · Cuenta: nombre, frase, foto y portada (updateProfile).
+   *  · Apariencia: tema e idioma (locales, inmediatos).
+   *  · Privacidad: las 5 claves de privacy del registro.
+   *  · Presencia: presenceVis (el bombillo verde/rojo la respeta).
+   *  · Avisos: notifPrefs por tipo — el portero no crea los
+   *    apagados, el correo los respeta y la app no los muestra ni
+   *    los cuenta.
+   *  · Llamadas y mensajes: chatPrefs — «visto» (mi app deja de
+   *    marcar leído) y tono de llamada entrante.
+   *  · Datos: exportar lo propio (JSON), limpiar la caché local de
+   *    configuraciones, borrar mi cuenta (borrado total, nº 44).
+   *  · Bloqueados: lista con desbloqueo (el bloqueo es total).
+   *  · Ayuda: normas escritas y contacto directo con el admin.
+   *  · Admin (solo el admin): entrada a su panel (con anuncios). */
+  var BLOCKED_CACHE = null;
+  function prefRow(kind, key, labelKey) {
+    var prefs = kind === "notif" ? (ME.notifPrefs || {}) : (ME.chatPrefs || {});
+    var cur = prefs[key] !== false;
+    return '<div class="set-row" data-testid="' + (kind === "notif" ? "notifpref-" : "chatpref-") + key + '"><div class="lbl">' + esc(t(labelKey)) + '</div><div class="seg">' +
+      [["on", "optOn"], ["off", "optOff"]].map(function (o) {
+        var active = (o[0] === "on") === cur;
+        return '<button data-action="' + (kind === "notif" ? "notif-pref" : "chat-pref") + '" data-key="' + key + '" data-value="' + o[0] + '" class="' +
+          (active ? "active" : "") + '">' + esc(t(o[1])) + "</button>";
+      }).join("") + "</div></div>";
+  }
+  function renderSettings() {
+    LAST_VIEW = renderSettings;
+    NOTIF_OPEN = false;
+    if (BLOCKED_CACHE === null) {
+      soft(Drive.getBlocked(ME.email), []).then(function (list) {
+        BLOCKED_CACHE = list || [];
+        if (TAB === "settings" && !NAV.length) renderSettings();
+      });
+    }
+    var blocked = BLOCKED_CACHE || [];
+    var html = '<h2 class="sec">' + icon("gear") + " " + esc(t("settings")) + "</h2>";
+    /* Cuenta */
+    html += '<div class="card"><h3 class="set-h">' + icon("user") + " " + esc(t("settingsAccount")) + "</h3>" +
+      '<div class="profile-cover small-cover" data-testid="profile-cover">' + (ME.cover ? '<img src="' + ME.cover + '" alt="">' : "") + "</div>" +
+      '<div style="display:flex;gap:12px;align-items:center;margin-bottom:12px"><img src="' + ME.photo + '" alt="" style="width:56px;height:56px;border-radius:50%">' +
+      '<div><div style="font-weight:800">' + esc(ME.name) + '</div><div class="ph">' + (ME.username ? "@" + esc(ME.username) + " · " : "") + esc(ME.email) + "</div></div></div>" +
+      '<div class="field"><label>' + esc(t("name")) + '</label><input data-testid="set-name" value="' + esc(ME.name) + '"></div>' +
+      '<div class="field"><label>' + esc(t("phrase")) + '</label><input data-testid="set-phrase" value="' + esc(ME.phrase || "") + '"></div>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost small" data-action="avatar-change">' + icon("image") + " " + esc(t("changePhoto")) + "</button>" +
+      '<button class="btn ghost small" data-action="cover-change">' + icon("image") + " " + esc(t("changeCover")) + "</button>" +
+      '<button class="btn small" data-action="settings-save-profile" data-testid="settings-save">' + esc(t("save")) + "</button></div></div>";
+    /* Apariencia */
+    html += '<div class="card"><h3 class="set-h">' + icon("article") + " " + esc(t("settingsAppearance")) + "</h3>" +
+      '<div class="set-row" data-testid="theme-row"><div class="lbl">' + esc(t("theme")) + '</div><div class="seg">' +
+      [["dark", "themeDark"], ["light", "themeLight"]].map(function (o) {
+        return '<button data-action="theme-set" data-value="' + o[0] + '" class="' +
+          (currentTheme() === o[0] ? "active" : "") + '">' + esc(t(o[1])) + "</button>";
+      }).join("") + "</div></div>" +
+      '<div class="set-row"><div class="lbl">' + esc(t("language")) + '</div><div class="seg">' +
+      ["es", "en"].map(function (l) {
+        return '<button data-action="lang-set" data-lang="' + l + '" class="' + (I18N.lang === l ? "active" : "") + '">' +
+          (l === "es" ? "Español" : "English") + "</button>";
+      }).join("") + "</div></div></div>";
+    /* Privacidad */
+    html += '<div class="card"><h3 class="set-h">' + icon("lock") + " " + esc(t("privacy")) + "</h3>" +
+      privacyRow("posts", "privPosts", [["friends", "optFriends"], ["network", "optNetwork"]]) +
+      privacyRow("albums", "privAlbums", [["friends", "optFriends"], ["network", "optNetwork"]]) +
+      privacyRow("friendsList", "privFriends", [["friends", "optFriends"], ["network", "optNetwork"], ["onlyme", "optOnlyMe"]]) +
+      privacyRow("requests", "privRequests", [["all", "optAll"], ["none", "optNobody"]]) +
+      privacyRow("emailVis", "privEmail", [["nobody", "optNobodySee"], ["friends", "optFriends"], ["network", "optNetwork"]]) +
+      '<p class="empty" style="padding-top:2px">' + esc(t("albumsPrivacyNote")) + "</p></div>";
+    /* Presencia */
+    html += '<div class="card"><h3 class="set-h">' + icon("bell") + " " + esc(t("settingsPresence")) + "</h3>" +
+      privacyRow("presenceVis", "privPresence", [["friends", "optFriends"], ["network", "optNetwork"], ["nobody", "optNobodySee"]]) +
+      '<p class="empty" style="padding-top:2px">' + esc(t("presenceExpl")) + "</p></div>";
+    /* Avisos por tipo */
+    html += '<div class="card"><h3 class="set-h">' + icon("bell") + " " + esc(t("notifications")) + "</h3>" +
+      prefRow("notif", "messages", "notifMessages") +
+      prefRow("notif", "calls", "notifCalls") +
+      prefRow("notif", "friendPosts", "notifFriendPosts") +
+      prefRow("notif", "requests", "notifRequests") +
+      prefRow("notif", "likesComments", "notifLikesComments") +
+      prefRow("notif", "adminAnnouncements", "notifAnnouncements") + "</div>";
+    /* Llamadas y mensajes */
+    html += '<div class="card"><h3 class="set-h">' + icon("chat") + " " + esc(t("settingsChat")) + "</h3>" +
+      prefRow("chat", "readReceipts", "prefReadReceipts") +
+      prefRow("chat", "ringtone", "prefRingtone") + "</div>";
+    /* Bloqueados */
+    html += '<div class="card"><h3 class="set-h">' + icon("ban") + " " + esc(t("blockedUsers")) + '</h3><div data-testid="blocked-list">' +
+      (blocked.length ? blocked.map(function (b) {
+        return '<div class="person" data-testid="blocked" data-email="' + esc(b.email) + '"><img src="' + b.photo + '" alt="">' +
+          '<div class="sp"><div class="nm">' + esc(b.name) + '</div><div class="ph">' + esc(b.email) + "</div></div>" +
+          '<button class="btn ghost small" data-action="unblock" data-email="' + esc(b.email) + '">' + esc(t("unblock")) + "</button></div>";
+      }).join("") : '<p class="empty">' + esc(t("noBlocked")) + "</p>") + "</div></div>";
+    /* Datos */
+    html += '<div class="card"><h3 class="set-h">' + icon("download") + " " + esc(t("settingsData")) + "</h3>" +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost small" data-action="export-data" data-testid="export-btn">' + icon("download") + " " + esc(t("exportData")) + "</button>" +
+      '<button class="btn ghost small" data-action="clear-cache" data-testid="clear-cache-btn">' + icon("refresh") + " " + esc(t("clearCache")) + "</button></div>" +
+      '<div id="export-zone"></div>' +
+      '<div style="margin-top:16px"><button class="btn danger small" data-action="delete-account" data-testid="delete-account-btn">' + icon("trash") + " " + esc(t("deleteAccount")) + "</button></div></div>";
+    /* Ayuda */
+    html += '<div class="card"><h3 class="set-h">' + icon("book") + " " + esc(t("settingsHelp")) + "</h3>" +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost small" data-action="rules-open" data-testid="rules-btn">' + icon("book") + " " + esc(t("rulesTitle")) + "</button>" +
+      (ME.email !== ADMIN ? '<button class="btn ghost small" data-action="open-chat" data-email="' + esc(ADMIN) + '">' + icon("shield") + " " + esc(t("contactAdmin")) + "</button>" : "") + "</div>" +
+      '<div id="rules-zone"></div>' +
+      '<p class="empty" style="padding-top:10px">Jared\'s Scrolling · v0.6</p></div>';
+    /* Admin */
+    if (ME.email === ADMIN) {
+      html += '<div class="card"><h3 class="set-h">' + icon("shield") + " " + esc(t("adminPanel")) + "</h3>" +
+        '<button class="btn small" data-action="open-admin" data-testid="settings-admin">' + icon("shield") + " " + esc(t("adminPanel")) + "</button></div>";
+    }
+    html += '<button class="btn danger" data-action="signout" style="margin-top:4px">' + esc(t("signOut")) + "</button>";
+    $("#content").innerHTML = html;
+    window.scrollTo(0, 0);
   }
 
   /* ---------------- álbum ---------------- */
@@ -1005,6 +1615,9 @@
     Promise.all([soft(Drive.adminGetMembers(ME.email), []), soft(Drive.getAllPosts(), [])]).then(function (res) {
       var members = res[0], posts = res[1];
       var html = '<h2 class="sec">' + icon("shield") + " " + esc(t("adminPanel")) + "</h2>" +
+        '<div class="card" data-testid="announce-card"><h3 class="set-h">' + icon("bell") + " " + esc(t("announceTitle")) + "</h3>" +
+        '<div class="field"><input data-testid="announce-input" placeholder="' + esc(t("announcePh")) + '"></div>' +
+        '<button class="btn small" data-action="announce-send" data-testid="announce-send">' + esc(t("announceTitle")) + "</button></div>" +
         '<h2 class="sec">' + esc(t("members")) + '</h2><div data-testid="admin-members">' +
         members.map(function (m) {
           var right = m.email === ME.email ? '<span class="tag-admin">' + esc(t("demoAdminNote")) + "</span>"
@@ -1083,7 +1696,7 @@
 
     switch (action) {
       case "refresh": renderFeed(); break;
-      case "theme-set": applyTheme(el.getAttribute("data-value")); renderMyProfile(); break;
+      case "theme-set": applyTheme(el.getAttribute("data-value")); rerenderCurrent(); break;
       case "story-add":
         pickPhoto(function (dataUrl) { Drive.addStory(ME.email, dataUrl).then(function () { renderFeed(); }); });
         break;
@@ -1101,11 +1714,11 @@
       }
       case "like": {
         var pid = currentPostId(el);
-        Drive.toggleLike(ME.email, pid).then(rerenderCurrent);
+        Drive.toggleLike(ME.email, pid).then(rerenderCurrent, rerenderCurrent);
         break;
       }
       case "react": {
-        Drive.toggleReaction(ME.email, currentPostId(el), el.getAttribute("data-emoji")).then(rerenderCurrent);
+        Drive.toggleReaction(ME.email, currentPostId(el), el.getAttribute("data-emoji")).then(rerenderCurrent, rerenderCurrent);
         break;
       }
       case "comments-toggle": {
@@ -1151,12 +1764,21 @@
           if (commentDraft.photo) opts.photo = commentDraft.photo;
         }
         if (!text && !opts.photo) break;
+        /* v0.6: pintado optimista al instante (eco del adaptador);
+         * la confirmación llega en segundo plano. */
+        commentDraft = { postId: null, parentId: null, replyName: "", photo: null };
         Drive.addComment(ME.email, pidC, text, opts).then(function () {
-          commentDraft = { postId: null, parentId: null, replyName: "", photo: null };
           rerenderCurrent();
         }).catch(function (err) {
           if (String(err.message).indexOf("COMMENT_NOT_ALLOWED") >= 0) toast(t("onlyFriendsComment"));
+          rerenderCurrent();
         });
+        rerenderCurrent();
+        break;
+      }
+      case "comment-retry": {
+        Drive.retryComment(ME.email, currentPostId(el), el.getAttribute("data-comment-id"))
+          .then(rerenderCurrent, rerenderCurrent);
         break;
       }
       case "delete-post": {
@@ -1205,11 +1827,31 @@
         var locEl = $("[data-testid='post-location']");
         var loc = locEl ? (locEl.value || "").trim() : "";
         if (!textP && !publishDraft.photos.length) break;
-        Drive.createPost(ME.email, { text: textP, photos: publishDraft.photos, location: loc }).then(function () {
-          publishDraft = { photos: [], albumId: null, text: "", location: "" };
+        var draftData = { text: textP, photos: publishDraft.photos.slice(), location: loc };
+        publishDraft = { photos: [], albumId: null, text: "", location: "" };
+        /* v0.6: el post se pinta AL INSTANTE en el feed como
+         * pendiente (PENDING_POSTS); la confirmación llega por el
+         * evento postEcho y, si falla, queda marcado con reintento. */
+        Drive.createPost(ME.email, draftData).then(function (post) {
+          post._data = draftData;
+          PENDING_POSTS.unshift(post);
           toast(t("postPublished"));
           showTab("feed");
         }).catch(function (err) { toast(String(err.message)); });
+        showTab("feed");
+        break;
+      }
+      case "post-retry": {
+        var failedPost = PENDING_POSTS.filter(function (p) { return p.id === el.getAttribute("data-post-id"); })[0];
+        if (!failedPost || !failedPost._data) break;
+        var oldId = failedPost.id;
+        PENDING_POSTS = PENDING_POSTS.filter(function (p) { return p.id !== oldId; });
+        Drive.createPost(ME.email, failedPost._data).then(function (post) {
+          post._data = failedPost._data;
+          PENDING_POSTS.unshift(post);
+          paintFeed();
+        });
+        paintFeed();
         break;
       }
       case "friend-add": {
@@ -1240,10 +1882,11 @@
       case "chat-photo": {
         var otherPh = el.getAttribute("data-email");
         pickPhoto(function (dataUrl) {
+          /* v0.6: la foto se pinta al instante como enviando. */
           Drive.sendMessage(ME.email, otherPh, "", { photo: dataUrl }).then(function () {
-            NAV.pop();
-            renderChat(otherPh);
+            paintChatMessages(otherPh);
           }).catch(function () { toast(t("genericError")); });
+          paintChatMessages(otherPh);
         });
         break;
       }
@@ -1277,17 +1920,31 @@
         var inp = $("[data-testid='chat-input']");
         var txt = (inp.value || "").trim();
         if (!txt) break;
+        inp.value = "";
+        /* v0.6: la burbuja se pinta AL INSTANTE como «enviando»
+         * (eco optimista) y se confirma en segundo plano; la vista
+         * ya no se reconstruye esperando a la red. */
         Drive.sendMessage(ME.email, other, txt).then(function () {
-          NAV.pop();
-          renderChat(other);
+          paintChatMessages(other);
         });
+        paintChatMessages(other);
+        break;
+      }
+      case "msg-retry": {
+        Drive.retryMessage(ME.email, el.getAttribute("data-email"), el.getAttribute("data-msg-id"))
+          .then(function () { paintChatMessages(CHAT_OPEN); });
         break;
       }
       case "profile-edit": renderEditProfile(); break;
       case "profile-cancel": renderMyProfile(); break;
       case "avatar-change":
         pickPhoto(function (dataUrl) {
-          Drive.updateProfile(ME.email, { photo: dataUrl }).then(function (m) { ME = m; DIR[ME.email] = m; renderMyProfile(); });
+          Drive.updateProfile(ME.email, { photo: dataUrl }).then(function (m) { ME = m; DIR[ME.email] = m; rerenderCurrent(); });
+        });
+        break;
+      case "cover-change":
+        pickPhoto(function (dataUrl) {
+          Drive.updateProfile(ME.email, { cover: dataUrl }).then(function (m) { ME = m; DIR[ME.email] = m; rerenderCurrent(); });
         });
         break;
       case "profile-save": {
@@ -1308,7 +1965,7 @@
         Drive.updatePrivacy(ME.email, priv).then(function (m) {
           ME = m; DIR[ME.email] = m;
           toast(t("privacySaved"));
-          renderMyProfile();
+          rerenderCurrent();
         });
         break;
       }
@@ -1376,8 +2033,109 @@
         break;
       }
       case "signout":
+        /* v0.6: marca de salida inmediata (el bombillo se apaga en
+         * segundos en los demás teléfonos). */
+        try { Drive.clearPresence(ME.email); } catch (e) {}
         Drive.signOut().then(function () { location.reload(); });
         break;
+      /* ---------- v0.6: llamadas ---------- */
+      case "call-voice": startCall(el.getAttribute("data-email"), "audio"); break;
+      case "call-video": startCall(el.getAttribute("data-email"), "video"); break;
+      case "call-accept": acceptCall(); break;
+      case "call-decline": declineCall(); break;
+      case "call-end": endCall(); break;
+      case "call-mute":
+        if (CALL && CALL.room) CALL.room.setMic(!CALL.room.localState().mic).then(renderCallOverlay);
+        break;
+      case "call-cam":
+        if (CALL && CALL.room) CALL.room.setCam(!CALL.room.localState().cam).then(function () { renderCallOverlay(); attachLocalPreview(); });
+        break;
+      case "call-switch":
+        if (CALL && CALL.room) CALL.room.switchCamera().then(function () { renderCallOverlay(); attachLocalPreview(); });
+        break;
+      case "call-speaker":
+        nativeCall("callSpeaker");
+        toast(t("speaker"));
+        break;
+      /* ---------- v0.6: ajustes ---------- */
+      case "open-admin": NAV.push(function () { showTab("settings"); }); renderAdmin(); break;
+      case "settings-save-profile": {
+        var snm = $("[data-testid='set-name']").value;
+        var sph = $("[data-testid='set-phrase']").value;
+        Drive.updateProfile(ME.email, { name: snm, phrase: sph }).then(function (m) {
+          ME = m; DIR[ME.email] = m;
+          toast(t("profileSaved"));
+          renderSettings();
+        });
+        break;
+      }
+      case "notif-pref": case "chat-pref": {
+        var pKey = el.getAttribute("data-key");
+        var pOn = el.getAttribute("data-value") === "on";
+        var patch = {};
+        patch[pKey] = pOn;
+        Drive.updatePrefs(ME.email, action === "notif-pref" ? { notifPrefs: patch } : { chatPrefs: patch })
+          .then(function (m) { ME = m; DIR[ME.email] = m; renderSettings(); })
+          .catch(function () { toast(t("genericError")); });
+        break;
+      }
+      case "block-user": {
+        var bEmail = el.getAttribute("data-email");
+        confirmModal(t("confirmBlock")).then(function (ok) {
+          if (!ok) return;
+          Drive.blockUser(ME.email, bEmail).then(function () {
+            BLOCKED_CACHE = null;
+            toast(t("blockedOk"));
+            refreshDirectory().then(function () { showTab("friends"); });
+          }).catch(function () { toast(t("genericError")); });
+        });
+        break;
+      }
+      case "unblock": {
+        var uEmail = el.getAttribute("data-email");
+        Drive.unblockUser(ME.email, uEmail).then(function () {
+          BLOCKED_CACHE = null;
+          toast(t("unblockedOk"));
+          renderSettings();
+        }).catch(function () { toast(t("genericError")); });
+        break;
+      }
+      case "export-data":
+        Drive.exportMyData(ME.email).then(function (data) {
+          var zone = $("#export-zone");
+          if (zone) zone.innerHTML = '<textarea data-testid="export-json" readonly rows="8">' +
+            esc(JSON.stringify(data, null, 1)) + "</textarea>";
+        }).catch(function () { toast(t("genericError")); });
+        break;
+      case "clear-cache":
+        ["js_firebase_config", "js_gatekeeper_url", "js_livekit_config"].forEach(function (k) {
+          try { localStorage.removeItem(k); } catch (e) {}
+        });
+        toast(t("cacheCleared"));
+        break;
+      case "delete-account":
+        confirmModal(t("confirmDeleteAccount")).then(function (ok) {
+          if (!ok) return;
+          Drive.deleteMyAccount(ME.email).then(function () { location.reload(); })
+            .catch(function () { toast(t("genericError")); });
+        });
+        break;
+      case "rules-open": {
+        var rz = $("#rules-zone");
+        if (rz) rz.innerHTML = '<div class="card" style="margin-top:10px"><h3 class="set-h">' + esc(t("rulesTitle")) + "</h3>" +
+          '<p style="white-space:pre-line;line-height:1.55">' + esc(t("rulesText")) + "</p></div>";
+        break;
+      }
+      case "announce-send": {
+        var aInp = $("[data-testid='announce-input']");
+        var aTxt = (aInp.value || "").trim();
+        if (!aTxt) break;
+        Drive.adminAnnounce(ME.email, aTxt).then(function () {
+          toast(t("announcedOk"));
+          renderAdmin();
+        }).catch(function () { toast(t("genericError")); });
+        break;
+      }
     }
   });
   $("#btn-search").addEventListener("click", function () { if (ME) renderSearch(); });

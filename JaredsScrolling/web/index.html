@@ -293,6 +293,70 @@ try{document.documentElement.setAttribute("data-theme",localStorage.getItem("js_
   @keyframes recPulse{0%,100%{opacity:1;transform:scale(1);}50%{opacity:.45;transform:scale(.82);}}
   .rec-label{flex:1;font-size:14.5px;font-weight:700;color:var(--danger);}
   .rec-label #voice-timer{color:var(--text);font-variant-numeric:tabular-nums;}
+  /* ===== v0.6: bombillo de presencia, llamadas, ajustes y pase
+   * de diseño interior (violeta eléctrico en capas) ===== */
+  .bulb{display:inline-block;width:10px;height:10px;border-radius:50%;margin-left:7px;vertical-align:1px;flex:none;}
+  .bulb.on{background:#22c55e;box-shadow:0 0 0 3px rgba(34,197,94,.20),0 0 8px rgba(34,197,94,.55);}
+  .bulb.off{background:#ef4444;box-shadow:0 0 0 3px rgba(239,68,68,.16);}
+  #chat-presence .bulb{margin-left:0;margin-right:3px;}
+  .presence-slot{display:inline-flex;align-items:center;}
+  .bubble.me{background:linear-gradient(135deg,#7c3aed,#5b21b6 60%,#4c1d95);color:#fff;border-color:transparent;}
+  html[data-theme="light"] .bubble.me{background:linear-gradient(135deg,#8b5cf6,#6d28d9);color:#fff;}
+  .bubble.failed{outline:2px solid var(--danger);opacity:.92;}
+  .msg-status.failed{color:#fecaca;display:block;}
+  html[data-theme="light"] .msg-status.failed{color:#b91c1c;}
+  .retry-btn{background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.4);color:inherit;border-radius:999px;
+    padding:2px 10px;font-size:11px;font-weight:800;margin-left:6px;cursor:pointer;}
+  .msg-call{margin:10px auto;max-width:82%;text-align:center;font-size:12.5px;font-weight:700;color:var(--muted);
+    background:var(--surface2);border:1px solid var(--border);border-radius:999px;padding:6px 14px;width:fit-content;}
+  .msg-call .ic-svg{width:14px;height:14px;vertical-align:-2.5px;color:var(--accent);}
+  .post-status{margin:0 0 10px;padding:7px 12px;border-radius:10px;font-size:12.5px;font-weight:700;
+    display:flex;align-items:center;gap:8px;}
+  .post-status.pending{background:rgba(162,89,255,.14);color:var(--accent);border:1px solid rgba(162,89,255,.4);}
+  .post-status.failed{background:rgba(239,68,68,.13);color:#f87171;border:1px solid rgba(239,68,68,.45);}
+  .post-pending{opacity:.78;}
+  .comment-status{font-size:11px;font-weight:700;opacity:.85;}
+  .comment-status.failed{color:#f87171;}
+  nav.tabbar button.active{position:relative;}
+  nav.tabbar button.active::before{content:"";position:absolute;top:0;left:50%;transform:translateX(-50%);
+    width:26px;height:3px;border-radius:0 0 4px 4px;background:linear-gradient(90deg,var(--accent),var(--accent2));}
+  .profile-cover{height:118px;border-radius:14px;margin:-6px -6px 10px;overflow:hidden;position:relative;
+    background:linear-gradient(120deg,#2e1065,#6d28d9 55%,#2563eb);}
+  .profile-cover img{width:100%;height:100%;object-fit:cover;display:block;}
+  .profile-cover.small-cover{height:74px;margin:0 0 12px;}
+  .profile-head{background:linear-gradient(180deg,rgba(139,61,255,.10),var(--surface) 55%);}
+  .set-h{margin:2px 0 14px;font-size:15.5px;display:flex;align-items:center;gap:7px;}
+  .set-h .ic-svg{width:18px;height:18px;color:var(--accent);}
+  textarea[data-testid="export-json"]{width:100%;box-sizing:border-box;margin-top:12px;background:var(--surface2);
+    color:var(--text);border:1px solid var(--border);border-radius:10px;padding:10px;font-size:11.5px;}
+  .chat-call-btns{display:flex;gap:6px;margin-left:auto;}
+  #call-overlay{position:fixed;inset:0;z-index:90;display:none;background:radial-gradient(120% 100% at 50% 0%,#2e1065 0%,#0b0c0f 62%);color:#fff;}
+  #call-overlay.show{display:block;}
+  .call-card{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:24px;}
+  .call-av{width:104px;height:104px;border-radius:50%;object-fit:cover;box-shadow:0 0 0 4px rgba(162,89,255,.45),0 14px 34px rgba(0,0,0,.5);}
+  .call-av.small{width:52px;height:52px;}
+  .call-nm{font-size:23px;font-weight:800;text-align:center;}
+  .call-sub{font-size:14.5px;color:#cdbcf5;font-weight:600;}
+  .call-row{display:flex;gap:44px;margin-top:38px;}
+  .call-btn{display:flex;flex-direction:column;align-items:center;gap:7px;background:none;border:none;color:#fff;cursor:pointer;font-size:12.5px;font-weight:700;}
+  .call-btn .ic-svg{width:27px;height:27px;}
+  .call-btn.accept,.call-btn.decline{width:68px;height:68px;border-radius:50%;justify-content:center;flex-direction:row;}
+  .call-btn.accept span,.call-btn.decline span{display:none;}
+  .call-btn.accept{background:#22c55e;box-shadow:0 10px 26px rgba(34,197,94,.45);}
+  .call-btn.decline{background:#ef4444;box-shadow:0 10px 26px rgba(239,68,68,.45);}
+  .call-stage{position:absolute;inset:0;display:flex;flex-direction:column;}
+  .call-remote{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000;}
+  .call-local{position:absolute;top:calc(env(safe-area-inset-top, 0px) + 76px);right:14px;width:104px;height:148px;
+    object-fit:cover;border-radius:14px;border:2px solid rgba(255,255,255,.5);background:#111;z-index:3;}
+  .call-top{position:relative;z-index:2;display:flex;gap:12px;align-items:center;padding:calc(env(safe-area-inset-top, 0px) + 16px) 16px 0;}
+  .call-top .call-nm{font-size:18px;text-align:left;}
+  .call-top .call-sub{font-variant-numeric:tabular-nums;}
+  .call-controls{position:relative;z-index:2;margin-top:auto;display:flex;gap:15px;justify-content:center;flex-wrap:wrap;
+    padding:18px 14px calc(env(safe-area-inset-bottom, 0px) + 22px);}
+  .call-btn.ctrl{width:60px;height:76px;border-radius:18px;background:rgba(255,255,255,.13);justify-content:center;padding-top:8px;}
+  .call-btn.ctrl.off{background:rgba(239,68,68,.35);}
+  .call-btn.ctrl .ic-svg{width:24px;height:24px;}
+  .call-controls .call-btn.decline{width:60px;height:60px;align-self:center;}
 </style>
 </head>
 <body>
@@ -327,6 +391,7 @@ try{document.documentElement.setAttribute("data-theme",localStorage.getItem("js_
 <input type="file" id="filePicker" accept="image/*" style="display:none">
 <input type="file" id="audioPicker" accept="audio/*" style="display:none">
 <div id="story-viewer"></div>
+<div id="call-overlay"></div>
 <div id="toast"></div>
 <div id="modal-veil"><div id="modal-box"><p id="modal-text"></p>
   <div class="row">
@@ -338,6 +403,7 @@ try{document.documentElement.setAttribute("data-theme",localStorage.getItem("js_
 <script src="config.js"></script>
 <script src="i18n.js"></script>
 <script src="realtime.js"></script>
+<script src="calls.js"></script>
 <script src="drive.js"></script>
 <script src="app.js"></script>
 </body>

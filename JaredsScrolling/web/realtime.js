@@ -49,6 +49,14 @@
  *   setPresence(email, ts) / deletePresence(email) -> Promise
  *   onPresence(cb) -> unsub            cb({email: ts})
  *   putMember(doc) / deleteMemberDeep(email) -> Promise
+ *   --- v0.6 ---
+ *   putStory(doc) -> Promise           historia (miniatura; el original, en Drive)
+ *   onStories(authors, cb) -> unsub    cb([docs de historias vivas])
+ *   createCall(doc) -> Promise         señalización de llamada (colección calls)
+ *   updateCallState(id, patch) -> Promise
+ *   onCall(id, cb) -> unsub            cb(doc|null); DENIEGA a no participantes
+ *   onCalls(email, cb) -> unsub        cb([docs donde participo])
+ *   deleteOwnAccount(email) -> Promise borrado propio en Firestore (nº 44)
  */
 (function () {
   "use strict";
@@ -171,6 +179,7 @@
         tx.set(convRef, {
           participants: msg.participants, lastText: msg.text || "",
           lastPhoto: !!msg.photo, lastAudio: !!msg.audio,
+          lastCall: msg.call || null,
           lastTs: msg.ts, lastFrom: msg.from, unread: unread
         }, { merge: true });
       });
@@ -203,7 +212,7 @@
           out.push({ "with": other,
                      last: { from: v.lastFrom, to: other === v.lastFrom ? email : other,
                              text: v.lastText || "", photo: v.lastPhoto ? "1" : null,
-                             audio: v.lastAudio ? "1" : null, ts: v.lastTs || 0 },
+                             audio: v.lastAudio ? "1" : null, call: v.lastCall || null, ts: v.lastTs || 0 },
                      unread: (v.unread && v.unread[email]) || 0 });
         });
         out.sort(function (a, b) { return b.last.ts - a.last.ts; });
@@ -306,6 +315,85 @@
       snap.forEach(function (d) { batch.delete(d.ref); });
       return batch.commit();
     });
+  };
+  /* ================= v0.6: historias y llamadas =================
+   * Historias: el documento lleva la MINIATURA (el original queda en
+   * Drive vía portero, como los posts); la caducidad de 24 h se
+   * aplica al leer, igual que en el portero. Llamadas: señalización
+   * pura (el medio va por LiveKit); las reglas de firestore.rules
+   * exigen amistad y participación — ni el admin entra en llamadas
+   * ajenas. */
+  FirestoreTransport.prototype.putStory = function (doc) {
+    return this.db.collection("stories").doc(doc.id).set(doc).then(function () { return doc; });
+  };
+  FirestoreTransport.prototype.onStories = function (authors, cb) {
+    if (!authors || !authors.length) { cb([]); return function () {}; }
+    var un = this.db.collection("stories")
+      .where("author", "in", authors.slice(0, 30))
+      .onSnapshot(function (snap) {
+        var cutoff = Date.now() - 24 * 3600e3;
+        var out = [];
+        snap.forEach(function (d) {
+          var v = d.data();
+          if (v.ts > cutoff) out.push(v);
+        });
+        out.sort(function (a, b) { return b.ts - a.ts; });
+        cb(out);
+      }, function () {});
+    return this._track(un);
+  };
+  FirestoreTransport.prototype.createCall = function (doc) {
+    return this.db.collection("calls").doc(doc.id).set(doc).then(function () { return doc; });
+  };
+  FirestoreTransport.prototype.updateCallState = function (id, patch) {
+    return this.db.collection("calls").doc(id).update(patch).then(function () { return true; });
+  };
+  FirestoreTransport.prototype.onCall = function (id, cb) {
+    var self = this;
+    var ref = this.db.collection("calls").doc(id);
+    return ref.get().then(function (snap) {
+      if (!snap.exists) throw new Error("CALL_NOT_FOUND");
+      var v = snap.data();
+      if ((v.participants || []).indexOf(self.email) < 0) throw new Error("PERMISSION_DENIED");
+      var un = ref.onSnapshot(function (s2) {
+        cb(s2.exists ? s2.data() : null);
+      }, function () {});
+      return self._track(un);
+    });
+  };
+  FirestoreTransport.prototype.onCalls = function (email, cb) {
+    if (email !== this.email) throw new Error("PERMISSION_DENIED");
+    var un = this.db.collection("calls")
+      .where("participants", "array-contains", email)
+      .onSnapshot(function (snap) {
+        var out = [];
+        snap.forEach(function (d) { out.push(d.data()); });
+        out.sort(function (a, b) { return b.createdAt - a.createdAt; });
+        cb(out);
+      }, function () {});
+    return this._track(un);
+  };
+  /* Borrado de la PROPIA cuenta en Firestore (nº 44): proyección,
+   * presencia, avisos e historias fuera; los posts quedan marcados
+   * borrados (las reglas no permiten delete en posts). Los mensajes
+   * ya entregados quedan en el historial del otro, como en cualquier
+   * red: el borrado total de la vía del portero sí los elimina de
+   * Drive. Lo ejerce el propio miembro desde Ajustes. */
+  FirestoreTransport.prototype.deleteOwnAccount = function (email) {
+    var self = this;
+    if (email !== this.email) return Promise.reject(new Error("PERMISSION_DENIED"));
+    var batch = this.db.batch();
+    batch.delete(this.db.collection("members").doc(email));
+    batch.delete(this.db.collection("presence").doc(email));
+    batch.delete(this.db.collection("notifications").doc(email));
+    return this.db.collection("posts").where("author", "==", email).get()
+      .then(function (snap) {
+        snap.forEach(function (d) { batch.update(d.ref, { deleted: true }); });
+        return self.db.collection("stories").where("author", "==", email).get();
+      }).then(function (snap2) {
+        snap2.forEach(function (d) { batch.delete(d.ref); });
+        return batch.commit();
+      });
   };
 
   /* ============================ sesión ============================ */

@@ -1,4 +1,4 @@
-// Jared's Scrolling — reglas de seguridad de Firestore (v0.5).
+// Jared's Scrolling — reglas de seguridad de Firestore (v0.6).
 //
 // Modelo: el registro de miembros MANDA en el portero/Drive
 // (directory/members.json). Firestore guarda la copia viva: la
@@ -40,6 +40,13 @@ service cloud.firestore {
     function areFriends(a, b) {
       return (memberExists(a) && friendsDoc(a).friends.hasAny([b])) ||
              (memberExists(b) && friendsDoc(b).friends.hasAny([a]));
+    }
+    // Bloqueo total (Batería 2): si uno de los dos bloqueó al otro,
+    // no hay mensajes ni llamadas entre ellos. La lista vive en la
+    // proyección del propio miembro (members/{email}.blocked).
+    function blockedEither(a, b) {
+      return (memberExists(a) && friendsDoc(a).get('blocked', []).hasAny([b])) ||
+             (memberExists(b) && friendsDoc(b).get('blocked', []).hasAny([a]));
     }
     function canSeePost(post) {
       return post.author == myEmail() || isAdmin() ||
@@ -103,6 +110,7 @@ service cloud.firestore {
           && request.resource.data.from == myEmail()
           && myEmail() in request.resource.data.participants
           && request.resource.data.participants.size() == 2
+          && !blockedEither(myEmail(), request.resource.data.to)
           && (areFriends(myEmail(), request.resource.data.to)
               || request.resource.data.to == 'jacoberis@gmail.com'
               || myEmail() == 'jacoberis@gmail.com');
@@ -129,6 +137,53 @@ service cloud.firestore {
     match /presence/{email} {
       allow read: if isMember();
       allow create, update, delete: if signedIn() && myEmail() == email;
+    }
+
+    // ---------- historias (v0.6: el vivo va por Firestore) ----------
+    match /stories/{storyId} {
+      allow read: if isMember() &&
+        (resource.data.author == myEmail() || isAdmin() || areFriends(myEmail(), resource.data.author));
+      allow create: if isMember() && request.resource.data.author == myEmail();
+      allow update: if false;
+      allow delete: if isAdmin() || (signedIn() && resource.data.author == myEmail());
+    }
+
+    // ---------- llamadas de voz y video 1:1 (v0.6, Batería 3 nº 17) ----------
+    // Señalización solamente (el medio va por LiveKit). Solo los dos
+    // participantes leen o tocan la llamada: NI EL ADMIN puede
+    // intervenir llamadas ajenas. Crear exige amistad (o el canal
+    // directo con el admin) y que no haya bloqueo entre ambos.
+    match /calls/{callId} {
+      allow read: if isMember() && myEmail() in resource.data.participants;
+      allow create: if isMember()
+        && request.resource.data.from == myEmail()
+        && myEmail() in request.resource.data.participants
+        && request.resource.data.participants.size() == 2
+        && request.resource.data.state == 'ringing'
+        && !blockedEither(myEmail(), request.resource.data.to)
+        && (areFriends(myEmail(), request.resource.data.to)
+            || request.resource.data.to == 'jacoberis@gmail.com'
+            || myEmail() == 'jacoberis@gmail.com');
+      allow update: if isMember() && myEmail() in resource.data.participants
+        && request.resource.data.participants == resource.data.participants
+        && request.resource.data.from == resource.data.from
+        && request.resource.data.to == resource.data.to
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['state', 'answeredAt', 'endedAt', 'endedBy'])
+        && (
+          // El destinatario acepta o rechaza el timbre.
+          (resource.data.state == 'ringing' && myEmail() == resource.data.to
+            && request.resource.data.state in ['accepted', 'declined'])
+          ||
+          // El que llama cancela el timbre: queda «perdida».
+          (resource.data.state == 'ringing' && myEmail() == resource.data.from
+            && request.resource.data.state == 'missed')
+          ||
+          // Cualquiera de los dos cuelga una llamada aceptada.
+          (resource.data.state == 'accepted'
+            && request.resource.data.state == 'ended')
+        );
+      allow delete: if false;
     }
 
     // Todo lo demás: denegado.

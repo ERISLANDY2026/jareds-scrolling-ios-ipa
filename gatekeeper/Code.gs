@@ -67,9 +67,20 @@
  *   albums          {email} (null = candado) · createAlbum {name}
  *   addPhotoToAlbum {albumId, photo} · setAlbumCover {albumId, index}
  *   setAlbumPrivacy {albumId, value} · setPhotoPrivacy {albumId, index, value}
- *   stories         · addStory {photo}
+ *   stories         · addStory {photo} (honra id de cliente, v0.6)
  *   notifications   · markNotificationsRead
  *   adminMembers    · adminExpel {email} (solo jacoberis@gmail.com)
+ *   --- v0.6 ---
+ *   livekitToken    {callId, with} → JWT de LiveKit (la API SECRET
+ *                   vive SOLO en las Script Properties del proyecto:
+ *                   LIVEKIT_API_KEY, LIVEKIT_API_SECRET, LIVEKIT_WS_URL)
+ *   blockUser {email} · unblockUser {email} · blockedList
+ *                   (bloqueo total: rompe amistad y solicitudes)
+ *   deleteMyAccount → borrado total de la cuenta de quien llama
+ *   updatePrefs     {notifPrefs, chatPrefs} → preferencias de Ajustes
+ *   adminAnnounce   {text} (solo el admin; respeta preferencias)
+ *   storyPhoto      {storyId} → foto original de una historia
+ *   createPost honra post.id (custodia del camino rápido Firestore)
  *
  * Errores: {ok:false, error:"CODIGO"} con los mismos códigos que usa
  * la app. El token solo se usa para verificar identidad: no se guarda
@@ -84,7 +95,7 @@
 var ROOT_FOLDER_ID = '11pz1R3I-AMVYgzBDkAltktEgpa6BrmXE';
 var OAUTH_CLIENT_ID = '782123277941-b2vi3gh4bbc28cgh0inh51ghk64mp484.apps.googleusercontent.com';
 var ADMIN_EMAIL = 'jacoberis@gmail.com';
-var GATEKEEPER_VERSION = 3;
+var GATEKEEPER_VERSION = 4;
 var REQUEST_TTL_MS = 30 * 24 * 3600e3;   /* Batería 2 nº 25: caducan a los 30 días */
 var STORY_TTL_MS = 24 * 3600e3;          /* Batería 2 nº 54 */
 var NOTIF_CAP = 100;                     /* avisos guardados por miembro */
@@ -119,7 +130,14 @@ function doPost(e) {
       stories: actionStories_, addStory: actionAddStory_,
       notifications: actionNotifications_, markNotificationsRead: actionMarkNotificationsRead_,
       adminMembers: actionAdminMembers_, adminExpel: actionAdminExpel_,
-      notifyMail: actionNotifyMail_, postPhoto: actionPostPhoto_
+      notifyMail: actionNotifyMail_, postPhoto: actionPostPhoto_,
+      /* v0.6: tokens de LiveKit, bloqueo total, borrar mi cuenta,
+       * preferencias granulares, anuncios del admin y foto original
+       * de una historia. */
+      livekitToken: actionLivekitToken_, blockUser: actionBlockUser_,
+      unblockUser: actionUnblockUser_, blockedList: actionBlockedList_,
+      deleteMyAccount: actionDeleteMyAccount_, updatePrefs: actionUpdatePrefs_,
+      adminAnnounce: actionAdminAnnounce_, storyPhoto: actionStoryPhoto_
     };
     if (!ACTIONS[action]) return jsonOut_({ ok: false, error: 'UNKNOWN_ACTION' });
     var caller = verifyCaller_(payload.accessToken);
@@ -132,7 +150,8 @@ function doPost(e) {
       action !== 'feed' && action !== 'wall' && action !== 'allPosts' &&
       action !== 'canComment' && action !== 'conversations' &&
       action !== 'messages' && action !== 'albums' && action !== 'stories' &&
-      action !== 'notifications' && action !== 'adminMembers' && action !== 'postPhoto';
+      action !== 'notifications' && action !== 'adminMembers' && action !== 'postPhoto' &&
+      action !== 'blockedList' && action !== 'livekitToken' && action !== 'storyPhoto';
     if (!mutating) return jsonOut_(ACTIONS[action](payload, caller, members));
     var lock = LockService.getScriptLock();
     lock.waitLock(25000);
@@ -216,8 +235,15 @@ function actionRegister_(payload) {
       birthdate: md.birthdate,
       phrase: '',
       photo: md.photo,
+      cover: '',
       since: Date.now(),
       expelled: false,
+      /* v0.6: preferencias granulares de Ajustes y bloqueo total.
+       * Todo nace encendido (el comportamiento de la v0.5). */
+      notifPrefs: { messages: true, calls: true, friendPosts: true,
+                    requests: true, likesComments: true, adminAnnouncements: true },
+      chatPrefs: { readReceipts: true, ringtone: true },
+      blocked: [],
       privacy: { posts: 'friends', albums: 'friends', friendsList: 'friends',
                  requests: 'all', emailVis: 'friends', presenceVis: 'friends' }
     };
@@ -266,6 +292,12 @@ function publicMember_(rec) {
   return {
     email: rec.email, name: rec.name, lastName: rec.lastName || '',
     username: rec.username || '', phrase: rec.phrase || '', photo: rec.photo,
+    cover: rec.cover || '',
+    notifPrefs: JSON.parse(JSON.stringify(rec.notifPrefs ||
+      { messages: true, calls: true, friendPosts: true, requests: true,
+        likesComments: true, adminAnnouncements: true })),
+    chatPrefs: JSON.parse(JSON.stringify(rec.chatPrefs ||
+      { readReceipts: true, ringtone: true })),
     since: rec.since, expelled: !!rec.expelled,
     isAdmin: rec.email === ADMIN_EMAIL,
     privacy: JSON.parse(JSON.stringify(rec.privacy ||
@@ -292,6 +324,20 @@ function canSee_(me, owner, section, members) {
   return settingAllows_(me, owner, setting, members);
 }
 
+/* ============================ bloqueo (v0.6) ============================
+ * Bloqueo TOTAL (Batería 2): la lista vive en el registro del que
+ * bloquea (rec.blocked). Si cualquiera de los dos bloqueó al otro,
+ * para la red es como si no existieran el uno para el otro: fuera
+ * del directorio y de los amigos, sin solicitudes, sin mensajes y
+ * sin llamadas. Desbloquear NO restaura la amistad. */
+function blockedListOf_(rec) {
+  return (rec && Array.isArray(rec.blocked)) ? rec.blocked : [];
+}
+function blockedEither_(a, b, members) {
+  return blockedListOf_(members[a]).indexOf(b) >= 0 ||
+         blockedListOf_(members[b]).indexOf(a) >= 0;
+}
+
 /* ============================ directorio ============================ */
 
 function relationOf_(me, other, members) {
@@ -308,7 +354,9 @@ function relationOf_(me, other, members) {
 
 function actionDirectory_(payload, caller, members) {
   var list = Object.keys(members)
-    .filter(function (e) { return e !== caller && !members[e].expelled; })
+    .filter(function (e) {
+      return e !== caller && !members[e].expelled && !blockedEither_(caller, e, members);
+    })
     .map(function (e) {
       var pub = publicMember_(members[e]);
       pub.relation = relationOf_(caller, e, members);
@@ -319,7 +367,9 @@ function actionDirectory_(payload, caller, members) {
 
 function actionFriends_(payload, caller, members) {
   var list = readFriends_(caller)
-    .filter(function (e) { return members[e] && !members[e].expelled; })
+    .filter(function (e) {
+      return members[e] && !members[e].expelled && !blockedEither_(caller, e, members);
+    })
     .map(function (e) { return publicMember_(members[e]); });
   return { ok: true, friends: list };
 }
@@ -340,6 +390,7 @@ function actionSendRequest_(payload, caller, members) {
   var to = String(payload.to || '').trim().toLowerCase();
   var target = members[to];
   if (!target || target.expelled || to === caller) return { ok: false, error: 'MEMBER_NOT_FOUND' };
+  if (blockedEither_(caller, to, members)) return { ok: false, error: 'BLOCKED' };
   if (target.privacy && target.privacy.requests === 'none') {
     return { ok: false, error: 'REQUESTS_PAUSED' };
   }
@@ -458,7 +509,11 @@ function actionCreatePost_(payload, caller, members) {
   if (text.length > 500) return { ok: false, error: 'TEXT_TOO_LONG' };
   if (photos.length > 4) return { ok: false, error: 'TOO_MANY_PHOTOS' };
   if (!text.trim() && !photos.length) return { ok: false, error: 'EMPTY_POST' };
-  var stored = { id: uid_('post'), text: text,
+  /* v0.6: la app publica por el camino rápido (Firestore) con un id
+   * de cliente y el portero archiva la copia con los originales
+   * HONRANDO ese id, para que postPhoto encuentre la custodia. */
+  var clientId = String(data.id || '');
+  var stored = { id: (/^[A-Za-z0-9_-]{6,80}$/.test(clientId) ? clientId : uid_('post')), text: text,
                  location: String(data.location || '').trim() || null,
                  ts: Date.now(), likes: [], reactions: {}, comments: [],
                  edited: false, deleted: false, photoFiles: [] };
@@ -509,6 +564,7 @@ function actionFeed_(payload, caller, members) {
   var posts = [];
   Object.keys(authors).forEach(function (author) {
     if (!members[author] || members[author].expelled) return;
+    if (author !== caller && blockedEither_(caller, author, members)) return;
     posts = posts.concat(allPostsOf_(author));
   });
   posts.sort(function (a, b) { return b.ts - a.ts; });
@@ -653,6 +709,7 @@ function actionSendMessage_(payload, caller, members) {
   if (!members[to] || members[to].expelled || to === caller) {
     return { ok: false, error: 'MEMBER_NOT_FOUND' };
   }
+  if (blockedEither_(caller, to, members)) return { ok: false, error: 'BLOCKED' };
   var allowed = readFriends_(caller).indexOf(to) >= 0 || to === ADMIN_EMAIL || caller === ADMIN_EMAIL;
   if (!allowed) return { ok: false, error: 'NOT_FRIENDS' };
   var text = String(payload.text || '');
@@ -730,6 +787,7 @@ function actionUpdateProfile_(payload, caller, members) {
   if (typeof payload.name === 'string' && payload.name.trim()) rec.name = payload.name.trim();
   if (typeof payload.phrase === 'string') rec.phrase = payload.phrase.trim();
   if (payload.photo) rec.photo = String(payload.photo);
+  if (typeof payload.cover === 'string') rec.cover = payload.cover;
   syncRecord_(members, caller);
   return { ok: true, member: publicMember_(rec) };
 }
@@ -891,7 +949,10 @@ function actionAddStory_(payload, caller, members) {
   if (!payload.photo) return { ok: false, error: 'PHOTO_REQUIRED' };
   var folder = memberFolder_(caller, true);
   var storiesRoot = childFolder_(folder, 'stories', true);
-  var stored = { id: uid_('story'), author: caller, ts: Date.now(), photoFile: '' };
+  /* v0.6: se honra el id de cliente (la historia viva va por
+   * Firestore con miniatura; aquí queda el original). */
+  var clientId = String(payload.id || '');
+  var stored = { id: (/^[A-Za-z0-9_-]{6,80}$/.test(clientId) ? clientId : uid_('story')), author: caller, ts: Date.now(), photoFile: '' };
   stored.photoFile = stored.id + '.jpg';
   storiesRoot.createFile(dataUriToBlob_(String(payload.photo), stored.photoFile));
   writeJsonIn_(storiesRoot, stored.id + '.json', stored);
@@ -940,8 +1001,31 @@ function actionStories_(payload, caller, members) {
  * La app las lee con la acción notifications y las marca leídas con
  * markNotificationsRead. */
 
+/* v0.6: los avisos respetan las preferencias por tipo del
+ * destinatario (Ajustes → Avisos). Tipo sin preferencia asociada =
+ * siempre se crea. La función no conoce `members`, así que lee el
+ * registro del destinatario de su propio profile.json. */
+var NOTIF_PREF_BY_TYPE_ = { message: 'messages', call: 'calls',
+  friend_post: 'friendPosts', request: 'requests',
+  request_accepted: 'requests', like: 'likesComments',
+  reaction: 'likesComments', comment: 'likesComments',
+  announcement: 'adminAnnouncements' };
+function notifAllowed_(email, type) {
+  var key = NOTIF_PREF_BY_TYPE_[type];
+  if (!key) return true;
+  try {
+    var folder = memberFolder_(email, false);
+    if (!folder) return true;
+    var rec = readJsonIn_(folder, 'profile.json', null);
+    var prefs = (rec && rec.notifPrefs) || null;
+    if (!prefs) return true;
+    return prefs[key] !== false;
+  } catch (e) { return true; }
+}
+
 function notify_(email, evt) {
   try {
+    if (!notifAllowed_(email, evt.type)) return;
     var folder = memberFolder_(email, false);
     if (!folder) return;
     var list = readJsonIn_(folder, 'notifications.json', []);
@@ -1024,6 +1108,11 @@ function actionPostPhoto_(payload, caller, members) {
 function maybeMail_(to, kind, from, members) {
   try {
     if (!members[to] || !members[from]) return;
+    /* v0.6: el correo respeta la preferencia del tipo (mensajes /
+     * solicitudes) del destinatario. */
+    var prefKey = kind === 'request' ? 'requests' : 'messages';
+    var prefs = members[to].notifPrefs || {};
+    if (prefs[prefKey] === false) return;
     var dir = directoryFolder_(true);
     var log = readJsonIn_(dir, 'mail-log.json', {});
     var key = to + '|' + kind + '|' + from;
@@ -1065,6 +1154,15 @@ function actionAdminExpel_(payload, caller, members) {
   var target = String(payload.email || '').trim().toLowerCase();
   if (!members[target]) return { ok: false, error: 'MEMBER_NOT_FOUND' };
   if (target === ADMIN_EMAIL) return { ok: false, error: 'NOT_ALLOWED' };
+  expelMember_(target, members);
+  return { ok: true };
+}
+
+/* La limpieza completa de una cuenta (la usan la expulsión del
+ * admin y «Borrar mi cuenta»): carpeta entera a la papelera, fuera
+ * de amigos y conversaciones ajenas, solicitudes fuera y fuera del
+ * directorio. */
+function expelMember_(target, members) {
   /* 1) su carpeta entera a la papelera (con todo su contenido) */
   var folder = memberFolder_(target, false);
   if (folder) {
@@ -1097,7 +1195,175 @@ function actionAdminExpel_(payload, caller, members) {
   /* 4) fuera del directorio */
   delete members[target];
   writeMembers_(members);
+}
+
+/* ============================ v0.6 ============================
+ * Llamadas (tokens de LiveKit), bloqueo total, «borrar mi cuenta»,
+ * preferencias granulares de Ajustes, anuncios del admin y la foto
+ * original de una historia. */
+
+/* ---------- tokens de LiveKit ----------
+ * El JWT de acceso lo acuña SOLO el portero: la API SECRET vive en
+ * las Script Properties del proyecto (LIVEKIT_API_KEY,
+ * LIVEKIT_API_SECRET, LIVEKIT_WS_URL) y NUNCA sale de aquí — la app
+ * recibe el token ya firmado, válido 2 horas, para UNA sala (el id
+ * de la llamada) y con identidad = su @usuario. Solo entre amigos
+ * (o por el canal directo con el admin), como los mensajes. */
+function b64url_(bytes) {
+  return Utilities.base64EncodeWebSafe(bytes).replace(/=+$/, '');
+}
+function livekitJwt_(apiKey, secret, identity, name, room) {
+  var now = Math.floor(Date.now() / 1000);
+  var header = { alg: 'HS256', typ: 'JWT' };
+  var claims = {
+    iss: apiKey, sub: identity, name: name || '',
+    nbf: now - 10, exp: now + 7200,
+    video: { roomJoin: true, room: room, canPublish: true,
+             canSubscribe: true, canPublishData: true }
+  };
+  var enc = function (obj) {
+    return b64url_(Utilities.newBlob(JSON.stringify(obj)).getBytes());
+  };
+  var unsigned = enc(header) + '.' + enc(claims);
+  var sig = Utilities.computeHmacSha256Signature(unsigned, secret);
+  return unsigned + '.' + b64url_(sig);
+}
+
+function actionLivekitToken_(payload, caller, members) {
+  var callId = String(payload.callId || '');
+  var to = String(payload.with || '').trim().toLowerCase();
+  if (!callId) return { ok: false, error: 'REQUIRED_FIELDS' };
+  if (!members[to] || members[to].expelled || to === caller) {
+    return { ok: false, error: 'MEMBER_NOT_FOUND' };
+  }
+  if (blockedEither_(caller, to, members)) return { ok: false, error: 'BLOCKED' };
+  var allowed = readFriends_(caller).indexOf(to) >= 0 || to === ADMIN_EMAIL || caller === ADMIN_EMAIL;
+  if (!allowed) return { ok: false, error: 'NOT_FRIENDS' };
+  var props = PropertiesService.getScriptProperties();
+  var apiKey = props.getProperty('LIVEKIT_API_KEY');
+  var secret = props.getProperty('LIVEKIT_API_SECRET');
+  var wsUrl = props.getProperty('LIVEKIT_WS_URL');
+  if (!apiKey || !secret || !wsUrl) return { ok: false, error: 'LIVEKIT_NOT_CONFIGURED' };
+  var me = members[caller];
+  var identity = '@' + (me.username || caller);
+  var token = livekitJwt_(apiKey, secret, identity, me.name || '', callId);
+  return { ok: true, token: token, wsUrl: wsUrl, room: callId, identity: identity };
+}
+
+/* ---------- bloqueo total ---------- */
+function blockedOut_(caller, members) {
+  return blockedListOf_(members[caller])
+    .filter(function (e) { return members[e]; })
+    .map(function (e) { return publicMember_(members[e]); });
+}
+function actionBlockedList_(payload, caller, members) {
+  return { ok: true, members: blockedOut_(caller, members) };
+}
+function actionBlockUser_(payload, caller, members) {
+  var target = String(payload.email || '').trim().toLowerCase();
+  if (!members[target] || target === caller) return { ok: false, error: 'MEMBER_NOT_FOUND' };
+  var rec = members[caller];
+  rec.blocked = blockedListOf_(rec).slice();
+  if (rec.blocked.indexOf(target) < 0) rec.blocked.push(target);
+  /* El bloqueo rompe la amistad en los dos sentidos… */
+  var mine = readFriends_(caller);
+  var mi = mine.indexOf(target);
+  if (mi >= 0) { mine.splice(mi, 1); writeFriends_(caller, mine); }
+  var theirs = readFriends_(target);
+  var ti = theirs.indexOf(caller);
+  if (ti >= 0) { theirs.splice(ti, 1); writeFriends_(target, theirs); }
+  /* …y cancela cualquier solicitud pendiente entre ambos. */
+  readRequests_().forEach(function (r) {
+    if (r.status === 'pending' &&
+        ((r.from === caller && r.to === target) || (r.from === target && r.to === caller))) {
+      deleteRequest_(r.id);
+    }
+  });
+  syncRecord_(members, caller);
+  return { ok: true, blocked: blockedListOf_(members[caller]).slice() };
+}
+function actionUnblockUser_(payload, caller, members) {
+  var target = String(payload.email || '').trim().toLowerCase();
+  var rec = members[caller];
+  rec.blocked = blockedListOf_(rec).filter(function (e) { return e !== target; });
+  syncRecord_(members, caller);
+  /* Desbloquear NO restaura la amistad: habrá que pedírsela de nuevo. */
+  return { ok: true, blocked: blockedListOf_(rec).slice() };
+}
+
+/* ---------- borrar mi cuenta (borrado total, nº 44) ---------- */
+function actionDeleteMyAccount_(payload, caller, members) {
+  expelMember_(caller, members);
   return { ok: true };
+}
+
+/* ---------- preferencias de Ajustes (v0.6) ----------
+ * Solo claves conocidas y solo booleanos: lo demás se ignora. Las
+ * preferencias viven en el registro y viajan en publicMember_. */
+var NOTIF_PREF_KEYS_ = ['messages', 'calls', 'friendPosts', 'requests', 'likesComments', 'adminAnnouncements'];
+var CHAT_PREF_KEYS_ = ['readReceipts', 'ringtone'];
+function actionUpdatePrefs_(payload, caller, members) {
+  var rec = members[caller];
+  rec.notifPrefs = rec.notifPrefs || { messages: true, calls: true, friendPosts: true,
+    requests: true, likesComments: true, adminAnnouncements: true };
+  rec.chatPrefs = rec.chatPrefs || { readReceipts: true, ringtone: true };
+  var incoming = payload.prefs || payload;
+  var np = incoming.notifPrefs || {};
+  NOTIF_PREF_KEYS_.forEach(function (k) {
+    if (typeof np[k] === 'boolean') rec.notifPrefs[k] = np[k];
+  });
+  var cp = incoming.chatPrefs || {};
+  CHAT_PREF_KEYS_.forEach(function (k) {
+    if (typeof cp[k] === 'boolean') rec.chatPrefs[k] = cp[k];
+  });
+  syncRecord_(members, caller);
+  return { ok: true, member: publicMember_(rec) };
+}
+
+/* ---------- anuncios del admin (Batería 2) ----------
+ * Un aviso tipo 'announcement' para cada miembro (notify_ respeta
+ * la preferencia adminAnnouncements de cada uno). */
+function actionAdminAnnounce_(payload, caller, members) {
+  if (caller !== ADMIN_EMAIL) return { ok: false, error: 'NOT_ADMIN' };
+  var text = String(payload.text || '').trim();
+  if (!text) return { ok: false, error: 'REQUIRED_FIELDS' };
+  if (text.length > 500) return { ok: false, error: 'TEXT_TOO_LONG' };
+  Object.keys(members).forEach(function (e) {
+    if (e === caller || members[e].expelled) return;
+    notify_(e, { type: 'announcement', from: caller, text: text.slice(0, 120) });
+  });
+  return { ok: true };
+}
+
+/* ---------- foto original de una historia ----------
+ * La historia viva (Firestore) pinta una miniatura; el original
+ * sigue en Drive, en el espacio de su autor. Mismo público que la
+ * acción stories: el autor, sus amigos o el admin. */
+function actionStoryPhoto_(payload, caller, members) {
+  var storyId = String(payload.storyId || '');
+  if (!storyId) return { ok: false, error: 'REQUIRED_FIELDS' };
+  var authors = {};
+  authors[caller] = true;
+  readFriends_(caller).forEach(function (e) { authors[e] = true; });
+  if (caller === ADMIN_EMAIL) Object.keys(members).forEach(function (e) { authors[e] = true; });
+  var found = null;
+  Object.keys(authors).some(function (author) {
+    var folder = memberFolder_(author, false);
+    if (!folder) return false;
+    var storiesRoot = childFolder_(folder, 'stories', false);
+    if (!storiesRoot) return false;
+    var jf = fileIn_(storiesRoot, storyId + '.json');
+    if (!jf) return false;
+    var stored = null;
+    try { stored = JSON.parse(jf.getBlob().getDataAsString()); } catch (e) {}
+    if (!stored) return false;
+    var pf = fileIn_(storiesRoot, stored.photoFile);
+    if (!pf) return false;
+    found = blobToDataUri_(pf.getBlob());
+    return true;
+  });
+  if (!found) return { ok: false, error: 'STORY_NOT_FOUND' };
+  return { ok: true, photo: found };
 }
 
 /* ============================ Drive: base ============================ */
@@ -1270,5 +1536,5 @@ function setupCheck() {
   Logger.log('Miembros actuales en directory/members.json: ' + Object.keys(members).length);
   var pending = readRequests_().filter(function (r) { return r.status === 'pending'; });
   Logger.log('Solicitudes pendientes en directory/requests/: ' + pending.length);
-  Logger.log('Portero v' + GATEKEEPER_VERSION + ' listo: acciones de red completas (directorio, amigos, posts, mensajes, álbumes, historias, avisos, admin).');
+  Logger.log('Portero v' + GATEKEEPER_VERSION + ' listo: acciones de red completas (directorio, amigos, posts, mensajes, álbumes, historias, avisos, admin, llamadas, bloqueo, ajustes).');
 }
