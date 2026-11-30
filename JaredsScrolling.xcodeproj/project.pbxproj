@@ -139,7 +139,7 @@
 			files = (
 				606060606060606060606060 /* AppDelegate.swift in Sources */,
 				707070707070707070707070 /* ViewController.swift in Sources */,
-				C1C1C1C1C1C1C1C1C1C1C1C1C1 /* ReelEditor.swift in Sources */,
+				C1C1C1C1C1C1C1C1C1C1C1C1 /* ReelEditor.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
