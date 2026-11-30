@@ -1458,7 +1458,7 @@ final class ReelEditorViewController: UIViewController,
                 let step = (dur.isValid && dur > .zero)
                     ? dur
                     : CMTime(value: 1, timescale: 30)
-                guard let copy = copySampleBuffer(sb, newPTS: pts) else { ok = false; break }
+                guard let copy = self.copySampleBuffer(sb, newPTS: pts) else { ok = false; break }
                 while !input.isReadyForMoreMediaData {
                     Thread.sleep(forTimeInterval: 0.005)
                     if writer.status != .writing { break }
@@ -1702,7 +1702,13 @@ final class ReelEditorViewController: UIViewController,
         let snapTD = transitionDuration
         let snapSize = renderSize
         let snapSegments = segments
-        let ciComp = AVVideoComposition(
+        // Composición MUTABLE creada directamente con el handler
+        // CIFilter (el inicializador es de clase y devuelve la
+        // subclase pedida): así se puede fijar el tamaño de render
+        // y, al exportar, el animation tool, conservando el
+        // compositor CIFilter. (La copia con propertiesOf: espera un
+        // AVAsset y perdería el handler: no compila y no serviría.)
+        let videoComp = AVMutableVideoComposition(
             asset: comp,
             applyingCIFiltersWithHandler: { request in
                 let out = ReelEditorViewController.processFrame(
@@ -1714,9 +1720,6 @@ final class ReelEditorViewController: UIViewController,
                     transitionDuration: snapTD)
                 request.finish(with: out, context: nil)
             })
-        // Copia mutable para fijar tamaño de render y, al exportar, el
-        // animation tool; conserva el compositor CIFilter del original.
-        let videoComp = AVMutableVideoComposition(propertiesOf: ciComp)
         videoComp.renderSize = snapSize
         videoComp.frameDuration = CMTime(value: 1, timescale: 30)
         if withAnimationTool {
