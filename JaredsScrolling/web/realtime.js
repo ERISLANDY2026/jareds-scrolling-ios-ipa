@@ -49,6 +49,12 @@
  *   setPresence(email, ts) / deletePresence(email) -> Promise
  *   onPresence(cb) -> unsub            cb({email: ts})
  *   putMember(doc) / deleteMemberDeep(email) -> Promise
+ *   --- v0.7 ---
+ *   onMembers(cb) -> unsub             cb([docs de miembros]) (directorio)
+ *   onRequests(email, cb) -> unsub     cb([solicitudes mías, de o para mí])
+ *   createRequest(doc) -> Promise      doc {id, from, to, parties, status, ts}
+ *   updateRequest(id, patch) -> Promise  (responder: solo el destinatario)
+ *   updateMyMember(patch) -> Promise   set merge sobre mi propio documento
  *   --- v0.6 ---
  *   putStory(doc) -> Promise           historia (miniatura; el original, en Drive)
  *   onStories(authors, cb) -> unsub    cb([docs de historias vivas])
@@ -301,6 +307,47 @@
   FirestoreTransport.prototype.putMember = function (doc) {
     if (doc.email !== this.email) return Promise.reject(new Error("PERMISSION_DENIED"));
     return this.db.collection("members").doc(doc.email).set(doc);
+  };
+  /* ================= v0.7: directorio, amigos y solicitudes =================
+   * El directorio entero vive en la colección members (las reglas ya
+   * dejan leerla a cualquier miembro); las solicitudes viven en su
+   * propia colección con from/to/parties: solo las ven los dos
+   * implicados y solo el destinatario puede responder (las reglas lo
+   * exigen; aquí se refleja la misma disciplina). Las amistades se
+   * guardan en el campo friends de MI documento: al aceptar una
+   * solicitud actualizo el mío, y el otro lado actualiza el suyo
+   * cuando su listener ve la solicitud aceptada (reconciliación). */
+  FirestoreTransport.prototype.onMembers = function (cb) {
+    var un = this.db.collection("members")
+      .onSnapshot(function (snap) {
+        var out = [];
+        snap.forEach(function (d) { out.push(d.data()); });
+        cb(out);
+      }, function () {});
+    return this._track(un);
+  };
+  FirestoreTransport.prototype.onRequests = function (email, cb) {
+    if (email !== this.email) throw new Error("PERMISSION_DENIED");
+    var un = this.db.collection("requests")
+      .where("parties", "array-contains", email)
+      .onSnapshot(function (snap) {
+        var out = [];
+        snap.forEach(function (d) { out.push(d.data()); });
+        out.sort(function (a, b) { return b.ts - a.ts; });
+        cb(out);
+      }, function () {});
+    return this._track(un);
+  };
+  FirestoreTransport.prototype.createRequest = function (doc) {
+    if (doc.from !== this.email) return Promise.reject(new Error("PERMISSION_DENIED"));
+    return this.db.collection("requests").doc(doc.id).set(doc).then(function () { return doc; });
+  };
+  FirestoreTransport.prototype.updateRequest = function (id, patch) {
+    return this.db.collection("requests").doc(id).update(patch).then(function () { return true; });
+  };
+  FirestoreTransport.prototype.updateMyMember = function (patch) {
+    return this.db.collection("members").doc(this.email).set(patch, { merge: true })
+      .then(function () { return true; });
   };
   FirestoreTransport.prototype.deleteMemberDeep = function (email) {
     var self = this;

@@ -1,4 +1,4 @@
-// Jared's Scrolling — reglas de seguridad de Firestore (v0.6).
+// Jared's Scrolling — reglas de seguridad de Firestore (v0.7).
 //
 // Modelo: el registro de miembros MANDA en el portero/Drive
 // (directory/members.json). Firestore guarda la copia viva: la
@@ -183,6 +183,34 @@ service cloud.firestore {
           (resource.data.state == 'accepted'
             && request.resource.data.state == 'ended')
         );
+      allow delete: if false;
+    }
+
+    // ---------- solicitudes de amistad (v0.7: viven en Firestore) ----------
+    // El directorio, los amigos y las solicitudes se leen de Firestore
+    // desde la v0.7 (el portero queda para registro, originales y
+    // admin). Cada solicitud lleva from/to y parties=[from,to]: solo
+    // los dos implicados la ven. Crear exige ser miembro, no estar
+    // bloqueado con el otro y que el otro acepte solicitudes
+    // (privacy.requests != 'none' en su proyección). Responder es
+    // SOLO del destinatario y SOLO cambia el estado.
+    match /requests/{reqId} {
+      allow read: if isMember() && (resource.data.from == myEmail() || resource.data.to == myEmail());
+      allow create: if isMember()
+        && request.resource.data.from == myEmail()
+        && request.resource.data.to != myEmail()
+        && request.resource.data.status == 'pending'
+        && request.resource.data.parties.hasAll([request.resource.data.from, request.resource.data.to])
+        && memberExists(request.resource.data.to)
+        && !blockedEither(myEmail(), request.resource.data.to)
+        && friendsDoc(request.resource.data.to).get('privacy', {}).get('requests', 'all') != 'none';
+      allow update: if isMember()
+        && resource.data.to == myEmail()
+        && resource.data.status == 'pending'
+        && request.resource.data.from == resource.data.from
+        && request.resource.data.to == resource.data.to
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status in ['accepted', 'rejected'];
       allow delete: if false;
     }
 

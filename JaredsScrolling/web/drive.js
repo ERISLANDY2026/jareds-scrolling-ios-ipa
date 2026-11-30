@@ -56,6 +56,59 @@
       emoji + "</text></svg>");
   }
   function uid(p) { return p + "_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+  /* SHA-256 síncrono en JS puro. Lo usan el Mock (contraseña de la
+   * red simulada) y la bóveda simulada del demo. En PRODUCCIÓN el
+   * hash de la contraseña vive en el portero (Utilities.computeDigest)
+   * y el del PIN en el Keychain nativo: esto es solo el doble local. */
+  function sha256Hex(input) {
+    var K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+             0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+             0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+             0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+             0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+             0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+             0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+             0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2];
+    function rr(v, a) { return (v >>> a) | (v << (32 - a)); }
+    var str = unescape(encodeURIComponent(String(input)));
+    var bytes = [];
+    for (var i = 0; i < str.length; i++) bytes.push(str.charCodeAt(i) & 0xff);
+    var bitLen = bytes.length * 8;
+    bytes.push(0x80);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    bytes.push(0, 0, 0, 0, (bitLen >>> 24) & 0xff, (bitLen >>> 16) & 0xff, (bitLen >>> 8) & 0xff, bitLen & 0xff);
+    var H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    var w = new Array(64), t, block;
+    for (block = 0; block < bytes.length; block += 64) {
+      for (t = 0; t < 16; t++) {
+        w[t] = (bytes[block + t * 4] << 24) | (bytes[block + t * 4 + 1] << 16) |
+               (bytes[block + t * 4 + 2] << 8) | bytes[block + t * 4 + 3];
+      }
+      for (t = 16; t < 64; t++) {
+        var s0 = rr(w[t - 15], 7) ^ rr(w[t - 15], 18) ^ (w[t - 15] >>> 3);
+        var s1 = rr(w[t - 2], 17) ^ rr(w[t - 2], 19) ^ (w[t - 2] >>> 10);
+        w[t] = (w[t - 16] + s0 + w[t - 7] + s1) | 0;
+      }
+      var a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+      for (t = 0; t < 64; t++) {
+        var S1 = rr(e, 6) ^ rr(e, 11) ^ rr(e, 25);
+        var ch = (e & f) ^ (~e & g);
+        var temp1 = (h + S1 + ch + K[t] + w[t]) | 0;
+        var S0 = rr(a, 2) ^ rr(a, 13) ^ rr(a, 22);
+        var maj = (a & b) ^ (a & c) ^ (b & c);
+        var temp2 = (S0 + maj) | 0;
+        h = g; g = f; f = e; e = (d + temp1) | 0; d = c; c = b; b = a; a = (temp1 + temp2) | 0;
+      }
+      H[0] = (H[0] + a) | 0; H[1] = (H[1] + b) | 0; H[2] = (H[2] + c) | 0; H[3] = (H[3] + d) | 0;
+      H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0; H[6] = (H[6] + g) | 0; H[7] = (H[7] + h) | 0;
+    }
+    return H.map(function (x) { return ("0000000" + (x >>> 0).toString(16)).slice(-8); }).join("");
+  }
+  function saltHex() {
+    var s = "";
+    for (var i = 0; i < 16; i++) s += "0123456789abcdef"[Math.floor(Math.random() * 16)];
+    return s + Date.now().toString(16);
+  }
 
   /* ===================== puente con la carcasa nativa ==================
    * JS → nativo: window.webkit.messageHandlers.bridge.postMessage(
@@ -105,6 +158,10 @@
                    birthdate: birthdate,
                    phrase: phrase, photo: avatarURI(initials, hue),
                    since: now - daysAgo * D, expelled: false,
+                   /* v0.7 (SOLO demo): contraseña de la red de ejemplo
+                    * «demo1234» para poder ejercer la entrada por
+                    * contraseña; hash con sal, nunca en claro. */
+                   pwSalt: "demo", pwHash: sha256Hex("demo::demo1234"),
                    /* Privacidad por usuario (ver ESPECIFICACION.md §4):
                     * posts/albums: 'friends' | 'network'
                     * friendsList:  'friends' | 'network' | 'onlyme'
@@ -253,7 +310,10 @@
              expelled: !!m.expelled,
              notifPrefs: JSON.parse(JSON.stringify(m.notifPrefs || { messages: true, calls: true, friendPosts: true, requests: true, likesComments: true, adminAnnouncements: true })),
              chatPrefs: JSON.parse(JSON.stringify(m.chatPrefs || { readReceipts: true, ringtone: true })),
-             privacy: JSON.parse(JSON.stringify(m.privacy || { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "friends", presenceVis: "friends" })) };
+             privacy: JSON.parse(JSON.stringify(m.privacy || { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "friends", presenceVis: "friends" })),
+             /* v0.7: SOLO el dato de si hay contraseña fijada; el
+              * hash y la sal jamás salen del registro interno. */
+             hasPassword: !!m.pwHash };
   };
   /* ¿Puede `me` ver la sección `section` del perfil de `owner`?
    * El dueño y el admin siempre; un amigo ve lo puesto en 'friends' o
@@ -307,6 +367,150 @@
   MockDrive.prototype.googleSignIn = function () { return Promise.reject(new Error("USE_DEMO_IDENTITIES")); };
   MockDrive.prototype.restoreGoogleSession = function () { return Promise.resolve(null); };
   MockDrive.prototype.getGoogleProfile = function () { return null; };
+  /* ================= v0.7 (Mock): contraseña, rescate y bóveda =========
+   * Espejo local del contrato del portero v5 y del puente nativo:
+   * la contraseña se guarda SOLO como hash con sal; el rescate genera
+   * un código de un solo uso que el demo «envía» guardándolo en
+   * state.rescueMail (la suite lo lee como si fuera el correo); la
+   * bóveda simulada vive en localStorage aparte, con el MISMO
+   * contrato que las acciones vault* del cascarón Swift. */
+  MockDrive.prototype._findByLogin = function (id) {
+    id = String(id || "").trim().toLowerCase().replace(/^@+/, "");
+    var keys = Object.keys(this.state.members);
+    for (var i = 0; i < keys.length; i++) {
+      var m = this.state.members[keys[i]];
+      if (m.email === id || (m.username || "") === id) return m;
+    }
+    return null;
+  };
+  MockDrive.prototype.setPassword = function (me, password) {
+    var m = this.state.members[me];
+    if (!m || m.expelled) return Promise.reject(new Error("MEMBER_NOT_FOUND"));
+    if (String(password || "").length < 6) return Promise.reject(new Error("PASSWORD_TOO_SHORT"));
+    m.pwSalt = saltHex();
+    m.pwHash = sha256Hex(m.pwSalt + "::" + String(password));
+    m.pwFails = 0; delete m.pwLockUntil;
+    this._save();
+    return Promise.resolve(this._publicMember(m));
+  };
+  MockDrive.prototype.loginWithPassword = function (id, password) {
+    var m = this._findByLogin(id);
+    if (!m || m.expelled) return Promise.reject(new Error("INVALID_CREDENTIALS"));
+    if (!m.pwHash) return Promise.reject(new Error("NO_PASSWORD_SET"));
+    if (m.pwLockUntil && Date.now() < m.pwLockUntil) return Promise.reject(new Error("TOO_MANY_ATTEMPTS"));
+    if (sha256Hex(m.pwSalt + "::" + String(password || "")) !== m.pwHash) {
+      m.pwFails = (m.pwFails || 0) + 1;
+      if (m.pwFails >= 8) { m.pwLockUntil = Date.now() + 10 * 60 * 1000; m.pwFails = 0; }
+      this._save();
+      return Promise.reject(new Error("INVALID_CREDENTIALS"));
+    }
+    m.pwFails = 0; delete m.pwLockUntil;
+    this._save();
+    try { localStorage.setItem(LS_SESSION, m.email); } catch (e) {}
+    return Promise.resolve(this._publicMember(m));
+  };
+  MockDrive.prototype.requestRescue = function (email) {
+    var m = this.state.members[String(email || "").toLowerCase()];
+    if (!m || m.expelled) return Promise.reject(new Error("MEMBER_NOT_FOUND"));
+    var code = String(Math.floor(100000 + Math.random() * 900000));
+    m.rescueSalt = saltHex();
+    m.rescueHash = sha256Hex(m.rescueSalt + "::" + code);
+    m.rescueExp = Date.now() + 15 * 60 * 1000;
+    this.state.rescueMail = { to: m.email, code: code, ts: Date.now() };
+    this._save();
+    return Promise.resolve(true);
+  };
+  MockDrive.prototype.resetCredentials = function (email, code, newPassword) {
+    var m = this.state.members[String(email || "").toLowerCase()];
+    if (!m || m.expelled) return Promise.reject(new Error("MEMBER_NOT_FOUND"));
+    if (String(newPassword || "").length < 6) return Promise.reject(new Error("PASSWORD_TOO_SHORT"));
+    if (!m.rescueHash || !m.rescueExp || Date.now() > m.rescueExp) return Promise.reject(new Error("RESCUE_EXPIRED"));
+    if (sha256Hex(m.rescueSalt + "::" + String(code || "")) !== m.rescueHash) {
+      return Promise.reject(new Error("RESCUE_CODE_INVALID"));
+    }
+    delete m.rescueHash; delete m.rescueSalt; delete m.rescueExp;
+    return this.setPassword(m.email, newPassword);
+  };
+  /* Bóveda simulada (demo): mismo contrato que el puente nativo. */
+  var LS_VAULT_SIM = "js_vault_sim_v1";
+  MockDrive.prototype._vaultLoad = function () {
+    try { return JSON.parse(localStorage.getItem(LS_VAULT_SIM) || "{}") || {}; } catch (e) { return {}; }
+  };
+  MockDrive.prototype._vaultSave = function (v) {
+    try { localStorage.setItem(LS_VAULT_SIM, JSON.stringify(v)); } catch (e) {}
+  };
+  MockDrive.prototype.vaultStatus = function () {
+    var v = this._vaultLoad();
+    return Promise.resolve({ available: true, hasPin: !!v.pin, pinLength: v.pin ? v.pin.len : 0,
+      faceId: !!v.faceId, hasRemembered: !!v.remembered,
+      autoEnter: !!(v.remembered && v.remembered.auto) });
+  };
+  MockDrive.prototype.vaultSetPin = function (pin) {
+    pin = String(pin || "");
+    if (!/^(\d{4}|\d{6})$/.test(pin)) return Promise.resolve({ ok: false, error: "PIN_INVALID" });
+    var v = this._vaultLoad();
+    var salt = saltHex();
+    v.pin = { salt: salt, hash: sha256Hex(salt + "::" + pin), len: pin.length };
+    v.pinFails = 0;
+    this._vaultSave(v);
+    return Promise.resolve({ ok: true });
+  };
+  MockDrive.prototype.vaultVerifyPin = function (pin) {
+    var v = this._vaultLoad();
+    if (!v.pin) return Promise.resolve({ ok: false, error: "NO_PIN" });
+    if ((v.pinFails || 0) >= 5) return Promise.resolve({ ok: false, locked: true, attemptsLeft: 0 });
+    if (sha256Hex(v.pin.salt + "::" + String(pin || "")) === v.pin.hash) {
+      v.pinFails = 0; this._vaultSave(v);
+      return Promise.resolve({ ok: true });
+    }
+    v.pinFails = (v.pinFails || 0) + 1;
+    this._vaultSave(v);
+    var left = 5 - v.pinFails;
+    return Promise.resolve({ ok: false, attemptsLeft: left, locked: left <= 0 });
+  };
+  MockDrive.prototype.vaultClearPin = function () {
+    var v = this._vaultLoad();
+    delete v.pin; delete v.pinFails;
+    this._vaultSave(v);
+    return Promise.resolve({ ok: true });
+  };
+  MockDrive.prototype.vaultSetFaceId = function (enabled) {
+    var v = this._vaultLoad();
+    v.faceId = !!enabled;
+    this._vaultSave(v);
+    return Promise.resolve({ ok: true });
+  };
+  MockDrive.prototype.vaultUnlockFaceId = function () {
+    var v = this._vaultLoad();
+    if (!v.faceId) return Promise.resolve({ ok: false, error: "FACEID_NOT_ENABLED" });
+    if (typeof window !== "undefined" && window.__mockFaceIdFail) {
+      return Promise.resolve({ ok: false, error: window.__mockFaceIdFail });
+    }
+    return Promise.resolve({ ok: true });
+  };
+  MockDrive.prototype.vaultSetRemembered = function (username, password, auto) {
+    var v = this._vaultLoad();
+    v.remembered = { username: String(username || ""), password: String(password || ""), auto: !!auto };
+    this._vaultSave(v);
+    return Promise.resolve({ ok: true });
+  };
+  MockDrive.prototype.vaultGetRemembered = function () {
+    var v = this._vaultLoad();
+    if (!v.remembered) return Promise.resolve({ ok: false, error: "NONE" });
+    return Promise.resolve({ ok: true, username: v.remembered.username,
+      password: v.remembered.password, auto: !!v.remembered.auto });
+  };
+  MockDrive.prototype.vaultClearRemembered = function () {
+    var v = this._vaultLoad();
+    delete v.remembered;
+    this._vaultSave(v);
+    return Promise.resolve({ ok: true });
+  };
+  MockDrive.prototype.vaultClearAll = function () {
+    try { localStorage.removeItem(LS_VAULT_SIM); } catch (e) {}
+    return Promise.resolve({ ok: true });
+  };
+
   /* Registro abierto (Batería 2 nº 1/3/6): nombre, apellido, fecha de
    * nacimiento, correo Gmail, @usuario único y foto de perfil
    * OBLIGATORIA. Sin restricción de edad (nº 2): la fecha se guarda,
@@ -331,6 +535,13 @@
               birthdate: data.birthdate, phrase: "", photo: data.photo,
               since: Date.now(), expelled: false,
               privacy: { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "friends", presenceVis: "friends" } };
+    /* v0.7: contraseña de la red fijada al unirse (hash con sal,
+     * nunca en claro — mismo contrato que el portero). */
+    if (data.password) {
+      if (String(data.password).length < 6) return Promise.reject(new Error("PASSWORD_TOO_SHORT"));
+      m.pwSalt = saltHex();
+      m.pwHash = sha256Hex(m.pwSalt + "::" + String(data.password));
+    }
     this.state.members[email] = m;
     this.state.albums[email] = [];
     this._save();
@@ -1009,6 +1220,10 @@
     this._allPostsCache = null;   // posts de Firestore (admin)
     this._presenceCache = {};     // email -> ts
     this._memberCache = {};       // email -> miembro público conocido
+    this._membersRt = null;       // v0.7: email -> doc de members (Firestore)
+    this._requestsRt = null;      // v0.7: [solicitudes mías] (Firestore)
+    this._requestsGkCache = null; // v0.7: solicitudes legadas del portero (fusión)
+    this._requestsGkAt = 0;       // v0.7: última fusión de legadas (ms)
     this._friendsCache = null;    // [emails] de mis amigos (o null)
     this._outboxTimer = null;
     this._flushing = false;
@@ -1192,6 +1407,98 @@
       });
     });
   };
+  /* v0.7 — llamada al portero SIN exigir token de Google: las
+   * acciones de acceso (loginPassword, resetCredentials) corren
+   * antes de tener sesión; si hay token guardado se adjunta igual
+   * (requestRescue lo necesita: verifica al llamante con Google). */
+  GoogleDriveAdapter.prototype._gatekeeperPublic = function (action, payload) {
+    var self = this;
+    return this._gatekeeperUrl().then(function (url) {
+      if (!url) throw new Error("GATEKEEPER_NOT_CONFIGURED");
+      return self._token().catch(function () { return ""; }).then(function (token) {
+        var body = { action: action };
+        if (token) body.accessToken = token;
+        Object.keys(payload || {}).forEach(function (k) { body[k] = payload[k]; });
+        return fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify(body)
+        }).then(function (r) {
+          if (!r.ok) throw new Error("GATEKEEPER_HTTP_" + r.status);
+          return r.json();
+        }).then(function (res) {
+          if (!res || res.ok !== true) throw new Error((res && res.error) || "GATEKEEPER_ERROR");
+          return res;
+        });
+      });
+    });
+  };
+  /* ================= v0.7: acceso nuevo (contraseña y rescate) =========
+   * La contraseña NUNCA viaja ni se guarda en claro en el aparato:
+   * el portero guarda solo hash con sal y verifica. Aquí solo pasa
+   * por el cuerpo de la petición HTTPS al fijarla o comprobarla. */
+  GoogleDriveAdapter.prototype.setPassword = function (me, password) {
+    var self = this;
+    return this._gatekeeper("setPassword", { password: String(password || "") }).then(function () {
+      return self.getMember(me);
+    });
+  };
+  GoogleDriveAdapter.prototype.loginWithPassword = function (id, password) {
+    var self = this;
+    return this._gatekeeperPublic("loginPassword", {
+      username: String(id || ""), password: String(password || "")
+    }).then(function (res) {
+      var m = res.member ? JSON.parse(JSON.stringify(res.member)) : null;
+      if (!m) throw new Error("INVALID_CREDENTIALS");
+      try { localStorage.setItem(LS_G_EMAIL, m.email); } catch (e) {}
+      self._memberCache[m.email] = m;
+      /* Reenlaza los tokens de Google en silencio cuando el aparato
+       * conserva el refresh token (el caso normal: el mismo iPhone):
+       * el plano de datos (fotos originales, portero con token)
+       * vuelve a funcionar sin que el usuario vea otro paso. En un
+       * aparato sin sesión de Google, la contraseña verifica pero
+       * ese plano pedirá un paso de Google (degradación declarada). */
+      self.restoreGoogleSession().catch(function () { return null; });
+      return m;
+    });
+  };
+  GoogleDriveAdapter.prototype.requestRescue = function () {
+    return this._gatekeeperPublic("requestRescue", {}).then(function () { return true; });
+  };
+  GoogleDriveAdapter.prototype.resetCredentials = function (email, code, newPassword) {
+    return this._gatekeeperPublic("resetCredentials", {
+      email: String(email || "").toLowerCase(), code: String(code || ""),
+      newPassword: String(newPassword || "")
+    }).then(function () { return true; });
+  };
+  /* ================= v0.7: la bóveda del aparato (puente nativo) ======
+   * PIN, Face ID y credenciales recordadas viven en el Keychain de
+   * la carcasa (acciones vault* de ViewController.swift). Sin puente
+   * (navegador de escritorio), todo degrada a «no disponible» y la
+   * app sigue con la sesión de siempre. */
+  GoogleDriveAdapter.prototype._vaultCall = function (action, extra) {
+    if (!window.__NativeBridge || !window.__NativeBridge.available()) {
+      return Promise.reject(new Error("VAULT_UNAVAILABLE"));
+    }
+    return window.__NativeBridge.call(action, extra || {});
+  };
+  GoogleDriveAdapter.prototype.vaultStatus = function () {
+    return this._vaultCall("vaultStatus").catch(function () {
+      return { available: false, hasPin: false, pinLength: 0, faceId: false, hasRemembered: false, autoEnter: false };
+    });
+  };
+  GoogleDriveAdapter.prototype.vaultSetPin = function (pin) { return this._vaultCall("vaultSetPin", { pin: String(pin || "") }); };
+  GoogleDriveAdapter.prototype.vaultVerifyPin = function (pin) { return this._vaultCall("vaultVerifyPin", { pin: String(pin || "") }); };
+  GoogleDriveAdapter.prototype.vaultClearPin = function () { return this._vaultCall("vaultClearPin"); };
+  GoogleDriveAdapter.prototype.vaultSetFaceId = function (enabled) { return this._vaultCall("vaultSetFaceId", { enabled: !!enabled }); };
+  GoogleDriveAdapter.prototype.vaultUnlockFaceId = function () { return this._vaultCall("vaultUnlockFaceId"); };
+  GoogleDriveAdapter.prototype.vaultSetRemembered = function (username, password, auto) {
+    return this._vaultCall("vaultSetRemembered", { username: String(username || ""), password: String(password || ""), auto: !!auto });
+  };
+  GoogleDriveAdapter.prototype.vaultGetRemembered = function () { return this._vaultCall("vaultGetRemembered"); };
+  GoogleDriveAdapter.prototype.vaultClearRemembered = function () { return this._vaultCall("vaultClearRemembered"); };
+  GoogleDriveAdapter.prototype.vaultClearAll = function () { return this._vaultCall("vaultClearAll").catch(function () { return { ok: true }; }); };
+
   /* Lecturas reales: localizar un archivo hijo por nombre dentro de una carpeta. */
   GoogleDriveAdapter.prototype._findChild = function (parentId, name) {
     var q = encodeURIComponent("'" + parentId + "' in parents and name = '" + name.replace(/'/g, "\\'") + "' and trashed = false");
@@ -1275,7 +1582,15 @@
         return res.member ? JSON.parse(JSON.stringify(res.member)) : null;
       }).catch(function () { return self._getMemberDirect(email); });
     }).then(function (m) {
-      if (m) self._memberCache[m.email] = m;
+      if (m) {
+        /* v0.7: el registro crudo puede traer secretos (hash/sal de
+         * la contraseña, rescate): NUNCA llegan a la capa web; solo
+         * el dato derivado hasPassword. */
+        m.hasPassword = !!m.pwHash;
+        delete m.pwHash; delete m.pwSalt; delete m.rescueHash;
+        delete m.rescueSalt; delete m.rescueExp; delete m.pwFails; delete m.pwLockUntil;
+        self._memberCache[m.email] = m;
+      }
       return m;
     });
   };
@@ -1311,10 +1626,16 @@
       if (!url) return self._registerMemberDirect(first, last, email, username, data);
       return self._gatekeeper("register", { member: {
         firstName: first, lastName: last, birthdate: data.birthdate,
-        email: email, username: username, photo: data.photo
+        email: email, username: username, photo: data.photo,
+        password: data.password || undefined
       } }).then(function (res) {
         try { localStorage.setItem(LS_G_EMAIL, email); } catch (e) {}
-        return JSON.parse(JSON.stringify(res.member));
+        var pub = JSON.parse(JSON.stringify(res.member));
+        /* v0.7: sin secretos en la capa web (ver getMember). */
+        pub.hasPassword = !!pub.pwHash || !!data.password;
+        delete pub.pwHash; delete pub.pwSalt; delete pub.rescueHash;
+        delete pub.rescueSalt; delete pub.rescueExp;
+        return pub;
       });
     });
   };
@@ -1338,11 +1659,19 @@
                   birthdate: data.birthdate, phrase: "", photo: data.photo,
                   since: Date.now(), expelled: false,
                   privacy: { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "friends" } };
+        if (data.password) {
+          if (String(data.password).length < 6) throw new Error("PASSWORD_TOO_SHORT");
+          m.pwSalt = saltHex();
+          m.pwHash = sha256Hex(m.pwSalt + "::" + String(data.password));
+        }
         members[email] = m;
         return self._writeJson(r.dir.id, "members.json", members, r.file ? r.file.id : null)
           .then(function () {
             try { localStorage.setItem(LS_G_EMAIL, email); } catch (e) {}
-            return JSON.parse(JSON.stringify(m));
+            var pub = JSON.parse(JSON.stringify(m));
+            pub.hasPassword = !!pub.pwHash;
+            delete pub.pwHash; delete pub.pwSalt;
+            return pub;
           });
       });
     });
@@ -1361,8 +1690,67 @@
    * GATEKEEPER_NOT_CONFIGURED y la app pinta las vistas vacías
    * (soft()): la red se enciende en cuanto el portero v2 está
    * desplegado, sin otra versión de la app. */
+  /* ================= v0.7: directorio, amigos y solicitudes ==========
+   * Con tiempo real activo, TODO esto se sirve de Firestore (las
+   * cachés _membersRt/_requestsRt alimentadas por listeners en
+   * startRealtime): ningún cambio de pantalla espera al portero.
+   * Las amistades viven en el campo friends de MI documento de
+   * members; las solicitudes, en la colección requests. Sin tiempo
+   * real queda la vía del portero de la v0.4, intacta. */
+  GoogleDriveAdapter.prototype._projFromDoc = function (doc) {
+    if (!doc) return null;
+    return { email: doc.email, name: doc.name || "", lastName: doc.lastName || "",
+             username: doc.username || "", phrase: doc.phrase || "", photo: doc.photo || "",
+             cover: doc.cover || null, since: doc.since || 0, expelled: !!doc.expelled,
+             isAdmin: doc.email === window.JS_CONFIG.ADMIN_EMAIL,
+             hasPassword: !!doc.hasPassword,
+             notifPrefs: JSON.parse(JSON.stringify(doc.notifPrefs || { messages: true, calls: true, friendPosts: true, requests: true, likesComments: true, adminAnnouncements: true })),
+             chatPrefs: JSON.parse(JSON.stringify(doc.chatPrefs || { readReceipts: true, ringtone: true })),
+             privacy: JSON.parse(JSON.stringify(doc.privacy || { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "friends", presenceVis: "friends" })) };
+  };
+  GoogleDriveAdapter.prototype._myDocRt = function () {
+    return (this._membersRt && this._me) ? (this._membersRt[this._me] || null) : null;
+  };
+  GoogleDriveAdapter.prototype._friendsRt = function () {
+    var doc = this._myDocRt();
+    if (doc && doc.friends) return doc.friends.slice();
+    return (this._friendsCache || []).slice();
+  };
+  GoogleDriveAdapter.prototype._blockedEitherRt = function (a, b) {
+    if (!this._membersRt) return false;
+    var da = this._membersRt[a] || {}, db = this._membersRt[b] || {};
+    return (da.blocked || []).indexOf(b) >= 0 || (db.blocked || []).indexOf(a) >= 0;
+  };
+  /* Relación mía con otro, con la misma semántica que el portero:
+   * friend / outgoing / incoming / none; las solicitudes con más de
+   * 30 días caducan (Batería 2). */
+  GoogleDriveAdapter.prototype._relationRt = function (other) {
+    if (this._friendsRt().indexOf(other) >= 0) return "friend";
+    var cutoff = Date.now() - 30 * 24 * 3600 * 1000, rel = "none";
+    (this._requestsRt || []).forEach(function (r) {
+      if (r.status !== "pending" || r.ts < cutoff) return;
+      if (r.from === other) rel = "incoming";
+      else if (r.to === other && rel === "none") rel = "outgoing";
+    });
+    return rel;
+  };
   GoogleDriveAdapter.prototype.getDirectory = function (me) {
     var self = this;
+    if (this._rt && this._membersRt) {
+      var myBlocked = (this._myDocRt() || {}).blocked || [];
+      var list = Object.keys(this._membersRt).map(function (e) { return self._membersRt[e]; })
+        .filter(function (d) {
+          return d.email !== me && !d.expelled &&
+            myBlocked.indexOf(d.email) < 0 && (d.blocked || []).indexOf(me) < 0;
+        })
+        .map(function (d) {
+          var pub = self._projFromDoc(d);
+          pub.relation = self._relationRt(d.email);
+          self._memberCache[d.email] = pub;
+          return pub;
+        });
+      return Promise.resolve(list);
+    }
     return this._gatekeeper("directory", {}).then(function (res) {
       var list = res.members || [];
       list.forEach(function (m) { self._memberCache[m.email] = m; });
@@ -1371,6 +1759,17 @@
   };
   GoogleDriveAdapter.prototype.getFriends = function (me) {
     var self = this;
+    if (this._rt && this._membersRt) {
+      var friends = this._friendsRt().map(function (e) { return self._membersRt[e]; })
+        .filter(function (d) { return d && !d.expelled; })
+        .map(function (d) {
+          var pub = self._projFromDoc(d);
+          self._memberCache[d.email] = pub;
+          return pub;
+        });
+      this._friendsCache = friends.map(function (m) { return m.email; });
+      return Promise.resolve(friends);
+    }
     return this._gatekeeper("friends", {}).then(function (res) {
       var list = res.friends || [];
       list.forEach(function (m) { self._memberCache[m.email] = m; });
@@ -1383,12 +1782,47 @@
     });
   };
   GoogleDriveAdapter.prototype.getProfileFriends = function (me, owner) {
+    var self = this;
+    if (this._rt && this._membersRt) {
+      var doc = this._membersRt[owner];
+      if (!doc || doc.expelled) return Promise.resolve(null);
+      /* Misma disciplina que el portero (canSee_ 'friendsList'):
+       * dueño y admin siempre; 'network' cualquier miembro;
+       * 'onlyme' nadie más; 'friends' solo amigos del dueño. */
+      var setting = (doc.privacy || {}).friendsList || "friends";
+      var allowed = me === owner || me === window.JS_CONFIG.ADMIN_EMAIL ||
+        setting === "network" ||
+        (setting === "friends" && (doc.friends || []).indexOf(me) >= 0);
+      if (!allowed) return Promise.resolve(null);
+      return Promise.resolve((doc.friends || []).map(function (e) { return self._membersRt[e]; })
+        .filter(function (d) { return d && !d.expelled; })
+        .map(function (d) { return self._projFromDoc(d); }));
+    }
     return this._gatekeeper("profileFriends", { email: owner }).then(function (res) {
       return res.friends === undefined ? null : res.friends;
     });
   };
   GoogleDriveAdapter.prototype.sendRequest = function (from, to) {
     var self = this;
+    if (this._rt && this._membersRt) {
+      var target = this._membersRt[to];
+      if (!target || target.expelled) return Promise.reject(new Error("MEMBER_NOT_FOUND"));
+      if (this._blockedEitherRt(from, to)) return Promise.reject(new Error("BLOCKED"));
+      if (((target.privacy || {}).requests || "all") === "none") {
+        return Promise.reject(new Error("REQUESTS_PAUSED"));
+      }
+      var rel = this._relationRt(to);
+      if (rel === "friend" || rel === "outgoing" || rel === "incoming") return Promise.resolve(true);
+      var doc = { id: uid("req"), from: from, to: to, parties: [from, to], status: "pending", ts: Date.now() };
+      return this._rt.transport.createRequest(doc).then(function () {
+        self._rtNotify(to, { type: "request", from: from });
+        /* Espejo en segundo plano hacia el portero (sin bloquear el
+         * pintado): sus comprobaciones de visibilidad (originales,
+         * admin) siguen leyendo las amistades de su lado. */
+        self._gatekeeper("sendRequest", { to: to }).catch(function () {});
+        return true;
+      });
+    }
     return this._gatekeeper("sendRequest", { to: to }).then(function () {
       /* Espejo del aviso en Firestore (el portero también lo escribe
        * en su notifications.json, que es la vía de la v0.4). */
@@ -1396,19 +1830,105 @@
       return true;
     });
   };
+  /* v0.7 — fusión de solicitudes LEGADAS: las pendientes creadas
+   * antes de la v0.7 viven solo en el portero (las reglas de
+   * Firestore no dejan que el destinatario las copie a la colección
+   * requests: solo el remitente crea las suyas). Se leen en segundo
+   * plano (la pantalla pinta al instante con Firestore y se repinta
+   * al llegar la fusión) y se responden por la vía del portero. */
+  GoogleDriveAdapter.prototype._refreshRequestsGk = function (me) {
+    var self = this;
+    var now = Date.now();
+    if (now - this._requestsGkAt < 30000) return;
+    this._requestsGkAt = now;
+    this._gatekeeper("incomingRequests", {}).then(function (res) {
+      var list = res.requests || [];
+      var before = JSON.stringify((self._requestsGkCache || []).map(function (r) { return r.id; }));
+      self._requestsGkCache = list;
+      if (JSON.stringify(list.map(function (r) { return r.id; })) !== before) {
+        self._emit({ kind: "directory" });
+      }
+    }).catch(function () {});
+  };
+  /* Gancho de navegación (Amigos): refresca la fusión legada en
+   * segundo plano. La lectura (getIncomingRequests) no lo llama. */
+  GoogleDriveAdapter.prototype.refreshLegacyRequests = function (me) {
+    if (this._rt) this._refreshRequestsGk(me);
+  };
   GoogleDriveAdapter.prototype.getIncomingRequests = function (me) {
+    var self = this;
+    if (this._rt && this._requestsRt) {
+      var cutoff = Date.now() - 30 * 24 * 3600 * 1000;
+      var fsList = this._requestsRt.filter(function (r) {
+        return r.to === me && r.status === "pending" && r.ts >= cutoff;
+      }).map(function (r) {
+        return { id: r.id, from: r.from, ts: r.ts,
+                 member: self._projFromDoc(self._membersRt[r.from]) ||
+                         self._memberCache[r.from] || { email: r.from, name: r.from, photo: "" } };
+      }).filter(function (r) { return !!r.member; });
+      var fsFrom = {};
+      fsList.forEach(function (r) { fsFrom[r.from] = true; });
+      var legacy = (this._requestsGkCache || []).filter(function (r) { return !fsFrom[r.from]; });
+      return Promise.resolve(fsList.concat(legacy));
+    }
     return this._gatekeeper("incomingRequests", {}).then(function (res) { return res.requests || []; });
   };
   GoogleDriveAdapter.prototype.respondRequest = function (me, requestId, accept) {
     var self = this;
-    /* Primero se localiza al solicitante (para el aviso espejo de la
-     * aceptación); luego responde el portero, que es quien manda. */
+    var reqRt = (this._rt && this._requestsRt)
+      ? this._requestsRt.filter(function (r) { return r.id === requestId; })[0] : null;
+    if (reqRt && reqRt.to === me && reqRt.status === "pending") {
+      var req = reqRt;
+      return this._rt.transport.updateRequest(requestId, { status: accept ? "accepted" : "rejected" })
+        .then(function () {
+          /* Espejo en segundo plano hacia el portero: localiza la
+           * solicitud gemela de su lado y la responde igual, para
+           * que sus amistades (visibilidad de originales, admin)
+           * queden consistentes. Nunca bloquea ni hace fallar esto. */
+          self._gatekeeper("incomingRequests", {}).then(function (res) {
+            var twin = (res.requests || []).filter(function (r) {
+              return r.from === req.from;
+            })[0];
+            if (twin) return self._gatekeeper("respondRequest", { requestId: twin.id, accept: !!accept });
+            return null;
+          }).catch(function () {});
+          if (accept) {
+            var friends = self._friendsRt();
+            if (friends.indexOf(req.from) < 0) friends.push(req.from);
+            self._friendsCache = friends;
+            return self._rt.transport.updateMyMember({ friends: friends }).then(function () {
+              self._rtNotify(req.from, { type: "request_accepted", from: me });
+              self._ensureFeedListener();
+              self._mirrorMember();
+              return true;
+            });
+          }
+          return true;
+        });
+    }
+    /* Solicitud LEGADA (solo existe en el portero) o sin tiempo
+     * real: responde el portero. Primero se localiza al solicitante
+     * (para el aviso espejo de la aceptación). Si hay tiempo real,
+     * la amistad resultante se sincroniza a mi documento de
+     * Firestore para que el directorio la vea sin esperar. */
     return this._gatekeeper("incomingRequests", {}).then(function (res) {
       var req = (res.requests || []).filter(function (r) { return r.id === requestId; })[0];
       return self._gatekeeper("respondRequest", { requestId: requestId, accept: !!accept })
         .then(function () {
+          self._requestsGkCache = (self._requestsGkCache || []).filter(function (r) { return r.id !== requestId; });
           if (accept && req) {
             self._rtNotify(req.from, { type: "request_accepted", from: me });
+            if (self._rt) {
+              return self._gatekeeper("friends", {}).then(function (fres) {
+                var emails = (fres.friends || []).map(function (m) { return m.email; });
+                self._friendsCache = emails;
+                return self._rt.transport.updateMyMember({ friends: emails }).then(function () {
+                  self._ensureFeedListener();
+                  self._mirrorMember();
+                  return true;
+                });
+              }).catch(function () { return true; });
+            }
             self._friendsCache = null;
             self.getFriends(me).catch(function () {});
           }
@@ -2090,7 +2610,50 @@
           if (JSON.stringify(self._presenceCache) !== before) self._emit({ kind: "presence" });
         });
       } catch (e) {}
+      /* v0.7: directorio y solicitudes desde Firestore. Los
+       * listeners alimentan las cachés que sirven getDirectory /
+       * getFriends / getProfileFriends / getIncomingRequests sin
+       * tocar el portero, y avisan a la app (kind 'directory') para
+       * repintar desde caché. Reconciliación de amistades: si una
+       * solicitud MÍA aparece aceptada y el otro aún no está en mi
+       * lista, actualizo MI documento (cada lado escribe el suyo). */
+      try {
+        tr.onMembers(function (docs) {
+          var map = {};
+          (docs || []).forEach(function (d) { if (d && d.email) map[d.email] = d; });
+          var changed = JSON.stringify(Object.keys(map).sort()) !==
+                        JSON.stringify(Object.keys(self._membersRt || {}).sort()) ||
+                        JSON.stringify(map) !== JSON.stringify(self._membersRt || {});
+          self._membersRt = map;
+          if (changed) self._emit({ kind: "directory" });
+        });
+      } catch (e) {}
+      try {
+        tr.onRequests(email, function (list) {
+          self._requestsRt = list || [];
+          (self._requestsRt || []).forEach(function (r) {
+            if (r.from === email && r.status === "accepted") {
+              var mine = self._friendsRt();
+              if (mine.indexOf(r.to) < 0) {
+                mine.push(r.to);
+                self._friendsCache = mine;
+                tr.updateMyMember({ friends: mine }).catch(function () {});
+                self._ensureFeedListener();
+                self._mirrorMember();
+              }
+            }
+          });
+          self._emit({ kind: "directory" });
+        });
+      } catch (e) {}
       self._mirrorMember();
+      /* v0.7: la fusión de solicitudes legadas del portero se hace
+       * AQUÍ (al arrancar el tiempo real y cada 60 s), nunca desde
+       * la ruta de lectura: pintar una pantalla no dispara ni espera
+       * ninguna llamada al portero. */
+      self._refreshRequestsGk(email);
+      if (self._legacyTimer) clearInterval(self._legacyTimer);
+      self._legacyTimer = setInterval(function () { self._refreshRequestsGk(email); }, 60000);
       self.touchPresence(email);
       self._flushOutbox();
       if (self._friendsCache) self._ensureFeedListener();
@@ -2105,6 +2668,7 @@
   };
   GoogleDriveAdapter.prototype._stopRealtime = function () {
     if (this._outboxTimer) { clearTimeout(this._outboxTimer); this._outboxTimer = null; }
+    if (this._legacyTimer) { clearInterval(this._legacyTimer); this._legacyTimer = null; }
     this._rt = null;
     this._msgCache = {}; this._msgListeners = {}; this._openConv = null;
     this._convCache = null; this._notifCache = null; this._feedCache = null;
@@ -2112,6 +2676,8 @@
     this._feedCacheGk = null; this._convCacheGk = null; this._storiesCache = null;
     this._storiesDocs = null; this._storiesKey = ""; this._gkMsgCache = {};
     this._echoMsgs = {}; this._echoComments = {}; this._callCache = {};
+    this._membersRt = null; this._requestsRt = null;
+    this._requestsGkCache = null; this._requestsGkAt = 0;
     window.JSRealtime.close();
   };
   /* Mi proyección pública en Firestore: las reglas la necesitan para
@@ -2131,6 +2697,9 @@
         cover: m.cover || null,
         since: m.since, expelled: !!m.expelled, isAdmin: m.email === window.JS_CONFIG.ADMIN_EMAIL,
         privacy: m.privacy || {}, friends: (self._friendsCache || []).slice(),
+        /* v0.7: el directorio de Firestore enseña si el miembro ya
+         * fijó su contraseña (para la migración), jamás el hash. */
+        hasPassword: !!m.hasPassword,
         blocked: (self._myBlocked || []).slice(),
         notifPrefs: m.notifPrefs || {}, chatPrefs: m.chatPrefs || {}
       }).catch(function () {});

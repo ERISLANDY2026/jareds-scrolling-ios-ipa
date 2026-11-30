@@ -87,6 +87,18 @@
   var FRIENDS_LIST = [];
   var REQ_CACHE = [];
   var CALL = null;
+  /* v0.7 — acceso nuevo: estado de la pantalla de desbloqueo
+   * (LOCK: {member, vault, pin, mode}), del rescate de credenciales
+   * (RECOVER: {email, step}) y de la tarjeta de Acceso en Ajustes
+   * (ACCESS_STATE: {vault} cacheado como BLOCKED_CACHE). */
+  var LOCK = null;
+  var RECOVER = { email: null, step: 1 };
+  var ACCESS_STATE = null;
+  /* El usuario ya tocó la pantalla de acceso (abrió el rescate, el
+   * desbloqueo o envió el formulario): la continuación tardía del
+   * arranque NO puede secuestrarla (p. ej. abriendo el registro con
+   * el perfil que el propio rescate acaba de verificar). */
+  var ACCESS_TOUCHED = false;
   var presenceUiTimer = null;
   var publishDraft = { photos: [], albumId: null };
   var registerDraft = { photo: null };
@@ -243,10 +255,337 @@
   }
   function afterGoogleAuth(profile) {
     Drive.getMember(profile.email).then(function (m) {
-      if (m && !m.expelled) { ME = m; enterApp(); return; }
+      if (m && !m.expelled) { ME = m; enterApp(); maybeOfferAccessSetup(); return; }
       if (m && m.expelled) { toast(t("genericError")); return; }
       openRegistration(profile);
     }).catch(function () { openRegistration(profile); });
+  }
+  /* ================= v0.7: acceso nuevo =================
+   * MIGRACIÓN (orden del dueño): un miembro que YA existe (su Gmail
+   * está registrado) NUNCA recibe una cuenta nueva ni duplicada: se
+   * le empareja por su correo y, una sola vez, se le ofrece fijar su
+   * contraseña de la red (su @usuario no cambia) y, si quiere,
+   * Face ID / PIN / entrada automática. Su cuenta, perfil, amigos,
+   * posts, álbumes y mensajes quedan intactos: solo se AÑADE la
+   * credencial. La oferta se marca en este aparato para no repetirla;
+   * la tarjeta de Acceso en Ajustes queda siempre disponible. */
+  var LS_V07_OFFERED = "js_v07_access_offered";
+  function maybeOfferAccessSetup() {
+    if (!ME || ME.hasPassword) return;
+    var offered = false;
+    try { offered = !!localStorage.getItem(LS_V07_OFFERED); } catch (e) {}
+    if (offered) return;
+    showAccessSetup();
+  }
+  function markAccessOffered() {
+    try { localStorage.setItem(LS_V07_OFFERED, "1"); } catch (e) {}
+  }
+  function showAccessSetup() {
+    if (document.getElementById("access-setup-overlay")) return;
+    var ov = document.createElement("div");
+    ov.id = "access-setup-overlay";
+    ov.setAttribute("style", "position:fixed;inset:0;z-index:60;background:rgba(5,6,12,.72);display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:26px 16px;");
+    ov.innerHTML =
+      '<div class="card" style="max-width:400px;width:100%">' +
+      "<h3>" + esc(t("completeAccessTitle")) + "</h3>" +
+      '<p class="demo-note" style="margin:0 0 12px;text-align:left">' + esc(t("completeAccessExplain")) + "</p>" +
+      '<div class="form-error" id="setup-error" data-testid="setup-error"></div>' +
+      '<div class="field"><label>' + esc(t("networkPassword")) + '</label><input type="password" data-testid="setup-pass" autocomplete="new-password">' +
+      '<div class="char-count" style="text-align:left">' + esc(t("passwordHint")) + "</div></div>" +
+      '<div class="field"><label>' + esc(t("confirmPassword")) + '</label><input type="password" data-testid="setup-pass2" autocomplete="new-password"></div>' +
+      '<div class="field"><label>' + esc(t("pinCode")) + " · " + esc(t("pinChoose")) + '</label><input type="password" inputmode="numeric" data-testid="setup-pin" placeholder="PIN (opcional)"></div>' +
+      '<div class="field"><label>' + esc(t("pinConfirm")) + '</label><input type="password" inputmode="numeric" data-testid="setup-pin2"></div>' +
+      '<label class="check-row"><input type="checkbox" data-testid="setup-faceid"> ' + esc(t("faceId")) + "</label>" +
+      '<label class="check-row"><input type="checkbox" data-testid="setup-remember"> ' + esc(t("rememberMe")) + "</label>" +
+      '<label class="check-row"><input type="checkbox" data-testid="setup-auto"> ' + esc(t("autoEnter")) + "</label>" +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"><button class="btn" data-action="access-setup-submit" data-testid="setup-submit">' + esc(t("setPasswordBtn")) + "</button>" +
+      '<button class="btn ghost" data-action="access-setup-skip" data-testid="setup-skip">' + esc(t("notNow")) + "</button></div></div>";
+    document.body.appendChild(ov);
+  }
+  function closeAccessSetup() {
+    var ov = document.getElementById("access-setup-overlay");
+    if (ov) ov.remove();
+    markAccessOffered();
+  }
+  function setupError(msg) {
+    var e = $("#setup-error");
+    if (!e) return;
+    e.textContent = msg || "";
+    e.classList.toggle("show", !!msg);
+  }
+  function submitAccessSetup() {
+    var pw = ($("[data-testid='setup-pass']").value || "");
+    var pw2 = ($("[data-testid='setup-pass2']").value || "");
+    if (pw.length < 6) { setupError(t("passwordTooShort")); return; }
+    if (pw !== pw2) { setupError(t("passwordMismatch")); return; }
+    var pin = ($("[data-testid='setup-pin']").value || "").trim();
+    var pin2 = ($("[data-testid='setup-pin2']").value || "").trim();
+    if (pin && !/^(\d{4}|\d{6})$/.test(pin)) { setupError(t("pinChoose")); return; }
+    if (pin && pin !== pin2) { setupError(t("passwordMismatch")); return; }
+    var wantFace = $("[data-testid='setup-faceid']").checked;
+    var wantRemember = $("[data-testid='setup-remember']").checked;
+    var wantAuto = $("[data-testid='setup-auto']").checked;
+    Drive.setPassword(ME.email, pw).then(function (updated) {
+      if (updated) ME = updated; else ME.hasPassword = true;
+      var chain = Promise.resolve(true);
+      if (pin) chain = chain.then(function () { return Drive.vaultSetPin(pin); });
+      if (wantFace) chain = chain.then(function () {
+        return Drive.vaultSetFaceId(true).then(function (r) {
+          if (r && r.ok === false) toast(t("biometryUnavailable"));
+        }).catch(function () { toast(t("biometryUnavailable")); });
+      });
+      if (wantRemember || wantAuto) chain = chain.then(function () {
+        return Drive.vaultSetRemembered(ME.username || ME.email, pw, wantAuto);
+      });
+      return chain;
+    }).then(function () {
+      closeAccessSetup();
+      ACCESS_STATE = null;
+      toast(t("accessSavedOk"));
+    }).catch(function (err) {
+      var code = String(err && err.message || "");
+      setupError(code === "PASSWORD_TOO_SHORT" ? t("passwordTooShort") : t("genericError"));
+    });
+  }
+  /* ---------- entrada con usuario + contraseña ---------- */
+  function loginError(msg) {
+    var e = $("#login-error");
+    if (!e) return;
+    e.textContent = msg || "";
+    e.classList.toggle("show", !!msg);
+  }
+  function loginErrorFor(code) {
+    if (code === "NO_PASSWORD_SET") return t("noPasswordSet");
+    if (code === "TOO_MANY_ATTEMPTS") return t("tooManyAttempts");
+    return t("invalidCredentials");
+  }
+  function renderLoginBox() {
+    var box = $("#login-box");
+    if (!box) return;
+    box.style.display = "block";
+    box.innerHTML = "<h3>" + esc(t("loginWithPassword")) + "</h3>" +
+      '<div id="login-remembered"></div>' +
+      '<div class="form-error" id="login-error" data-testid="login-error"></div>' +
+      '<div class="field"><label>' + esc(t("usernameOrEmail")) + '</label><input data-testid="login-user" autocomplete="username" autocapitalize="none"></div>' +
+      '<div class="field"><label>' + esc(t("networkPassword")) + '</label><input type="password" data-testid="login-pass" autocomplete="current-password"></div>' +
+      '<label class="check-row"><input type="checkbox" data-testid="login-remember"> ' + esc(t("rememberMe")) + "</label>" +
+      '<label class="check-row"><input type="checkbox" data-testid="login-auto"> ' + esc(t("autoEnter")) + "</label>" +
+      '<button class="btn" data-action="login-submit" data-testid="login-submit" style="width:100%">' + esc(t("loginBtn")) + "</button>" +
+      '<div style="text-align:center"><button class="link-btn" data-action="recover-open" data-testid="recover-open">' + esc(t("recoverCredentials")) + "</button></div>";
+    if (Drive.vaultStatus) {
+      Drive.vaultStatus().then(function (v) {
+        if (!v || !v.hasRemembered) return;
+        Drive.vaultGetRemembered().then(function (r) {
+          var slot = $("#login-remembered");
+          if (!slot || !r || !r.ok) return;
+          slot.innerHTML = '<button class="btn ghost" data-action="login-remembered" data-testid="login-remembered" style="width:100%;margin-bottom:12px">' +
+            esc(t("welcomeBack")) + ": @" + esc(String(r.username || "").replace(/^@+/, "")) + " · " + esc(t("loginBtn")) + "</button>";
+        }).catch(function () {});
+      }).catch(function () {});
+    }
+  }
+  function submitPasswordLogin() {
+    ACCESS_TOUCHED = true;
+    var user = ($("[data-testid='login-user']").value || "").trim();
+    var pw = $("[data-testid='login-pass']").value || "";
+    if (!user || !pw) { loginError(t("invalidCredentials")); return; }
+    var remember = $("[data-testid='login-remember']").checked;
+    var auto = $("[data-testid='login-auto']").checked;
+    Drive.loginWithPassword(user, pw).then(function (m) {
+      if (!m) { loginError(t("invalidCredentials")); return; }
+      ME = m;
+      var chain = Promise.resolve(true);
+      if (remember || auto) {
+        chain = Drive.vaultSetRemembered(m.username || user, pw, auto).catch(function () { return null; });
+      }
+      chain.then(function () { enterApp(); });
+    }).catch(function (err) {
+      loginError(loginErrorFor(String(err && err.message || "")));
+    });
+  }
+  function loginWithRemembered() {
+    Drive.vaultGetRemembered().then(function (r) {
+      if (!r || !r.ok) { loginError(t("invalidCredentials")); return; }
+      Drive.loginWithPassword(r.username, r.password).then(function (m) {
+        if (m) { ME = m; enterApp(); }
+      }).catch(function (err) { loginError(loginErrorFor(String(err && err.message || ""))); });
+    }).catch(function () { loginError(t("invalidCredentials")); });
+  }
+  /* ---------- rescate de credenciales ---------- */
+  function renderRecover() {
+    ACCESS_TOUCHED = true;
+    var box = $("#login-box");
+    if (!box) return;
+    box.style.display = "block";
+    if (RECOVER.step === 1) {
+      var first = window.JS_IS_DEMO
+        ? '<div class="field"><label>' + esc(t("email")) + '</label><input type="email" data-testid="recover-email" autocomplete="email"></div>' +
+          '<button class="btn" data-action="recover-send" data-testid="recover-send" style="width:100%">' + esc(t("recoverSend")) + "</button>"
+        : '<button class="btn-google" data-action="recover-google" data-testid="recover-google" style="width:100%;justify-content:center"><span class="g">G</span><span>' + esc(t("signInGoogle")) + "</span></button>";
+      box.innerHTML = "<h3>" + esc(t("recoverCredentials")) + "</h3>" +
+        '<p class="demo-note" style="margin:0 0 12px;text-align:left">' + esc(t("recoverExplain")) + "</p>" +
+        '<div class="form-error" id="login-error" data-testid="login-error"></div>' + first +
+        '<div style="text-align:center"><button class="link-btn" data-action="recover-cancel">' + esc(t("cancel")) + "</button></div>";
+    } else {
+      box.innerHTML = "<h3>" + esc(t("recoverCredentials")) + "</h3>" +
+        '<p class="demo-note" style="margin:0 0 12px;text-align:left">' + esc(t("recoverCodeSent")) + "</p>" +
+        '<div class="form-error" id="login-error" data-testid="login-error"></div>' +
+        '<div class="field"><label>' + esc(t("rescueCode")) + '</label><input data-testid="recover-code" inputmode="numeric" autocomplete="one-time-code"></div>' +
+        '<div class="field"><label>' + esc(t("newPassword")) + '</label><input type="password" data-testid="recover-pass" autocomplete="new-password"></div>' +
+        '<div class="field"><label>' + esc(t("confirmPassword")) + '</label><input type="password" data-testid="recover-pass2" autocomplete="new-password"></div>' +
+        '<button class="btn" data-action="recover-reset" data-testid="recover-reset" style="width:100%">' + esc(t("resetBtn")) + "</button>" +
+        '<div style="text-align:center"><button class="link-btn" data-action="recover-cancel">' + esc(t("cancel")) + "</button></div>";
+    }
+  }
+  function recoverGoogle() {
+    Drive.googleSignIn().then(function (profile) {
+      return Drive.getMember(profile.email).then(function (m) {
+        if (!m || m.expelled) { loginError(t("invalidCredentials")); return null; }
+        RECOVER.email = profile.email;
+        return Drive.requestRescue(profile.email).then(function () {
+          RECOVER.step = 2;
+          renderRecover();
+        });
+      });
+    }).catch(function () { loginError(t("signInError")); });
+  }
+  function recoverSendDemo() {
+    var email = ($("[data-testid='recover-email']").value || "").trim().toLowerCase();
+    if (!email) { loginError(t("invalidCredentials")); return; }
+    Drive.requestRescue(email).then(function () {
+      RECOVER.email = email;
+      RECOVER.step = 2;
+      renderRecover();
+    }).catch(function () { loginError(t("invalidCredentials")); });
+  }
+  function recoverReset() {
+    var code = ($("[data-testid='recover-code']").value || "").trim();
+    var pw = $("[data-testid='recover-pass']").value || "";
+    var pw2 = $("[data-testid='recover-pass2']").value || "";
+    if (pw.length < 6) { loginError(t("passwordTooShort")); return; }
+    if (pw !== pw2) { loginError(t("passwordMismatch")); return; }
+    Drive.resetCredentials(RECOVER.email, code, pw).then(function () {
+      toast(t("accessResetOk"));
+      return Drive.loginWithPassword(RECOVER.email, pw).then(function (m) {
+        if (m) { ME = m; RECOVER = { email: null, step: 1 }; enterApp(); }
+      });
+    }).catch(function (err) {
+      var code2 = String(err && err.message || "");
+      if (code2 === "RESCUE_EXPIRED") loginError(t("rescueExpired"));
+      else if (code2 === "RESCUE_CODE_INVALID") loginError(t("rescueInvalid"));
+      else if (code2 === "PASSWORD_TOO_SHORT") loginError(t("passwordTooShort"));
+      else loginError(t("genericError"));
+    });
+  }
+  /* ---------- pantalla de desbloqueo (Face ID / PIN, opt-in) ----------
+   * Solo aparece si el usuario ACTIVÓ Face ID o PIN en este aparato
+   * (regla de Batería 2: sin bloqueo de apertura por defecto). La
+   * sesión ya existe; esto solo protege la apertura. Respaldo
+   * cruzado: PIN agotado (5 fallos) → contraseña; Face ID cancelado
+   * → quedan PIN y contraseña a la vista. */
+  function renderLock(member, vault) {
+    LOCK = { member: member || null, vault: vault || {}, pin: "", mode: vault && vault.hasPin ? "pin" : "password" };
+    $("#identity-box").style.display = "none";
+    $("#login-box").style.display = "none";
+    $("#register-box").style.display = "none";
+    var btn = $("#btn-signin"); if (btn) btn.style.display = "none";
+    var box = $("#lock-box");
+    box.style.display = "block";
+    paintLock("");
+  }
+  function paintLock(msg) {
+    if (!LOCK) return;
+    var box = $("#lock-box");
+    var v = LOCK.vault, m = LOCK.member;
+    var who = m ? '<div class="lock-who"><img src="' + m.photo + '" alt=""><span><span class="nm" style="font-weight:700">' +
+      esc(m.name) + '</span><br><span class="em" style="color:var(--muted);font-size:12.5px">@' + esc(m.username || "") + "</span></span></div>" : "";
+    var html = "<h3>" + esc(t("unlockTitle")) + "</h3>" + who +
+      (msg ? '<div class="form-error show" data-testid="lock-error">' + esc(msg) + "</div>" : '<div class="form-error" data-testid="lock-error"></div>');
+    if (LOCK.mode === "pin" && v.hasPin) {
+      var len = v.pinLength || LOCK.pin.length || 4;
+      var dots = "";
+      for (var i = 0; i < len; i++) dots += "<span" + (i < LOCK.pin.length ? ' class="on"' : "") + "></span>";
+      html += '<div style="text-align:center;color:var(--muted);font-size:13px">' + esc(t("enterPinDots")) + '</div><div class="pin-dots">' + dots + "</div>" +
+        '<div class="pin-pad">' +
+        ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"].map(function (d) {
+          if (d === "") return "<span></span>";
+          if (d === "del") return '<button class="util" data-action="pin-del" data-testid="pin-del">⌫</button>';
+          return '<button data-action="pin-digit" data-d="' + d + '" data-testid="pin-' + d + '">' + d + "</button>";
+        }).join("") + "</div>";
+    } else if (LOCK.mode === "password" || !v.hasPin) {
+      html += '<div class="field"><label>' + esc(t("usernameOrEmail")) + '</label><input data-testid="lock-user" autocomplete="username" autocapitalize="none" value="' +
+        esc(m ? (m.username || m.email) : "") + '"></div>' +
+        '<div class="field"><label>' + esc(t("networkPassword")) + '</label><input type="password" data-testid="lock-pass" autocomplete="current-password"></div>' +
+        '<button class="btn" data-action="unlock-password" data-testid="unlock-password" style="width:100%">' + esc(t("unlockPassword")) + "</button>";
+    }
+    var alts = "";
+    if (v.faceId) alts += '<button class="link-btn" data-action="unlock-faceid" data-testid="unlock-faceid">' + esc(t("unlockFaceId")) + "</button>";
+    if (v.hasPin && LOCK.mode !== "pin") alts += '<button class="link-btn" data-action="unlock-mode-pin">' + esc(t("unlockPin")) + "</button>";
+    if (LOCK.mode !== "password") alts += '<button class="link-btn" data-action="unlock-mode-password">' + esc(t("unlockPassword")) + "</button>";
+    alts += '<button class="link-btn" data-action="recover-open">' + esc(t("recoverCredentials")) + "</button>";
+    html += '<div class="lock-alts">' + alts + "</div>";
+    box.innerHTML = html;
+    if (v.faceId && LOCK.mode !== "password") tryUnlockFaceId(true);
+  }
+  function finishUnlock() {
+    var m = LOCK && LOCK.member;
+    var vault = LOCK && LOCK.vault;
+    LOCK = null;
+    var box = $("#lock-box");
+    if (box) { box.style.display = "none"; box.innerHTML = ""; }
+    var btn = $("#btn-signin"); if (btn) btn.style.display = "";
+    if (m) { ME = m; enterApp(); maybeOfferAccessSetup(); return; }
+    /* Sin sesión guardada: las credenciales recordadas hacen el
+     * resto (la bóveda solo se abre tras Face ID/PIN correctos). */
+    Drive.vaultGetRemembered().then(function (r) {
+      if (!r || !r.ok) { renderLoginBox(); return; }
+      Drive.loginWithPassword(r.username, r.password).then(function (mm) {
+        if (mm) { ME = mm; enterApp(); } else renderLoginBox();
+      }).catch(function () { renderLoginBox(); });
+    }).catch(function () { renderLoginBox(); });
+  }
+  function tryUnlockFaceId(auto) {
+    Drive.vaultUnlockFaceId().then(function (r) {
+      if (r && r.ok) { finishUnlock(); return; }
+      if (!auto && LOCK) {
+        var code = r && r.error;
+        LOCK.mode = LOCK.vault.hasPin ? "pin" : "password";
+        paintLock(code === "BIOMETRY_UNAVAILABLE" ? t("biometryUnavailable") : t("biometryFailed"));
+      }
+    }).catch(function () { if (!auto && LOCK) paintLock(t("biometryFailed")); });
+  }
+  function pinDigit(d) {
+    if (!LOCK || LOCK.verifying) return;
+    var len = LOCK.vault.pinLength || 6;
+    if (LOCK.pin.length >= len) return;
+    LOCK.pin += d;
+    paintLock("");
+    if (LOCK.pin.length === len) {
+      var pin = LOCK.pin;
+      /* El teclado se bloquea mientras la bóveda verifica: si no, la
+       * respuesta tardía pisaría los dígitos del intento siguiente. */
+      LOCK.verifying = true;
+      Drive.vaultVerifyPin(pin).then(function (r) {
+        if (!LOCK) return;
+        LOCK.verifying = false;
+        if (r && r.ok) { finishUnlock(); return; }
+        LOCK.pin = "";
+        if (r && r.locked) { LOCK.mode = "password"; paintLock(t("pinLocked")); return; }
+        paintLock(t("pinWrong").replace("{n}", String(r && r.attemptsLeft != null ? r.attemptsLeft : "")));
+      }).catch(function () { if (LOCK) { LOCK.verifying = false; LOCK.pin = ""; paintLock(t("genericError")); } });
+    }
+  }
+  function unlockWithPassword() {
+    var user = ($("[data-testid='lock-user']").value || "").trim();
+    var pw = $("[data-testid='lock-pass']").value || "";
+    if (!user || !pw) { paintLock(t("invalidCredentials")); return; }
+    Drive.loginWithPassword(user, pw).then(function (m) {
+      if (!m) { if (LOCK) paintLock(t("invalidCredentials")); return; }
+      if (LOCK) LOCK.member = m;
+      finishUnlock();
+    }).catch(function (err) {
+      if (LOCK) paintLock(loginErrorFor(String(err && err.message || "")));
+    });
   }
   function openRegistration(profile) {
     var first = profile.givenName || "", last = profile.familyName || "";
@@ -284,6 +623,9 @@
       (registerDraft.emailLocked ? '<div class="char-count" style="text-align:left">' + esc(t("emailFromGoogle")) + "</div>" : "") + '</div>' +
       '<div class="field"><label>' + esc(t("username")) + '</label><input data-testid="reg-username" placeholder="@usuario" value="' + esc(registerDraft.username || "") + '">' +
       '<div class="char-count" style="text-align:left">' + esc(t("usernameHint")) + "</div></div>" +
+      '<div class="field"><label>' + esc(t("networkPassword")) + '</label><input type="password" data-testid="reg-pass" autocomplete="new-password" value="' + esc(registerDraft.pass || "") + '">' +
+      '<div class="char-count" style="text-align:left">' + esc(t("passwordHint")) + "</div></div>" +
+      '<div class="field"><label>' + esc(t("confirmPassword")) + '</label><input type="password" data-testid="reg-pass2" autocomplete="new-password" value="' + esc(registerDraft.pass2 || "") + '"></div>' +
       '<div class="field"><label>' + esc(t("profilePhoto")) + "</label>" +
       (registerDraft.photo ? '<img class="reg-photo-preview" data-testid="reg-photo-preview" src="' + registerDraft.photo + '" alt="">' : "") +
       '<button class="btn ghost small" data-action="register-photo" data-testid="reg-photo-btn">' + icon("camera") + " " + esc(t("addPhoto")) + "</button></div>" +
@@ -304,6 +646,11 @@
       regError(t("requiredFields")); return;
     }
     if (!data.photo) { regError(t("photoRequired")); return; }
+    /* v0.7: al unirse se fija TAMBIÉN la contraseña de la red. */
+    data.password = $("[data-testid='reg-pass']").value || "";
+    var pass2 = $("[data-testid='reg-pass2']").value || "";
+    if (data.password.length < 6) { regError(t("passwordTooShort")); return; }
+    if (data.password !== pass2) { regError(t("passwordMismatch")); return; }
     Drive.registerMember(data).then(function (m) {
       ME = m;
       registerDraft = { photo: null };
@@ -312,7 +659,8 @@
     }).catch(function (err) {
       var code = String(err && err.message || "");
       var map = { USERNAME_TAKEN: "usernameTaken", USERNAME_INVALID: "usernameInvalid",
-                  EMAIL_TAKEN: "emailTaken", PHOTO_REQUIRED: "photoRequired", REQUIRED_FIELDS: "requiredFields" };
+                  EMAIL_TAKEN: "emailTaken", PHOTO_REQUIRED: "photoRequired", REQUIRED_FIELDS: "requiredFields",
+                  PASSWORD_TOO_SHORT: "passwordTooShort" };
       regError(t(map[code] || "genericError"));
     });
   }
@@ -409,6 +757,15 @@
                    document.activeElement.getAttribute("data-testid") === "comment-input";
       if (TAB === "feed" && !NAV.length && !typing && !EDIT_POST_ID) renderFeed();
       else if (TAB === "profile" && !NAV.length && !typing && !EDIT_POST_ID) { /* el muro se repinta con la vista */ }
+    } else if (evt.kind === "directory") {
+      /* v0.7: el directorio/amigos/solicitudes viven en Firestore;
+       * al cambiar, se refrescan las listas desde la caché local
+       * (sin portero) y se repinta la vista social si está abierta. */
+      refreshDirectory().then(function () {
+        if (TAB === "friends" && !NAV.length) renderFriends();
+        else if (TAB === "profile" && !NAV.length) { /* el muro se repinta con la vista */ }
+      });
+      refreshBell();
     } else if (evt.kind === "postEcho") {
       onPostEcho(evt);
     } else if (evt.kind === "calls") {
@@ -730,6 +1087,12 @@
    * buscador no está en uso, para no robarle el texto a nadie. */
   function renderFriends() {
     LAST_VIEW = renderFriends;
+    /* v0.7: al ENTRAR en Amigos se refresca en segundo plano la
+     * fusión de solicitudes legadas del portero (la pantalla pinta
+     * al instante con lo de Firestore; si llega algo legado, el
+     * evento de directorio repinta). La lectura de datos en sí no
+     * llama nunca al portero. */
+    if (Drive.refreshLegacyRequests) { try { Drive.refreshLegacyRequests(ME.email); } catch (e) {} }
     paintFriends();
     Promise.all([soft(Drive.getIncomingRequests(ME.email), null), soft(Drive.getFriends(ME.email), null),
                  soft(Drive.getDirectory(ME.email), null)])
@@ -1483,6 +1846,49 @@
           (active ? "active" : "") + '">' + esc(t(o[1])) + "</button>";
       }).join("") + "</div></div>";
   }
+  /* v0.7 — tarjeta «Acceso»: contraseña de la red, Face ID, PIN y
+   * recordarme/entrada automática. Todo es OPT-IN (Batería 2: sin
+   * bloqueo de apertura por defecto). El estado de la bóveda se
+   * cachea como el de bloqueados y se refresca tras cada cambio. */
+  function accessCardHtml() {
+    var v = (ACCESS_STATE && ACCESS_STATE.vault) || null;
+    var html = '<div class="card" data-testid="access-card"><h3 class="set-h">' + icon("shield") + " " + esc(t("settingsAccess")) + "</h3>";
+    html += '<div class="set-row"><div class="lbl">' + esc(t("accessPasswordState")) + '</div><div class="seg"><span class="ph">' +
+      esc(ME.hasPassword ? t("accessPasswordOn") : t("accessPasswordOff")) + "</span></div></div>" +
+      '<div class="field"><label>' + esc(t("networkPassword")) + '</label><input type="password" data-testid="access-pass" autocomplete="new-password">' +
+      '<div class="char-count" style="text-align:left">' + esc(t("passwordHint")) + "</div></div>" +
+      '<div class="field"><label>' + esc(t("confirmPassword")) + '</label><input type="password" data-testid="access-pass2" autocomplete="new-password"></div>' +
+      '<label class="check-row"><input type="checkbox" data-testid="access-remember"> ' + esc(t("rememberMe")) +
+      '<span class="ph" style="display:block;font-size:12px">' + esc(t("rememberExplain")) + "</span></label>" +
+      '<label class="check-row"><input type="checkbox" data-testid="access-auto"> ' + esc(t("autoEnter")) + "</label>" +
+      '<button class="btn small" data-action="access-save-password" data-testid="access-pass-save">' +
+      esc(ME.hasPassword ? t("changePassword") : t("setPasswordBtn")) + "</button>";
+    if (v && v.available) {
+      html += '<div class="set-row" style="margin-top:14px"><div class="lbl">' + esc(t("faceId")) + '</div><div class="seg">' +
+        '<button data-action="access-faceid-toggle" data-testid="access-faceid-btn" class="' + (v.faceId ? "active" : "") + '">' +
+        esc(v.faceId ? t("pinOn") : t("pinOff")) + "</button></div></div>" +
+        '<div class="ph" style="font-size:12.5px;margin-bottom:8px">' + esc(v.faceId ? t("faceIdOn") : t("faceIdOff")) + "</div>";
+      html += '<div class="set-row"><div class="lbl">' + esc(t("pinCode")) + '</div><div class="seg"><span class="ph">' +
+        esc(v.hasPin ? t("pinOn") + " (" + v.pinLength + ")" : t("pinOff")) + "</span></div></div>" +
+        '<div class="ph" style="font-size:12.5px;margin-bottom:8px">' + esc(t("pinChoose")) + "</div>" +
+        '<div class="field"><label>' + esc(t("pinEnter")) + '</label><input type="password" inputmode="numeric" data-testid="access-pin"></div>' +
+        '<div class="field"><label>' + esc(t("pinConfirm")) + '</label><input type="password" inputmode="numeric" data-testid="access-pin2"></div>' +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost small" data-action="access-pin-save" data-testid="access-pin-save">' + esc(t("pinCode")) + "</button>" +
+        (v.hasPin ? '<button class="btn ghost small" data-action="access-pin-remove" data-testid="access-pin-remove">' + esc(t("pinRemove")) + "</button>" : "") + "</div>";
+      html += '<div class="set-row" style="margin-top:14px"><div class="lbl">' + esc(t("autoEnter")) + '</div><div class="seg">' +
+        '<button data-action="access-auto-toggle" data-testid="access-auto-btn" class="' + (v.autoEnter ? "active" : "") + '">' +
+        esc(v.autoEnter ? t("pinOn") : t("pinOff")) + "</button></div></div>" +
+        '<div class="ph" style="font-size:12.5px">' + esc(t("autoEnterExplain")) + "</div>";
+    }
+    return html + "</div>";
+  }
+  function refreshAccessState() {
+    if (!Drive.vaultStatus) return;
+    Drive.vaultStatus().then(function (v) {
+      ACCESS_STATE = { vault: v || { available: false } };
+      if (TAB === "settings" && !NAV.length) renderSettings();
+    }).catch(function () {});
+  }
   function renderSettings() {
     LAST_VIEW = renderSettings;
     NOTIF_OPEN = false;
@@ -1492,12 +1898,13 @@
         if (TAB === "settings" && !NAV.length) renderSettings();
       });
     }
+    if (ACCESS_STATE === null) { ACCESS_STATE = { vault: null }; refreshAccessState(); }
     var blocked = BLOCKED_CACHE || [];
     var html = '<h2 class="sec">' + icon("gear") + " " + esc(t("settings")) + "</h2>";
     /* Cuenta */
     html += '<div class="card"><h3 class="set-h">' + icon("user") + " " + esc(t("settingsAccount")) + "</h3>" +
       '<div class="profile-cover small-cover" data-testid="profile-cover">' + (ME.cover ? '<img src="' + ME.cover + '" alt="">' : "") + "</div>" +
-      '<div style="display:flex;gap:12px;align-items:center;margin-bottom:12px"><img src="' + ME.photo + '" alt="" style="width:56px;height:56px;border-radius:50%">' +
+      '<div style="display:flex;gap:12px;align-items:center;margin-bottom:12px"><img src="' + ME.photo + '" alt="" style="width:56px;height:56px;border-radius:50%;object-fit:cover">' +
       '<div><div style="font-weight:800">' + esc(ME.name) + '</div><div class="ph">' + (ME.username ? "@" + esc(ME.username) + " · " : "") + esc(ME.email) + "</div></div></div>" +
       '<div class="field"><label>' + esc(t("name")) + '</label><input data-testid="set-name" value="' + esc(ME.name) + '"></div>' +
       '<div class="field"><label>' + esc(t("phrase")) + '</label><input data-testid="set-phrase" value="' + esc(ME.phrase || "") + '"></div>' +
@@ -1536,6 +1943,8 @@
       prefRow("notif", "requests", "notifRequests") +
       prefRow("notif", "likesComments", "notifLikesComments") +
       prefRow("notif", "adminAnnouncements", "notifAnnouncements") + "</div>";
+    /* Acceso (v0.7) */
+    html += accessCardHtml();
     /* Llamadas y mensajes */
     html += '<div class="card"><h3 class="set-h">' + icon("chat") + " " + esc(t("settingsChat")) + "</h3>" +
       prefRow("chat", "readReceipts", "prefReadReceipts") +
@@ -1558,7 +1967,7 @@
       '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost small" data-action="rules-open" data-testid="rules-btn">' + icon("book") + " " + esc(t("rulesTitle")) + "</button>" +
       (ME.email !== ADMIN ? '<button class="btn ghost small" data-action="open-chat" data-email="' + esc(ADMIN) + '">' + icon("shield") + " " + esc(t("contactAdmin")) + "</button>" : "") + "</div>" +
       '<div id="rules-zone"></div>' +
-      '<p class="empty" style="padding-top:10px">Jared\'s Scrolling · v0.6</p></div>';
+      '<p class="empty" style="padding-top:10px">Jared\'s Scrolling · v0.7</p></div>';
     /* Admin */
     if (ME.email === ADMIN) {
       html += '<div class="card"><h3 class="set-h">' + icon("shield") + " " + esc(t("adminPanel")) + "</h3>" +
@@ -1653,7 +2062,7 @@
     if (loc) publishDraft.location = loc.value;
   }
   function snapshotRegister() {
-    ["first", "last", "birth", "email", "username"].forEach(function (k) {
+    ["first", "last", "birth", "email", "username", "pass", "pass2"].forEach(function (k) {
       var el = $("[data-testid='reg-" + k + "']");
       if (el) registerDraft[k] = el.value;
     });
@@ -1689,6 +2098,32 @@
       return;
     }
     if (action === "register-submit") { submitRegister(); return; }
+    /* v0.7: las acciones de la pantalla de ACCESO (entrada por
+     * contraseña, desbloqueo, rescate y la oferta de migración) se
+     * atienden ANTES de la puerta «if (!ME) return»: ocurren sin
+     * sesión iniciada o justo al entrar. */
+    if (action === "login-submit") { submitPasswordLogin(); return; }
+    if (action === "login-remembered") { loginWithRemembered(); return; }
+    if (action === "recover-open") {
+      LOCK = null;
+      var lbx = $("#lock-box"); if (lbx) { lbx.style.display = "none"; lbx.innerHTML = ""; }
+      var sbt = $("#btn-signin"); if (sbt) sbt.style.display = "";
+      RECOVER = { email: null, step: 1 };
+      renderRecover();
+      return;
+    }
+    if (action === "recover-cancel") { RECOVER = { email: null, step: 1 }; renderLoginBox(); return; }
+    if (action === "recover-google") { recoverGoogle(); return; }
+    if (action === "recover-send") { recoverSendDemo(); return; }
+    if (action === "recover-reset") { recoverReset(); return; }
+    if (action === "access-setup-submit") { submitAccessSetup(); return; }
+    if (action === "access-setup-skip") { closeAccessSetup(); return; }
+    if (action === "unlock-faceid") { tryUnlockFaceId(false); return; }
+    if (action === "unlock-mode-pin") { if (LOCK) { LOCK.mode = "pin"; LOCK.pin = ""; paintLock(""); } return; }
+    if (action === "unlock-mode-password") { if (LOCK) { LOCK.mode = "password"; paintLock(""); } return; }
+    if (action === "unlock-password") { unlockWithPassword(); return; }
+    if (action === "pin-digit") { pinDigit(el.getAttribute("data-d")); return; }
+    if (action === "pin-del") { if (LOCK && !LOCK.verifying) { LOCK.pin = LOCK.pin.slice(0, -1); paintLock(""); } return; }
     if (action === "tab") { showTab(el.getAttribute("data-tab")); return; }
     if (action === "back") { goBack(); return; }
 
@@ -2036,8 +2471,71 @@
         /* v0.6: marca de salida inmediata (el bombillo se apaga en
          * segundos en los demás teléfonos). */
         try { Drive.clearPresence(ME.email); } catch (e) {}
-        Drive.signOut().then(function () { location.reload(); });
+        /* v0.7: la salida explícita limpia la bóveda del aparato
+         * (PIN, Face ID y credenciales recordadas); la contraseña de
+         * la red sigue verificando contra el portero. */
+        Drive.vaultClearAll().catch(function () {}).then(function () {
+          return Drive.signOut();
+        }).then(function () { location.reload(); });
         break;
+      /* ---------- v0.7: tarjeta de Acceso en Ajustes (con sesión) ---------- */
+      case "access-save-password": {
+        var apw = ($("[data-testid='access-pass']").value || "");
+        var apw2 = ($("[data-testid='access-pass2']").value || "");
+        if (apw.length < 6) { toast(t("passwordTooShort")); break; }
+        if (apw !== apw2) { toast(t("passwordMismatch")); break; }
+        var aRem = $("[data-testid='access-remember']").checked;
+        var aAuto = $("[data-testid='access-auto']").checked;
+        Drive.setPassword(ME.email, apw).then(function (updated) {
+          if (updated) ME = updated; else ME.hasPassword = true;
+          markAccessOffered();
+          if (aRem || aAuto) {
+            return Drive.vaultSetRemembered(ME.username || ME.email, apw, aAuto).catch(function () { return null; });
+          }
+          return null;
+        }).then(function () {
+          ACCESS_STATE = null; refreshAccessState();
+          toast(t("accessSavedOk"));
+        }).catch(function () { toast(t("genericError")); });
+        break;
+      }
+      case "access-faceid-toggle": {
+        var curF = ACCESS_STATE && ACCESS_STATE.vault && ACCESS_STATE.vault.faceId;
+        Drive.vaultSetFaceId(!curF).then(function (r) {
+          if (r && r.ok === false) { toast(t("biometryUnavailable")); return; }
+          ACCESS_STATE = null; refreshAccessState();
+          toast(t("accessSavedOk"));
+        }).catch(function () { toast(t("biometryUnavailable")); });
+        break;
+      }
+      case "access-pin-save": {
+        var pin1 = ($("[data-testid='access-pin']").value || "").trim();
+        var pin2 = ($("[data-testid='access-pin2']").value || "").trim();
+        if (!/^(\d{4}|\d{6})$/.test(pin1)) { toast(t("pinChoose")); break; }
+        if (pin1 !== pin2) { toast(t("passwordMismatch")); break; }
+        Drive.vaultSetPin(pin1).then(function (r) {
+          if (r && r.ok === false) { toast(t("pinChoose")); return; }
+          ACCESS_STATE = null; refreshAccessState();
+          toast(t("pinSetOk"));
+        }).catch(function () { toast(t("genericError")); });
+        break;
+      }
+      case "access-pin-remove":
+        Drive.vaultClearPin().then(function () {
+          ACCESS_STATE = null; refreshAccessState();
+          toast(t("accessSavedOk"));
+        }).catch(function () { toast(t("genericError")); });
+        break;
+      case "access-auto-toggle": {
+        Drive.vaultGetRemembered().then(function (r) {
+          if (!r || !r.ok) { toast(t("rememberExplain")); return; }
+          return Drive.vaultSetRemembered(r.username, r.password, !r.auto).then(function () {
+            ACCESS_STATE = null; refreshAccessState();
+            toast(t("accessSavedOk"));
+          });
+        }).catch(function () { toast(t("genericError")); });
+        break;
+      }
       /* ---------- v0.6: llamadas ---------- */
       case "call-voice": startCall(el.getAttribute("data-email"), "audio"); break;
       case "call-video": startCall(el.getAttribute("data-email"), "video"); break;
@@ -2148,17 +2646,48 @@
   /* ---------------- arranque ----------------
    * Sesión persistente (decisión de batería): si hay sesión guardada,
    * la app entra directa al feed. Si hay cuenta de Google pero falta
-   * el registro de miembro, se abre el registro precargado. */
+   * el registro de miembro, se abre el registro precargado.
+   * v0.7: antes de entrar se consulta la bóveda del aparato. Solo si
+   * el usuario ACTIVÓ Face ID o PIN (opt-in) se interpone la
+   * pantalla de desbloqueo; si activó «recordarme» con entrada
+   * automática y no hay bloqueo, entra solo con su contraseña de la
+   * red. Si no activó nada, el arranque es el de siempre. */
   applyTheme(currentTheme());
   applyStatic();
-  Drive.getSession().then(function (m) {
-    if (m) { ME = m; enterApp(); return null; }
+  renderLoginBox();
+  var sessionP = Drive.getSession().then(function (m) {
+    if (m) return m;
     return Drive.restoreGoogleSession().then(function () {
       return Drive.getSession();
-    }).then(function (m2) {
-      if (m2) { ME = m2; enterApp(); return; }
-      var prof = Drive.getGoogleProfile ? Drive.getGoogleProfile() : null;
-      if (prof) openRegistration(prof);
     });
+  }).catch(function () { return null; });
+  var vaultP = Drive.vaultStatus ? Drive.vaultStatus().catch(function () { return null; }) : Promise.resolve(null);
+  Promise.all([vaultP, sessionP]).then(function (res) {
+    var vault = res[0] || {};
+    var member = res[1];
+    var gated = !!(vault.available && (vault.hasPin || vault.faceId));
+    if (member) {
+      if (gated) { renderLock(member, vault); return; }
+      ME = member; enterApp();
+      /* Miembro existente sin contraseña (migración v0.7): la oferta
+       * única de completar el acceso también sale con la sesión
+       * restaurada, no solo tras «Entrar con Google». */
+      maybeOfferAccessSetup();
+      return;
+    }
+    if (vault.hasRemembered) {
+      if (gated) { renderLock(null, vault); return; }
+      if (vault.autoEnter) {
+        Drive.vaultGetRemembered().then(function (r) {
+          if (!r || !r.ok) return;
+          return Drive.loginWithPassword(r.username, r.password).then(function (m) {
+            if (m) { ME = m; enterApp(); }
+          });
+        }).catch(function () {});
+        return;
+      }
+    }
+    var prof = Drive.getGoogleProfile ? Drive.getGoogleProfile() : null;
+    if (prof && !ACCESS_TOUCHED && !ME) openRegistration(prof);
   }).catch(function () {});
 })();

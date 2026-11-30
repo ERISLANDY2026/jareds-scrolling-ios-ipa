@@ -4,6 +4,7 @@ import AuthenticationServices
 import CryptoKit
 import Security
 import AVFoundation
+import LocalAuthentication
 
 /// Carcasa de «Jared's Scrolling»: un WKWebView a pantalla completa con la
 /// aplicación web local (carpeta `web`) sobre el fondo oscuro de la marca.
@@ -22,6 +23,23 @@ import AVFoundation
 ///                             llamada (playAndRecord/voiceChat, v0.6).
 ///   {action:"callSpeaker", requestId}          → altavoz encendido.
 ///   {action:"callAudioEnd", requestId}         → cierra la sesión.
+///   {action:"vaultStatus", requestId}          → bóveda de acceso (v0.7):
+///                             {available, hasPin, pinLength, faceId,
+///                              hasRemembered, autoEnter}.
+///   {action:"vaultSetPin", requestId, pin}     → fija el PIN (4 o 6
+///                             dígitos); {ok} o {ok:false,error:"PIN_INVALID"}.
+///   {action:"vaultVerifyPin", requestId, pin}  → verifica el PIN con
+///                             bloqueo tras 5 fallos; {ok} / {ok:false,...}.
+///   {action:"vaultClearPin", requestId}        → borra PIN y fallos.
+///   {action:"vaultSetFaceId", requestId, enabled} → activa/desactiva
+///                             Face ID (con prueba biométrica al activar).
+///   {action:"vaultUnlockFaceId", requestId}    → desbloqueo con Face ID.
+///   {action:"vaultSetRemembered", requestId, username, password, auto}
+///                             → guarda las credenciales recordadas.
+///   {action:"vaultGetRemembered", requestId}   → {ok, username,
+///                             password, auto} o {ok:false,error:"NONE"}.
+///   {action:"vaultClearRemembered", requestId} → borra lo recordado.
+///   {action:"vaultClearAll", requestId}        → borra toda la bóveda.
 /// El medio de las llamadas (v0.6) corre en el propio WebView:
 /// WebRTC + getUserMedia del WKWebView (iOS 14.3+ permite la
 /// captura cuando la app la autoriza; esta carcasa concede el
@@ -163,6 +181,39 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
             if let rid = body["requestId"] as? String { stopVoiceRecording(requestId: rid) }
         case "voiceCancel":
             cancelVoiceRecording()
+            if let rid = body["requestId"] as? String {
+                dispatch(requestId: rid, payload: ["ok": true])
+            }
+        case "vaultStatus":
+            if let rid = body["requestId"] as? String { vaultStatus(requestId: rid) }
+        case "vaultSetPin":
+            if let rid = body["requestId"] as? String { vaultSetPin(requestId: rid, body: body) }
+        case "vaultVerifyPin":
+            if let rid = body["requestId"] as? String { vaultVerifyPin(requestId: rid, body: body) }
+        case "vaultClearPin":
+            vaultDelete(account: "pin")
+            vaultDelete(account: "pin_fails")
+            if let rid = body["requestId"] as? String {
+                dispatch(requestId: rid, payload: ["ok": true])
+            }
+        case "vaultSetFaceId":
+            if let rid = body["requestId"] as? String { vaultSetFaceId(requestId: rid, body: body) }
+        case "vaultUnlockFaceId":
+            if let rid = body["requestId"] as? String { vaultUnlockFaceId(requestId: rid) }
+        case "vaultSetRemembered":
+            if let rid = body["requestId"] as? String { vaultSetRemembered(requestId: rid, body: body) }
+        case "vaultGetRemembered":
+            if let rid = body["requestId"] as? String { vaultGetRemembered(requestId: rid) }
+        case "vaultClearRemembered":
+            vaultDelete(account: "remembered")
+            if let rid = body["requestId"] as? String {
+                dispatch(requestId: rid, payload: ["ok": true])
+            }
+        case "vaultClearAll":
+            vaultDelete(account: "pin")
+            vaultDelete(account: "pin_fails")
+            vaultDelete(account: "faceid")
+            vaultDelete(account: "remembered")
             if let rid = body["requestId"] as? String {
                 dispatch(requestId: rid, payload: ["ok": true])
             }
@@ -322,7 +373,6 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
             URLQueryItem(name: "code_challenge_method", value: "S256"),
             URLQueryItem(name: "state", value: state),
             URLQueryItem(name: "access_type", value: "offline"),
-            URLQueryItem(name: "prompt", value: "consent"),
         ]
         guard let url = comps.url else {
             dispatch(requestId: requestId, payload: ["error": "SIGN_IN_FAILED"])
@@ -477,6 +527,232 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
             }
             completion(obj)
         }.resume()
+    }
+
+    // MARK: - Bóveda de acceso (v0.7): PIN, Face ID y credenciales recordadas
+
+    private let vaultService = "com.erislandy.jaredsscrolling.vault"
+
+    /// Helpers genéricos de Keychain de la bóveda: Data por cuenta,
+    /// siempre kSecAttrAccessibleWhenUnlockedThisDeviceOnly.
+    private func vaultSave(account: String, data: Data) {
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: vaultService,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(base as CFDictionary)
+        var attrs = base
+        attrs[kSecValueData as String] = data
+        attrs[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        SecItemAdd(attrs as CFDictionary, nil)
+    }
+
+    private func vaultLoad(account: String) -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: vaultService,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { return nil }
+        return data
+    }
+
+    private func vaultDelete(account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: vaultService,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    private func vaultSaveString(account: String, value: String) {
+        vaultSave(account: account, data: Data(value.utf8))
+    }
+
+    private func vaultLoadString(account: String) -> String? {
+        guard let data = vaultLoad(account: account) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private func vaultLoadJSON(account: String) -> [String: Any]? {
+        guard let data = vaultLoad(account: account),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return nil
+        }
+        return obj
+    }
+
+    private func vaultSaveJSON(account: String, value: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: value) else { return }
+        vaultSave(account: account, data: data)
+    }
+
+    /// SHA256 en hex de salt + "::" + pin.
+    private func vaultPinHash(salt: String, pin: String) -> String {
+        let digest = SHA256.hash(data: Data((salt + "::" + pin).utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 16 bytes aleatorios en hex (32 caracteres).
+    private func vaultRandomSalt() -> String {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) != errSecSuccess {
+            var rng = SystemRandomNumberGenerator()
+            for i in bytes.indices { bytes[i] = UInt8(rng.next() % 256) }
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func vaultPinFails() -> Int {
+        return Int(vaultLoadString(account: "pin_fails") ?? "0") ?? 0
+    }
+
+    private func vaultStatus(requestId: String) {
+        let pinRecord = vaultLoadJSON(account: "pin")
+        let hasPin = pinRecord != nil
+        var pinLength = 0
+        if let len = pinRecord?["len"] as? NSNumber { pinLength = len.intValue }
+        let faceId = vaultLoadString(account: "faceid") == "1"
+        let remembered = vaultLoadJSON(account: "remembered")
+        let hasRemembered = remembered != nil
+        var autoEnter = false
+        if let auto = remembered?["auto"] as? Bool { autoEnter = auto }
+        dispatch(requestId: requestId, payload: [
+            "available": true,
+            "hasPin": hasPin,
+            "pinLength": pinLength,
+            "faceId": faceId,
+            "hasRemembered": hasRemembered,
+            "autoEnter": autoEnter,
+        ])
+    }
+
+    private func vaultSetPin(requestId: String, body: [String: Any]) {
+        let pin = (body["pin"] as? String) ?? ""
+        let validLength = pin.count == 4 || pin.count == 6
+        let allDigits = !pin.isEmpty && pin.allSatisfy { $0.isNumber && $0.isASCII }
+        guard validLength && allDigits else {
+            dispatch(requestId: requestId, payload: ["ok": false, "error": "PIN_INVALID"])
+            return
+        }
+        let salt = vaultRandomSalt()
+        let hash = vaultPinHash(salt: salt, pin: pin)
+        vaultSaveJSON(account: "pin", value: ["salt": salt, "hash": hash, "len": pin.count])
+        vaultSaveString(account: "pin_fails", value: "0")
+        dispatch(requestId: requestId, payload: ["ok": true])
+    }
+
+    private func vaultVerifyPin(requestId: String, body: [String: Any]) {
+        guard let record = vaultLoadJSON(account: "pin"),
+              let salt = record["salt"] as? String,
+              let storedHash = record["hash"] as? String else {
+            dispatch(requestId: requestId, payload: ["ok": false, "error": "NO_PIN"])
+            return
+        }
+        let fails = vaultPinFails()
+        let pin = (body["pin"] as? String) ?? ""
+        /* Se compara PRIMERO: el PIN correcto entra siempre y reinicia
+         * el contador (el bloqueo tras 5 fallos es de la sesión de
+         * desbloqueo en la capa web, que cae a contraseña; la bóveda
+         * nunca deja al dueño legítimo fuera para siempre). */
+        if vaultPinHash(salt: salt, pin: pin) == storedHash {
+            vaultSaveString(account: "pin_fails", value: "0")
+            dispatch(requestId: requestId, payload: ["ok": true])
+            return
+        }
+        let newFails = fails + 1
+        vaultSaveString(account: "pin_fails", value: String(newFails))
+        let attemptsLeft = max(0, 5 - newFails)
+        dispatch(requestId: requestId, payload: [
+            "ok": false,
+            "attemptsLeft": attemptsLeft,
+            "locked": attemptsLeft == 0,
+        ])
+    }
+
+    private func vaultSetFaceId(requestId: String, body: [String: Any]) {
+        let enabled = (body["enabled"] as? Bool) ?? false
+        if !enabled {
+            vaultDelete(account: "faceid")
+            dispatch(requestId: requestId, payload: ["ok": true])
+            return
+        }
+        let context = LAContext()
+        var evalError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &evalError) else {
+            dispatch(requestId: requestId, payload: ["ok": false, "error": "BIOMETRY_UNAVAILABLE"])
+            return
+        }
+        context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
+                               localizedReason: "Enable Face ID for Jared's Scrolling / Activa Face ID para Jared's Scrolling") {
+            [weak self] success, _ in
+            guard let self = self else { return }
+            if success {
+                self.vaultSaveString(account: "faceid", value: "1")
+                self.dispatch(requestId: requestId, payload: ["ok": true])
+            } else {
+                self.dispatch(requestId: requestId, payload: ["ok": false, "error": "BIOMETRY_FAILED"])
+            }
+        }
+    }
+
+    private func vaultUnlockFaceId(requestId: String) {
+        guard vaultLoadString(account: "faceid") == "1" else {
+            dispatch(requestId: requestId, payload: ["ok": false, "error": "FACEID_NOT_ENABLED"])
+            return
+        }
+        let context = LAContext()
+        var evalError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &evalError) else {
+            dispatch(requestId: requestId, payload: ["ok": false, "error": "BIOMETRY_UNAVAILABLE"])
+            return
+        }
+        context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
+                               localizedReason: "Sign in to Jared's Scrolling / Entra a Jared's Scrolling") {
+            [weak self] success, error in
+            guard let self = self else { return }
+            if success {
+                self.dispatch(requestId: requestId, payload: ["ok": true])
+                return
+            }
+            if let laError = error as? LAError,
+               laError.code == .userCancel || laError.code == .systemCancel {
+                self.dispatch(requestId: requestId, payload: ["ok": false, "error": "BIOMETRY_CANCELLED"])
+            } else {
+                self.dispatch(requestId: requestId, payload: ["ok": false, "error": "BIOMETRY_FAILED"])
+            }
+        }
+    }
+
+    private func vaultSetRemembered(requestId: String, body: [String: Any]) {
+        let username = (body["username"] as? String) ?? ""
+        let password = (body["password"] as? String) ?? ""
+        let auto = (body["auto"] as? Bool) ?? false
+        vaultSaveJSON(account: "remembered",
+                      value: ["username": username, "password": password, "auto": auto])
+        dispatch(requestId: requestId, payload: ["ok": true])
+    }
+
+    private func vaultGetRemembered(requestId: String) {
+        guard let remembered = vaultLoadJSON(account: "remembered"),
+              let username = remembered["username"] as? String,
+              let password = remembered["password"] as? String else {
+            dispatch(requestId: requestId, payload: ["ok": false, "error": "NONE"])
+            return
+        }
+        let auto = (remembered["auto"] as? Bool) ?? false
+        dispatch(requestId: requestId, payload: [
+            "ok": true,
+            "username": username,
+            "password": password,
+            "auto": auto,
+        ])
     }
 
     // MARK: - Keychain (refresh token)

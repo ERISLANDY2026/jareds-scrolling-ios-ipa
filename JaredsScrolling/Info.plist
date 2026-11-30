@@ -19,9 +19,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.6</string>
+	<string>0.7</string>
 	<key>CFBundleVersion</key>
-	<string>6</string>
+	<string>7</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -37,6 +37,8 @@
 	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Use Face ID to sign in to Jared's Scrolling quickly, only if you turned it on. / Usa Face ID para entrar rápido a Jared's Scrolling, solo si tú lo activaste.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Take photos to post and to fill your albums, and use the camera in video calls with your friends in Jared's Scrolling. / Haz fotos para publicar y para tus álbumes, y usa la cámara en las videollamadas con tus amigos en Jared's Scrolling.</string>
 	<key>NSMicrophoneUsageDescription</key>
