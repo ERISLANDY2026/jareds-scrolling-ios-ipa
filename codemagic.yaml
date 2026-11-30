@@ -1,0 +1,46 @@
+workflows:
+  ios-unsigned-ipa:
+    name: Build unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    scripts:
+      - name: Build app (no code signing)
+        script: |
+          xcodebuild \
+            -project JaredsScrolling.xcodeproj \
+            -scheme JaredsScrolling \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "$PWD/build/DD" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+      - name: Verify app bundle
+        script: |
+          APP="build/DD/Build/Products/Release-iphoneos/JaredsScrolling.app"
+          test -d "$APP"
+          ls -la "$APP"
+          file "$APP/JaredsScrolling"
+          test -f "$APP/web/index.html"
+          test -f "$APP/web/config.js"
+          test -f "$APP/web/realtime.js"
+          test -f "$APP/web/calls.js"
+          test -f "$APP/web/drive.js"
+          test -f "$APP/web/app.js"
+          if [ -d "$APP/_CodeSignature" ]; then echo "ERROR: app esta firmada"; exit 1; fi
+          if find "$APP" -name '*.mobileprovision' | grep -q .; then echo "ERROR: lleva provisioning"; exit 1; fi
+          echo "App sin firma: correcto"
+      - name: Package unsigned IPA
+        script: |
+          APP="build/DD/Build/Products/Release-iphoneos/JaredsScrolling.app"
+          rm -rf Payload JaredsScrolling-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry JaredsScrolling-unsigned.ipa Payload
+          ls -lh JaredsScrolling-unsigned.ipa
+          shasum -a 256 JaredsScrolling-unsigned.ipa
+    artifacts:
+      - JaredsScrolling-unsigned.ipa
