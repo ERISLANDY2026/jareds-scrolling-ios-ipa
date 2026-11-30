@@ -2,46 +2,93 @@
  * Jared's Scrolling — PORTERO (gatekeeper) · Apps Script
  * =====================================================
  * Aplicación web de Apps Script que corre con la cuenta del
- * administrador (jacoberis@gmail.com) y es la ÚNICA vía por la que una
- * cuenta nueva puede registrarse en la red.
+ * administrador (jacoberis@gmail.com). Desde la v0.4 es la API
+ * completa de la red, no solo la puerta de registro.
  *
- * Por qué existe (v0.3): la carpeta raíz de la red en Drive es del
- * admin y NO está compartida, y el scope «drive.file» de la app no da
- * acceso a archivos ajenos que la app no haya creado. Cuando un
- * miembro nuevo intentaba registrarse, la app (con SU token) no veía
- * la carpeta raíz y el registro moría con «Something went wrong».
- * Este portero recibe la petición de la app, VERIFICA el token de
- * Google de quien llama (tokeninfo: emisor, audiencia = nuestro
- * cliente OAuth, correo verificado y coincidente) y, solo entonces,
- * escribe en el Drive del admin con la autoridad del admin.
+ * Por qué todo pasa por aquí: la carpeta raíz de la red es del admin
+ * y NO está compartida, y el scope «drive.file» de la app no da
+ * acceso a archivos que la app no haya creado. El token de un
+ * miembro no ve NI la raíz NI el espacio de otro miembro (fallo real
+ * confirmado en la v0.2/v0.3). Por tanto ningún cruce entre cuentas
+ * puede ir directo a Drive: lo hace este portero, que VERIFICA el
+ * token de Google de quien llama (tokeninfo: emisor, audiencia =
+ * nuestro cliente OAuth, correo verificado) y actúa en el Drive del
+ * admin con su autoridad, siempre COMO el dueño del token: ningún
+ * campo «actor» enviado por el cliente se tiene en cuenta.
  *
- * Acciones (POST con cuerpo JSON, Content-Type text/plain):
- *   {action:"register", accessToken, member:{firstName, lastName,
- *     birthdate, email, username, photo}}
- *     → valida duplicados, añade el registro a directory/members.json,
- *       crea members/<correo>/ con su profile.json y comparte esa
- *       carpeta con el miembro (editor). Devuelve {ok:true, member}.
- *   {action:"lookup", accessToken, email}
- *     → devuelve {ok:true, member|null}. Solo se permite consultar el
- *       propio registro, el admin, o un miembro ya registrado.
+ * El registro sigue ABIERTO (decisión del dueño: «el portero no
+ * detiene a nadie, acepta a todos con una cuenta de Google»): estas
+ * acciones no son una lista de admisión; solo exigen ser un miembro
+ * registrado y no expulsado para actuar dentro de la red.
+ *
+ * Modelo de datos (ESPECIFICACION.md §3), todo bajo la raíz:
+ *   directory/members.json            registro por correo
+ *   directory/requests/<id>.json      {id, from, to, status, ts}
+ *   directory/mail-log.json           tope de correos (ver abajo)
+ *   members/<correo>/profile.json     espejo del registro
+ *   members/<correo>/friends.json     [correos]
+ *   members/<correo>/notifications.json [{id,type,from,postId,text,ts,read}]
+ *   members/<correo>/posts/<postId>/post.json + photo-N.jpg
+ *                                     (post.json guarda photoFiles y
+ *                                      comentarios con photoFile; al
+ *                                      servir, las fotos se incrustan
+ *                                      como data URI porque la app de
+ *                                      otro miembro no puede leer los
+ *                                      archivos bajo drive.file)
+ *   members/<correo>/albums/<albumId>/album.json + photo-N.jpg
+ *   members/<correo>/stories/<storyId>.json + <storyId>.jpg
+ *   members/<correo>/messages/<otro>/<msgId>.json (+ -photo.jpg /
+ *                                     -voice.bin si lleva adjunto)
+ *
+ * Notificaciones EXTERNAS por correo (MailApp): al recibir una
+ * solicitud de amistad o un mensaje, el portero manda UN correo al
+ * destinatario, con tope de 1 por hora y combinación
+ * destinatario+tipo+emisor (registro en directory/mail-log.json).
+ * La cuota diaria de MailApp en cuentas de consumo de Google es de
+ * ~100 destinatarios/día: con el tope por hora, un miembro no puede
+ * recibir más de 48 correos/día del portero ni en el peor caso.
+ * Un fallo de correo NUNCA tumba la acción principal.
+ *
+ * Acciones (POST con cuerpo JSON, Content-Type text/plain). Todas
+ * llevan accessToken; el actor es siempre el correo verificado:
+ *   register        {member} → alta de miembro (v0.3, sin cambios)
+ *   lookup          {email} → registro propio / del admin / de un miembro
+ *   directory       → proyección pública de la red + relación conmigo
+ *   friends         → mis amigos (proyección pública)
+ *   profileFriends  {email} → amigos de un perfil (null = candado)
+ *   sendRequest     {to} · incomingRequests · respondRequest {requestId, accept}
+ *   createPost      {post:{text, location, photos[]}} · editPost {postId, text}
+ *   deletePost      {postId} (autor o admin)
+ *   feed            · wall {email} (null = candado) · allPosts (admin)
+ *   toggleLike      {postId} · toggleReaction {postId, emoji}
+ *   canComment      {postId} · addComment {postId, text, parentId, photo}
+ *   conversations   · messages {with} · sendMessage {to, text, photo, audio}
+ *   updateProfile   {name, phrase, photo} · updatePrivacy {privacy}
+ *   albums          {email} (null = candado) · createAlbum {name}
+ *   addPhotoToAlbum {albumId, photo} · setAlbumCover {albumId, index}
+ *   setAlbumPrivacy {albumId, value} · setPhotoPrivacy {albumId, index, value}
+ *   stories         · addStory {photo}
+ *   notifications   · markNotificationsRead
+ *   adminMembers    · adminExpel {email} (solo jacoberis@gmail.com)
  *
  * Errores: {ok:false, error:"CODIGO"} con los mismos códigos que usa
- * la app (EMAIL_TAKEN, USERNAME_TAKEN, USERNAME_INVALID,
- * REQUIRED_FIELDS, PHOTO_REQUIRED, UNAUTHORIZED, FORBIDDEN…).
+ * la app. El token solo se usa para verificar identidad: no se guarda
+ * ni se registra en ningún log.
  *
- * El token de acceso de quien llama se usa SOLO para verificar su
- * identidad contra tokeninfo: no se guarda ni se registra en ningún
- * log.
- *
- * Despliegue: ver INSTRUCCIONES-DESPLIEGUE.md (Implementar →
- * Aplicación web → Ejecutar como «Yo» → Acceso «Cualquier persona»).
+ * Despliegue: ver INSTRUCCIONES-DESPLIEGUE.md. Para actualizar el
+ * código SIN cambiar la URL: Implementar → Gestionar implementaciones
+ * → Editar → Versión: Nueva versión → Implementar.
  */
 
 /* ===== Constantes de la red (de CONFIG-GOOGLE.md) ===== */
 var ROOT_FOLDER_ID = '11pz1R3I-AMVYgzBDkAltktEgpa6BrmXE';
 var OAUTH_CLIENT_ID = '782123277941-b2vi3gh4bbc28cgh0inh51ghk64mp484.apps.googleusercontent.com';
 var ADMIN_EMAIL = 'jacoberis@gmail.com';
-var GATEKEEPER_VERSION = 1;
+var GATEKEEPER_VERSION = 2;
+var REQUEST_TTL_MS = 30 * 24 * 3600e3;   /* Batería 2 nº 25: caducan a los 30 días */
+var STORY_TTL_MS = 24 * 3600e3;          /* Batería 2 nº 54 */
+var NOTIF_CAP = 100;                     /* avisos guardados por miembro */
+var MAIL_TOP_MS = 3600e3;                /* 1 correo / hora / tipo / emisor */
 
 /* ============================ entrada ============================ */
 
@@ -52,9 +99,50 @@ function doGet(e) {
 function doPost(e) {
   try {
     var payload = JSON.parse((e && e.postData && e.postData.contents) || '{}');
-    if (payload.action === 'register') return jsonOut_(actionRegister_(payload));
-    if (payload.action === 'lookup') return jsonOut_(actionLookup_(payload));
-    return jsonOut_({ ok: false, error: 'UNKNOWN_ACTION' });
+    var action = String(payload.action || '');
+    if (action === 'register') return jsonOut_(actionRegister_(payload));
+    if (action === 'lookup') return jsonOut_(actionLookup_(payload));
+    var ACTIONS = {
+      directory: actionDirectory_, friends: actionFriends_,
+      profileFriends: actionProfileFriends_, sendRequest: actionSendRequest_,
+      incomingRequests: actionIncomingRequests_, respondRequest: actionRespondRequest_,
+      createPost: actionCreatePost_, editPost: actionEditPost_, deletePost: actionDeletePost_,
+      feed: actionFeed_, wall: actionWall_, allPosts: actionAllPosts_,
+      toggleLike: actionToggleLike_, toggleReaction: actionToggleReaction_,
+      canComment: actionCanComment_, addComment: actionAddComment_,
+      conversations: actionConversations_, messages: actionMessages_,
+      sendMessage: actionSendMessage_,
+      updateProfile: actionUpdateProfile_, updatePrivacy: actionUpdatePrivacy_,
+      albums: actionAlbums_, createAlbum: actionCreateAlbum_,
+      addPhotoToAlbum: actionAddPhotoToAlbum_, setAlbumCover: actionSetAlbumCover_,
+      setAlbumPrivacy: actionSetAlbumPrivacy_, setPhotoPrivacy: actionSetPhotoPrivacy_,
+      stories: actionStories_, addStory: actionAddStory_,
+      notifications: actionNotifications_, markNotificationsRead: actionMarkNotificationsRead_,
+      adminMembers: actionAdminMembers_, adminExpel: actionAdminExpel_
+    };
+    if (!ACTIONS[action]) return jsonOut_({ ok: false, error: 'UNKNOWN_ACTION' });
+    var caller = verifyCaller_(payload.accessToken);
+    if (!caller) return jsonOut_({ ok: false, error: 'UNAUTHORIZED' });
+    var members = readMembers_();
+    var me = members[caller];
+    if (!me || me.expelled) return jsonOut_({ ok: false, error: 'FORBIDDEN' });
+    var mutating = action !== 'directory' && action !== 'friends' &&
+      action !== 'profileFriends' && action !== 'incomingRequests' &&
+      action !== 'feed' && action !== 'wall' && action !== 'allPosts' &&
+      action !== 'canComment' && action !== 'conversations' &&
+      action !== 'messages' && action !== 'albums' && action !== 'stories' &&
+      action !== 'notifications' && action !== 'adminMembers';
+    if (!mutating) return jsonOut_(ACTIONS[action](payload, caller, members));
+    var lock = LockService.getScriptLock();
+    lock.waitLock(25000);
+    try {
+      /* Releer dentro del cerrojo: el estado pudo cambiar. */
+      var fresh = readMembers_();
+      if (!fresh[caller] || fresh[caller].expelled) return jsonOut_({ ok: false, error: 'FORBIDDEN' });
+      return jsonOut_(ACTIONS[action](payload, caller, fresh));
+    } finally {
+      lock.releaseLock();
+    }
   } catch (err) {
     return jsonOut_({ ok: false, error: 'GATEKEEPER_ERROR', detail: String(err && err.message || err) });
   }
@@ -63,6 +151,10 @@ function doPost(e) {
 function jsonOut_(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj))
     .setMimeType(ContentService.MimeType.JSON);
+}
+
+function uid_(prefix) {
+  return prefix + '_' + Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
 }
 
 /* ====================== verificación de identidad ======================
@@ -87,7 +179,7 @@ function verifyCaller_(accessToken) {
   return String(info.email).toLowerCase();
 }
 
-/* ============================ acciones ============================ */
+/* ============================ registro (v0.3) ============================ */
 
 function actionRegister_(payload) {
   var md = payload.member || {};
@@ -134,6 +226,8 @@ function actionRegister_(payload) {
     var folder = ensureMemberFolder_(email);
     record.folderId = folder.getId();
     writeProfile_(folder, record);
+    writeJsonIn_(folder, 'friends.json', []);
+    writeJsonIn_(folder, 'notifications.json', []);
     if (email !== ADMIN_EMAIL) {
       try { folder.addEditor(email); } catch (shareErr) { /* el registro no muere por el compartido */ }
     }
@@ -157,7 +251,805 @@ function actionLookup_(payload) {
   return { ok: true, member: members[target] || null };
 }
 
-/* ============================ Drive ============================ */
+/* ============================ proyecciones ============================
+ * La misma forma pública que produce el MockDrive (_publicMember):
+ * lo básico SIEMPRE visible en la red (nombre, @usuario, foto, frase)
+ * para que el buscador funcione, más la privacidad (la app la usa
+ * para pintar candados y la visibilidad del correo). La foto se
+ * devuelve TAL CUAL está guardada: si es una URL de Google va la URL;
+ * si es un data URI (foto subida en el registro) va entero — Apps
+ * Script no puede generar miniaturas y la app ya limita la captura a
+ * ≤1000 px; queda documentado como límite de escala en el informe. */
+function publicMember_(rec) {
+  if (!rec) return null;
+  return {
+    email: rec.email, name: rec.name, lastName: rec.lastName || '',
+    username: rec.username || '', phrase: rec.phrase || '', photo: rec.photo,
+    since: rec.since, expelled: !!rec.expelled,
+    isAdmin: rec.email === ADMIN_EMAIL,
+    privacy: JSON.parse(JSON.stringify(rec.privacy ||
+      { posts: 'friends', albums: 'friends', friendsList: 'friends', requests: 'all', emailVis: 'friends' }))
+  };
+}
+
+/* ¿Puede `me` ver la sección `section` de `owner`? Réplica exacta de
+ * la regla del mock: dueño y admin siempre; 'network' → cualquier
+ * miembro; 'onlyme'/'nobody' → nadie más; 'friends' → solo amigos. */
+function settingAllows_(me, owner, setting, members) {
+  if (me === owner) return true;
+  if (me === ADMIN_EMAIL) return true;
+  if (setting === 'network') return true;
+  if (setting === 'onlyme' || setting === 'nobody') return false;
+  return readFriends_(owner).indexOf(me) >= 0;
+}
+function canSee_(me, owner, section, members) {
+  if (me === owner) return true;
+  if (me === ADMIN_EMAIL) return true;
+  var rec = members[owner];
+  if (!rec) return false;
+  var setting = (rec.privacy && rec.privacy[section]) || 'friends';
+  return settingAllows_(me, owner, setting, members);
+}
+
+/* ============================ directorio ============================ */
+
+function relationOf_(me, other, members) {
+  if (readFriends_(me).indexOf(other) >= 0) return 'friend';
+  var rel = 'none';
+  readRequests_().forEach(function (r) {
+    if (r.status !== 'pending') return;
+    if (Date.now() - r.ts > REQUEST_TTL_MS) return;
+    if (r.from === me && r.to === other) rel = 'outgoing';
+    if (r.from === other && r.to === me) rel = 'incoming';
+  });
+  return rel;
+}
+
+function actionDirectory_(payload, caller, members) {
+  var list = Object.keys(members)
+    .filter(function (e) { return e !== caller && !members[e].expelled; })
+    .map(function (e) {
+      var pub = publicMember_(members[e]);
+      pub.relation = relationOf_(caller, e, members);
+      return pub;
+    });
+  return { ok: true, members: list };
+}
+
+function actionFriends_(payload, caller, members) {
+  var list = readFriends_(caller)
+    .filter(function (e) { return members[e] && !members[e].expelled; })
+    .map(function (e) { return publicMember_(members[e]); });
+  return { ok: true, friends: list };
+}
+
+function actionProfileFriends_(payload, caller, members) {
+  var owner = String(payload.email || '').trim().toLowerCase();
+  if (!members[owner]) return { ok: true, friends: null };
+  if (!canSee_(caller, owner, 'friendsList', members)) return { ok: true, friends: null };
+  var list = readFriends_(owner)
+    .filter(function (e) { return members[e] && !members[e].expelled; })
+    .map(function (e) { return publicMember_(members[e]); });
+  return { ok: true, friends: list };
+}
+
+/* ============================ solicitudes ============================ */
+
+function actionSendRequest_(payload, caller, members) {
+  var to = String(payload.to || '').trim().toLowerCase();
+  var target = members[to];
+  if (!target || target.expelled || to === caller) return { ok: false, error: 'MEMBER_NOT_FOUND' };
+  if (target.privacy && target.privacy.requests === 'none') {
+    return { ok: false, error: 'REQUESTS_PAUSED' };
+  }
+  if (readFriends_(caller).indexOf(to) >= 0) return { ok: true, already: true };
+  var dup = readRequests_().some(function (r) {
+    return r.status === 'pending' && Date.now() - r.ts <= REQUEST_TTL_MS &&
+      ((r.from === caller && r.to === to) || (r.from === to && r.to === caller));
+  });
+  if (dup) return { ok: true, already: true };
+  var req = { id: uid_('req'), from: caller, to: to, status: 'pending', ts: Date.now() };
+  writeRequest_(req);
+  notify_(to, { type: 'request', from: caller });
+  maybeMail_(to, 'request', caller, members);
+  return { ok: true };
+}
+
+function actionIncomingRequests_(payload, caller, members) {
+  var list = readRequests_()
+    .filter(function (r) {
+      return r.to === caller && r.status === 'pending' &&
+        Date.now() - r.ts <= REQUEST_TTL_MS && members[r.from] && !members[r.from].expelled;
+    })
+    .sort(function (a, b) { return b.ts - a.ts; })
+    .map(function (r) {
+      return { id: r.id, from: r.from, ts: r.ts, member: publicMember_(members[r.from]) };
+    });
+  return { ok: true, requests: list };
+}
+
+function actionRespondRequest_(payload, caller, members) {
+  var req = readRequest_(String(payload.requestId || ''));
+  if (!req || req.to !== caller || req.status !== 'pending') {
+    return { ok: false, error: 'REQUEST_NOT_FOUND' };
+  }
+  req.status = payload.accept ? 'accepted' : 'rejected';
+  writeRequest_(req);
+  if (payload.accept) {
+    addFriend_(caller, req.from);
+    addFriend_(req.from, caller);
+    notify_(req.from, { type: 'request_accepted', from: caller });
+  }
+  return { ok: true };
+}
+
+/* ============================ publicaciones ============================ */
+
+/* Forma de salida de un post (la del mock): fotos incrustadas como
+ * data URI y comentarios con su foto incrustada si la tienen. */
+function postOut_(authorEmail, stored) {
+  var folder = postFolder_(authorEmail, stored.id, false);
+  var photos = (stored.photoFiles || []).map(function (name) {
+    var f = folder ? fileIn_(folder, name) : null;
+    return f ? blobToDataUri_(f.getBlob()) : null;
+  }).filter(Boolean);
+  var comments = (stored.comments || []).map(function (c) {
+    var photo = null;
+    if (c.photoFile && folder) {
+      var cf = fileIn_(folder, c.photoFile);
+      if (cf) photo = blobToDataUri_(cf.getBlob());
+    }
+    return { id: c.id, author: c.author, text: c.text, photo: photo,
+             parentId: c.parentId || null, ts: c.ts };
+  });
+  return { id: stored.id, author: authorEmail, text: stored.text || '',
+           location: stored.location || null, ts: stored.ts,
+           photos: photos, likes: stored.likes || [],
+           reactions: stored.reactions || {}, comments: comments,
+           edited: !!stored.edited, deleted: !!stored.deleted };
+}
+
+function readPost_(authorEmail, postId) {
+  var folder = postFolder_(authorEmail, postId, false);
+  if (!folder) return null;
+  return readJsonIn_(folder, 'post.json', null);
+}
+function writePost_(authorEmail, stored) {
+  var folder = postFolder_(authorEmail, stored.id, true);
+  writeJsonIn_(folder, 'post.json', stored);
+  return folder;
+}
+function allPostsOf_(authorEmail) {
+  var folder = memberFolder_(authorEmail, false);
+  if (!folder) return [];
+  var postsRoot = childFolder_(folder, 'posts', false);
+  if (!postsRoot) return [];
+  var out = [];
+  var it = postsRoot.getFolders();
+  while (it.hasNext()) {
+    var pf = it.next();
+    var stored = readJsonIn_(pf, 'post.json', null);
+    if (stored && !stored.deleted) out.push(postOut_(authorEmail, stored));
+  }
+  return out;
+}
+/* Localiza un post entre los autores candidatos (para interactuar hay
+ * que poder verlo: el propio, los de los amigos o, para el admin,
+ * cualquiera). Devuelve {author, stored} o null. */
+function findPost_(caller, postId, members) {
+  var candidates = {};
+  candidates[caller] = true;
+  readFriends_(caller).forEach(function (e) { candidates[e] = true; });
+  if (caller === ADMIN_EMAIL) Object.keys(members).forEach(function (e) { candidates[e] = true; });
+  var found = null;
+  Object.keys(candidates).some(function (author) {
+    var stored = readPost_(author, postId);
+    if (stored && !stored.deleted) { found = { author: author, stored: stored }; return true; }
+    return false;
+  });
+  return found;
+}
+
+function actionCreatePost_(payload, caller, members) {
+  var data = payload.post || {};
+  var text = String(data.text || '');
+  var photos = (data.photos || []).filter(Boolean);
+  if (text.length > 500) return { ok: false, error: 'TEXT_TOO_LONG' };
+  if (photos.length > 4) return { ok: false, error: 'TOO_MANY_PHOTOS' };
+  if (!text.trim() && !photos.length) return { ok: false, error: 'EMPTY_POST' };
+  var stored = { id: uid_('post'), text: text,
+                 location: String(data.location || '').trim() || null,
+                 ts: Date.now(), likes: [], reactions: {}, comments: [],
+                 edited: false, deleted: false, photoFiles: [] };
+  var folder = writePost_(caller, stored);
+  photos.forEach(function (dataUri, i) {
+    var name = 'photo-' + (i + 1) + '.jpg';
+    folder.createFile(dataUriToBlob_(String(dataUri), name));
+    stored.photoFiles.push(name);
+  });
+  writeJsonIn_(folder, 'post.json', stored);
+  /* Aviso interno a los amigos (Batería 2 nº 35). */
+  readFriends_(caller).forEach(function (f) {
+    notify_(f, { type: 'friend_post', from: caller, postId: stored.id });
+  });
+  return { ok: true, post: postOut_(caller, stored) };
+}
+
+function actionEditPost_(payload, caller, members) {
+  var stored = readPost_(caller, String(payload.postId || ''));
+  if (!stored || stored.deleted) return { ok: false, error: 'POST_NOT_FOUND' };
+  var text = String(payload.text || '');
+  if (text.length > 500) return { ok: false, error: 'TEXT_TOO_LONG' };
+  if (!text.trim() && !(stored.photoFiles && stored.photoFiles.length)) {
+    return { ok: false, error: 'EMPTY_POST' };
+  }
+  stored.text = text;
+  stored.edited = true;
+  writePost_(caller, stored);
+  return { ok: true, post: postOut_(caller, stored) };
+}
+
+function actionDeletePost_(payload, caller, members) {
+  var postId = String(payload.postId || '');
+  var found = findPost_(caller, postId, members);
+  if (!found) return { ok: false, error: 'POST_NOT_FOUND' };
+  if (caller !== ADMIN_EMAIL && found.author !== caller) {
+    return { ok: false, error: 'NOT_ALLOWED' };
+  }
+  found.stored.deleted = true;
+  writePost_(found.author, found.stored);
+  return { ok: true };
+}
+
+function actionFeed_(payload, caller, members) {
+  var authors = {};
+  authors[caller] = true;
+  readFriends_(caller).forEach(function (e) { authors[e] = true; });
+  var posts = [];
+  Object.keys(authors).forEach(function (author) {
+    if (!members[author] || members[author].expelled) return;
+    posts = posts.concat(allPostsOf_(author));
+  });
+  posts.sort(function (a, b) { return b.ts - a.ts; });
+  return { ok: true, posts: posts };
+}
+
+function actionWall_(payload, caller, members) {
+  var owner = String(payload.email || '').trim().toLowerCase();
+  if (!members[owner] || members[owner].expelled) return { ok: true, posts: [] };
+  if (!canSee_(caller, owner, 'posts', members)) return { ok: true, posts: null };
+  var posts = allPostsOf_(owner);
+  posts.sort(function (a, b) { return b.ts - a.ts; });
+  return { ok: true, posts: posts };
+}
+
+function actionAllPosts_(payload, caller, members) {
+  if (caller !== ADMIN_EMAIL) return { ok: false, error: 'NOT_ADMIN' };
+  var posts = [];
+  Object.keys(members).forEach(function (author) {
+    if (!members[author].expelled) posts = posts.concat(allPostsOf_(author));
+  });
+  posts.sort(function (a, b) { return b.ts - a.ts; });
+  return { ok: true, posts: posts };
+}
+
+function actionToggleLike_(payload, caller, members) {
+  var found = findPost_(caller, String(payload.postId || ''), members);
+  if (!found) return { ok: false, error: 'POST_NOT_FOUND' };
+  var likes = found.stored.likes || [];
+  var i = likes.indexOf(caller);
+  var added = i < 0;
+  if (added) likes.push(caller); else likes.splice(i, 1);
+  found.stored.likes = likes;
+  writePost_(found.author, found.stored);
+  if (added && found.author !== caller) {
+    notify_(found.author, { type: 'like', from: caller, postId: found.stored.id });
+  }
+  return { ok: true, post: postOut_(found.author, found.stored) };
+}
+
+function actionToggleReaction_(payload, caller, members) {
+  var emoji = String(payload.emoji || '');
+  if (!emoji) return { ok: false, error: 'REQUIRED_FIELDS' };
+  var found = findPost_(caller, String(payload.postId || ''), members);
+  if (!found) return { ok: false, error: 'POST_NOT_FOUND' };
+  var reactions = found.stored.reactions || {};
+  reactions[emoji] = reactions[emoji] || [];
+  var i = reactions[emoji].indexOf(caller);
+  var added = i < 0;
+  if (added) reactions[emoji].push(caller); else reactions[emoji].splice(i, 1);
+  if (!reactions[emoji].length) delete reactions[emoji];
+  found.stored.reactions = reactions;
+  writePost_(found.author, found.stored);
+  if (added && found.author !== caller) {
+    notify_(found.author, { type: 'reaction', from: caller, postId: found.stored.id, text: emoji });
+  }
+  return { ok: true, post: postOut_(found.author, found.stored) };
+}
+
+function canComment_(caller, author) {
+  return caller === author || readFriends_(author).indexOf(caller) >= 0;
+}
+
+function actionCanComment_(payload, caller, members) {
+  var found = findPost_(caller, String(payload.postId || ''), members);
+  return { ok: true, can: !!found && canComment_(caller, found.author) };
+}
+
+function actionAddComment_(payload, caller, members) {
+  var found = findPost_(caller, String(payload.postId || ''), members);
+  if (!found) return { ok: false, error: 'POST_NOT_FOUND' };
+  if (!canComment_(caller, found.author)) return { ok: false, error: 'COMMENT_NOT_ALLOWED' };
+  var text = String(payload.text || '').trim();
+  if (!text && !payload.photo) return { ok: false, error: 'EMPTY_COMMENT' };
+  var parentId = null;
+  if (payload.parentId) {
+    var parent = null;
+    (found.stored.comments || []).forEach(function (c) { if (c.id === payload.parentId) parent = c; });
+    if (!parent) return { ok: false, error: 'PARENT_NOT_FOUND' };
+    parentId = parent.id;
+  }
+  var comment = { id: uid_('c'), author: caller, text: text, parentId: parentId, ts: Date.now() };
+  if (payload.photo) {
+    var folder = postFolder_(found.author, found.stored.id, false);
+    comment.photoFile = 'comment-' + comment.id + '.jpg';
+    folder.createFile(dataUriToBlob_(String(payload.photo), comment.photoFile));
+  }
+  found.stored.comments = found.stored.comments || [];
+  found.stored.comments.push(comment);
+  writePost_(found.author, found.stored);
+  if (found.author !== caller) {
+    notify_(found.author, { type: 'comment', from: caller, postId: found.stored.id, text: text.slice(0, 80) });
+  }
+  return { ok: true, post: postOut_(found.author, found.stored) };
+}
+
+/* ============================ mensajes ============================
+ * Privados de verdad (Batería 2 nº 41): viven en el espacio del
+ * EMISOR y el portero solo los sirve a los dos participantes; el
+ * panel del admin no tiene ninguna acción que los lea. Escribir:
+ * solo entre amigos, o si uno de los dos es el admin (canal directo
+ * nº 46). «Visto» (nº 30): al abrir la conversación, los mensajes
+ * dirigidos a quien llama quedan marcados seen:true. */
+
+function messageOut_(folder, stored) {
+  var out = { id: stored.id, from: stored.from, to: stored.to,
+              text: stored.text || '', ts: stored.ts, seen: !!stored.seen,
+              photo: null, audio: null };
+  if (stored.photoFile) {
+    var pf = fileIn_(folder, stored.photoFile);
+    if (pf) out.photo = blobToDataUri_(pf.getBlob());
+  }
+  if (stored.audioFile) {
+    var af = fileIn_(folder, stored.audioFile);
+    if (af) out.audio = blobToDataUri_(af.getBlob());
+  }
+  return out;
+}
+function conversationMessages_(ownerEmail, otherEmail) {
+  /* Los mensajes que `ownerEmail` envió a `otherEmail` (su carpeta). */
+  var folder = memberFolder_(ownerEmail, false);
+  if (!folder) return [];
+  var msgsRoot = childFolder_(folder, 'messages', false);
+  if (!msgsRoot) return [];
+  var conv = childFolder_(msgsRoot, otherEmail, false);
+  if (!conv) return [];
+  var out = [];
+  var it = conv.getFiles();
+  while (it.hasNext()) {
+    var f = it.next();
+    if (/\.json$/.test(f.getName())) {
+      var stored = null;
+      try { stored = JSON.parse(f.getBlob().getDataAsString()); } catch (e) {}
+      if (stored) out.push({ folder: conv, file: f, stored: stored });
+    }
+  }
+  return out;
+}
+
+function actionSendMessage_(payload, caller, members) {
+  var to = String(payload.to || '').trim().toLowerCase();
+  if (!members[to] || members[to].expelled || to === caller) {
+    return { ok: false, error: 'MEMBER_NOT_FOUND' };
+  }
+  var allowed = readFriends_(caller).indexOf(to) >= 0 || to === ADMIN_EMAIL || caller === ADMIN_EMAIL;
+  if (!allowed) return { ok: false, error: 'NOT_FRIENDS' };
+  var text = String(payload.text || '');
+  if (!text.trim() && !payload.photo && !payload.audio) {
+    return { ok: false, error: 'EMPTY_MESSAGE' };
+  }
+  var folder = memberFolder_(caller, true);
+  var msgsRoot = childFolder_(folder, 'messages', true);
+  var conv = childFolder_(msgsRoot, to, true);
+  var stored = { id: uid_('m'), from: caller, to: to, text: text, ts: Date.now(), seen: false };
+  if (payload.photo) {
+    stored.photoFile = stored.id + '-photo.jpg';
+    conv.createFile(dataUriToBlob_(String(payload.photo), stored.photoFile));
+  }
+  if (payload.audio) {
+    stored.audioFile = stored.id + '-voice.bin';
+    conv.createFile(dataUriToBlob_(String(payload.audio), stored.audioFile));
+  }
+  writeJsonIn_(conv, stored.id + '.json', stored);
+  notify_(to, { type: 'message', from: caller, text: text.slice(0, 80) });
+  maybeMail_(to, 'message', caller, members);
+  return { ok: true, message: messageOut_(conv, stored) };
+}
+
+function actionMessages_(payload, caller, members) {
+  var other = String(payload.with || '').trim().toLowerCase();
+  if (!members[other]) return { ok: true, messages: [] };
+  var mine = conversationMessages_(caller, other);
+  var theirs = conversationMessages_(other, caller);
+  /* «Visto»: los suyos dirigidos a mí quedan marcados al abrir. */
+  theirs.forEach(function (entry) {
+    if (!entry.stored.seen) {
+      entry.stored.seen = true;
+      entry.file.setContent(JSON.stringify(entry.stored));
+    }
+  });
+  var all = mine.concat(theirs).map(function (entry) {
+    return messageOut_(entry.folder, entry.stored);
+  });
+  all.sort(function (a, b) { return a.ts - b.ts; });
+  return { ok: true, messages: all };
+}
+
+function actionConversations_(payload, caller, members) {
+  var others = {};
+  Object.keys(members).forEach(function (e) {
+    if (e !== caller && !members[e].expelled) others[e] = true;
+  });
+  var list = [];
+  Object.keys(others).forEach(function (other) {
+    var sent = conversationMessages_(caller, other);
+    var received = conversationMessages_(other, caller);
+    if (!sent.length && !received.length) return;
+    var all = sent.concat(received);
+    all.sort(function (a, b) { return a.stored.ts - b.stored.ts; });
+    var lastEntry = all[all.length - 1];
+    var unread = received.filter(function (e2) { return !e2.stored.seen; }).length;
+    list.push({ 'with': other, member: publicMember_(members[other]),
+                last: messageOut_(lastEntry.folder, lastEntry.stored), unread: unread });
+  });
+  list.sort(function (a, b) { return b.last.ts - a.last.ts; });
+  return { ok: true, conversations: list };
+}
+
+/* ============================ perfil y privacidad ============================ */
+
+function syncRecord_(members, email) {
+  writeMembers_(members);
+  var folder = memberFolder_(email, false);
+  if (folder) writeProfile_(folder, members[email]);
+}
+
+function actionUpdateProfile_(payload, caller, members) {
+  var rec = members[caller];
+  if (typeof payload.name === 'string' && payload.name.trim()) rec.name = payload.name.trim();
+  if (typeof payload.phrase === 'string') rec.phrase = payload.phrase.trim();
+  if (payload.photo) rec.photo = String(payload.photo);
+  syncRecord_(members, caller);
+  return { ok: true, member: publicMember_(rec) };
+}
+
+function actionUpdatePrivacy_(payload, caller, members) {
+  var valid = { posts: ['friends', 'network'], albums: ['friends', 'network'],
+                friendsList: ['friends', 'network', 'onlyme'], requests: ['all', 'none'],
+                emailVis: ['nobody', 'friends', 'network'] };
+  var rec = members[caller];
+  rec.privacy = rec.privacy || { posts: 'friends', albums: 'friends', friendsList: 'friends', requests: 'all', emailVis: 'friends' };
+  var incoming = payload.privacy || {};
+  Object.keys(valid).forEach(function (k) {
+    if (valid[k].indexOf(incoming[k]) >= 0) rec.privacy[k] = incoming[k];
+  });
+  syncRecord_(members, caller);
+  return { ok: true, member: publicMember_(rec) };
+}
+
+/* ============================ álbumes ============================
+ * Privacidad efectiva: la del álbum o, si es null, el ajuste global;
+ * la de la foto: la suya o la efectiva del álbum (Batería 2 nº 18).
+ * Devuelve null si el dueño tiene álbumes pero ninguno es visible
+ * para el visitante (la app pinta el candado). */
+
+function albumStored_(owner, albumId) {
+  var folder = memberFolder_(owner, false);
+  if (!folder) return null;
+  var albumsRoot = childFolder_(folder, 'albums', false);
+  if (!albumsRoot) return null;
+  var af = childFolder_(albumsRoot, albumId, false);
+  if (!af) return null;
+  var stored = readJsonIn_(af, 'album.json', null);
+  return stored ? { folder: af, stored: stored } : null;
+}
+function allAlbumsOf_(owner) {
+  var folder = memberFolder_(owner, false);
+  if (!folder) return [];
+  var albumsRoot = childFolder_(folder, 'albums', false);
+  if (!albumsRoot) return [];
+  var out = [];
+  var it = albumsRoot.getFolders();
+  while (it.hasNext()) {
+    var af = it.next();
+    var stored = readJsonIn_(af, 'album.json', null);
+    if (stored) out.push({ folder: af, stored: stored });
+  }
+  return out;
+}
+function albumOut_(caller, owner, entry, members) {
+  var stored = entry.stored;
+  var globalSetting = (members[owner].privacy && members[owner].privacy.albums) || 'friends';
+  var effAlbum = stored.privacy || globalSetting;
+  if (!settingAllows_(caller, owner, effAlbum, members)) return null;
+  var photos = [];
+  (stored.photos || []).forEach(function (ph, idx) {
+    var effPhoto = ph.privacy || effAlbum;
+    if (!settingAllows_(caller, owner, effPhoto, members)) return;
+    var f = fileIn_(entry.folder, ph.file);
+    if (f) photos.push({ src: blobToDataUri_(f.getBlob()), privacy: ph.privacy || null, idx: idx });
+  });
+  var cover = null;
+  photos.forEach(function (ph) { if (ph.idx === stored.coverIndex) cover = ph.src; });
+  if (!cover && photos.length) cover = photos[0].src;
+  return { id: stored.id, name: stored.name, coverIndex: stored.coverIndex,
+           privacy: stored.privacy || null, photos: photos, cover: cover,
+           totalPhotos: (stored.photos || []).length };
+}
+
+function actionAlbums_(payload, caller, members) {
+  var owner = String(payload.email || '').trim().toLowerCase();
+  if (!members[owner] || members[owner].expelled) return { ok: true, albums: null };
+  var all = allAlbumsOf_(owner);
+  var visible = [];
+  all.forEach(function (entry) {
+    var out = albumOut_(caller, owner, entry, members);
+    if (out) visible.push(out);
+  });
+  if (all.length && !visible.length) return { ok: true, albums: null };
+  return { ok: true, albums: visible };
+}
+
+function actionCreateAlbum_(payload, caller, members) {
+  var name = String(payload.name || '').trim();
+  if (!name) return { ok: false, error: 'REQUIRED_FIELDS' };
+  if (allAlbumsOf_(caller).length >= 20) return { ok: false, error: 'ALBUM_LIMIT' };
+  var folder = memberFolder_(caller, true);
+  var albumsRoot = childFolder_(folder, 'albums', true);
+  var stored = { id: uid_('alb'), name: name, coverIndex: 0, privacy: null, photos: [] };
+  var af = albumsRoot.createFolder(stored.id);
+  writeJsonIn_(af, 'album.json', stored);
+  return { ok: true, album: { id: stored.id, name: stored.name, coverIndex: 0,
+                              privacy: null, photos: [], cover: null, totalPhotos: 0 } };
+}
+
+function ownAlbum_(caller, payload) {
+  var entry = albumStored_(caller, String(payload.albumId || ''));
+  if (!entry) throw new Error('ALBUM_NOT_FOUND');
+  return entry;
+}
+
+function actionAddPhotoToAlbum_(payload, caller, members) {
+  var entry;
+  try { entry = ownAlbum_(caller, payload); } catch (e) { return { ok: false, error: 'ALBUM_NOT_FOUND' }; }
+  if (!payload.photo) return { ok: false, error: 'PHOTO_REQUIRED' };
+  var stored = entry.stored;
+  stored.photos = stored.photos || [];
+  if (stored.photos.length >= 500) return { ok: false, error: 'ALBUM_FULL' };
+  var name = 'photo-' + (stored.photos.length + 1) + '-' + Date.now().toString(36) + '.jpg';
+  entry.folder.createFile(dataUriToBlob_(String(payload.photo), name));
+  stored.photos.push({ file: name, privacy: null });
+  writeJsonIn_(entry.folder, 'album.json', stored);
+  return { ok: true, count: stored.photos.length };
+}
+
+function actionSetAlbumCover_(payload, caller, members) {
+  var entry;
+  try { entry = ownAlbum_(caller, payload); } catch (e) { return { ok: false, error: 'ALBUM_NOT_FOUND' }; }
+  var index = Number(payload.index);
+  if (!(index >= 0) || index >= (entry.stored.photos || []).length) {
+    return { ok: false, error: 'ALBUM_NOT_FOUND' };
+  }
+  entry.stored.coverIndex = index;
+  writeJsonIn_(entry.folder, 'album.json', entry.stored);
+  return { ok: true };
+}
+
+function actionSetAlbumPrivacy_(payload, caller, members) {
+  var entry;
+  try { entry = ownAlbum_(caller, payload); } catch (e) { return { ok: false, error: 'ALBUM_NOT_FOUND' }; }
+  var value = payload.value;
+  if (value !== null && value !== 'friends' && value !== 'network') {
+    return { ok: false, error: 'BAD_VALUE' };
+  }
+  entry.stored.privacy = value;
+  writeJsonIn_(entry.folder, 'album.json', entry.stored);
+  return { ok: true };
+}
+
+function actionSetPhotoPrivacy_(payload, caller, members) {
+  var entry;
+  try { entry = ownAlbum_(caller, payload); } catch (e) { return { ok: false, error: 'ALBUM_NOT_FOUND' }; }
+  var index = Number(payload.index);
+  if (!(index >= 0) || !(entry.stored.photos || [])[index]) {
+    return { ok: false, error: 'PHOTO_NOT_FOUND' };
+  }
+  var value = payload.value;
+  if (value !== null && value !== 'friends' && value !== 'network') {
+    return { ok: false, error: 'BAD_VALUE' };
+  }
+  entry.stored.photos[index].privacy = value;
+  writeJsonIn_(entry.folder, 'album.json', entry.stored);
+  return { ok: true };
+}
+
+/* ============================ historias ============================ */
+
+function actionAddStory_(payload, caller, members) {
+  if (!payload.photo) return { ok: false, error: 'PHOTO_REQUIRED' };
+  var folder = memberFolder_(caller, true);
+  var storiesRoot = childFolder_(folder, 'stories', true);
+  var stored = { id: uid_('story'), author: caller, ts: Date.now(), photoFile: '' };
+  stored.photoFile = stored.id + '.jpg';
+  storiesRoot.createFile(dataUriToBlob_(String(payload.photo), stored.photoFile));
+  writeJsonIn_(storiesRoot, stored.id + '.json', stored);
+  return { ok: true, story: { id: stored.id, author: caller,
+                              photo: String(payload.photo), ts: stored.ts } };
+}
+
+function actionStories_(payload, caller, members) {
+  var cutoff = Date.now() - STORY_TTL_MS;
+  var allowed = {};
+  allowed[caller] = true;
+  readFriends_(caller).forEach(function (e) { allowed[e] = true; });
+  var byAuthor = {};
+  Object.keys(allowed).forEach(function (author) {
+    if (!members[author] || members[author].expelled) return;
+    var folder = memberFolder_(author, false);
+    if (!folder) return;
+    var storiesRoot = childFolder_(folder, 'stories', false);
+    if (!storiesRoot) return;
+    var it = storiesRoot.getFiles();
+    while (it.hasNext()) {
+      var f = it.next();
+      if (!/\.json$/.test(f.getName())) continue;
+      var stored = null;
+      try { stored = JSON.parse(f.getBlob().getDataAsString()); } catch (e) {}
+      if (!stored || stored.ts <= cutoff) continue;
+      var pf = fileIn_(storiesRoot, stored.photoFile);
+      if (!pf) continue;
+      (byAuthor[author] = byAuthor[author] || []).push({
+        id: stored.id, author: author, photo: blobToDataUri_(pf.getBlob()), ts: stored.ts
+      });
+    }
+  });
+  var groups = Object.keys(byAuthor).map(function (email) {
+    var items = byAuthor[email].sort(function (a, b) { return b.ts - a.ts; });
+    return { email: email, items: items, latest: items[0].ts };
+  });
+  groups.sort(function (a, b) { return b.latest - a.latest; });
+  return { ok: true, groups: groups };
+}
+
+/* ============================ notificaciones ============================
+ * INTERNAS: notifications.json en el espacio de cada miembro; el
+ * portero añade un aviso en cada evento cruzado (solicitud,
+ * aceptación, comentario, like, reacción, mensaje, post de amigo).
+ * La app las lee con la acción notifications y las marca leídas con
+ * markNotificationsRead. */
+
+function notify_(email, evt) {
+  try {
+    var folder = memberFolder_(email, false);
+    if (!folder) return;
+    var list = readJsonIn_(folder, 'notifications.json', []);
+    list.push({ id: uid_('n'), type: evt.type, from: evt.from,
+                postId: evt.postId || null, text: evt.text || '',
+                ts: Date.now(), read: false });
+    if (list.length > NOTIF_CAP) list = list.slice(list.length - NOTIF_CAP);
+    writeJsonIn_(folder, 'notifications.json', list);
+  } catch (e) { /* un aviso nunca tumba la acción principal */ }
+}
+
+function actionNotifications_(payload, caller, members) {
+  var folder = memberFolder_(caller, false);
+  var list = folder ? readJsonIn_(folder, 'notifications.json', []) : [];
+  var sorted = list.slice().sort(function (a, b) { return b.ts - a.ts; });
+  var unread = list.filter(function (n) { return !n.read; }).length;
+  return { ok: true, notifications: sorted, unread: unread };
+}
+
+function actionMarkNotificationsRead_(payload, caller, members) {
+  var folder = memberFolder_(caller, false);
+  if (!folder) return { ok: true };
+  var list = readJsonIn_(folder, 'notifications.json', []);
+  list.forEach(function (n) { n.read = true; });
+  writeJsonIn_(folder, 'notifications.json', list);
+  return { ok: true };
+}
+
+/* Correo externo (MailApp) con tope: 1 por hora y combinación
+ * destinatario+tipo+emisor. El registro vive en directory/mail-log.json. */
+function maybeMail_(to, kind, from, members) {
+  try {
+    if (!members[to] || !members[from]) return;
+    var dir = directoryFolder_(true);
+    var log = readJsonIn_(dir, 'mail-log.json', {});
+    var key = to + '|' + kind + '|' + from;
+    if (log[key] && Date.now() - log[key] < MAIL_TOP_MS) return;
+    var fromName = members[from].name;
+    var subject, body;
+    if (kind === 'request') {
+      subject = "Jared's Scrolling: " + fromName + ' quiere ser tu amigo / wants to be your friend';
+      body = fromName + ' te ha enviado una solicitud de amistad en Jared\'s Scrolling.\n' +
+             fromName + ' sent you a friend request on Jared\'s Scrolling.\n\n' +
+             'Abre la app para aceptarla o rechazarla. / Open the app to accept or decline it.';
+    } else {
+      subject = "Jared's Scrolling: nuevo mensaje de " + fromName + ' / new message from ' + fromName;
+      body = fromName + ' te ha enviado un mensaje en Jared\'s Scrolling.\n' +
+             fromName + ' sent you a message on Jared\'s Scrolling.\n\n' +
+             'Abre la app para leerlo. / Open the app to read it.';
+    }
+    MailApp.sendEmail(to, subject, body);
+    log[key] = Date.now();
+    writeJsonIn_(dir, 'mail-log.json', log);
+  } catch (e) { /* el correo nunca tumba la acción principal */ }
+}
+
+/* ============================ administración ============================ */
+
+function actionAdminMembers_(payload, caller, members) {
+  if (caller !== ADMIN_EMAIL) return { ok: false, error: 'NOT_ADMIN' };
+  var list = Object.keys(members).map(function (e) { return publicMember_(members[e]); });
+  return { ok: true, members: list };
+}
+
+/* Expulsar (Batería 2 nº 44): se BORRA la cuenta y TODO su contenido:
+ * su carpeta entera (posts, álbumes, historias, mensajes enviados),
+ * su registro, las solicitudes que lo tocan, su presencia en las
+ * listas de amigos ajenas y las carpetas de mensajes que otros le
+ * enviaron (viven en el espacio de cada emisor). */
+function actionAdminExpel_(payload, caller, members) {
+  if (caller !== ADMIN_EMAIL) return { ok: false, error: 'NOT_ADMIN' };
+  var target = String(payload.email || '').trim().toLowerCase();
+  if (!members[target]) return { ok: false, error: 'MEMBER_NOT_FOUND' };
+  if (target === ADMIN_EMAIL) return { ok: false, error: 'NOT_ALLOWED' };
+  /* 1) su carpeta entera a la papelera (con todo su contenido) */
+  var folder = memberFolder_(target, false);
+  if (folder) {
+    try {
+      var editors = folder.getEditors();
+      for (var i = 0; i < editors.length; i++) {
+        try { folder.removeEditor(editors[i]); } catch (e1) {}
+      }
+    } catch (e2) {}
+    folder.setTrashed(true);
+  }
+  /* 2) fuera de las listas de amigos y de las conversaciones ajenas */
+  Object.keys(members).forEach(function (other) {
+    if (other === target) return;
+    var friends = readFriends_(other);
+    var fi = friends.indexOf(target);
+    if (fi >= 0) { friends.splice(fi, 1); writeFriends_(other, friends); }
+    var of = memberFolder_(other, false);
+    if (!of) return;
+    var msgsRoot = childFolder_(of, 'messages', false);
+    if (msgsRoot) {
+      var conv = childFolder_(msgsRoot, target, false);
+      if (conv) conv.setTrashed(true);
+    }
+  });
+  /* 3) solicitudes que lo tocan, fuera */
+  readRequests_().forEach(function (r) {
+    if (r.from === target || r.to === target) deleteRequest_(r.id);
+  });
+  /* 4) fuera del directorio */
+  delete members[target];
+  writeMembers_(members);
+  return { ok: true };
+}
+
+/* ============================ Drive: base ============================ */
 
 function rootFolder_() {
   return DriveApp.getFolderById(ROOT_FOLDER_ID);
@@ -169,6 +1061,29 @@ function childFolder_(parent, name, create) {
   return create ? parent.createFolder(name) : null;
 }
 
+function fileIn_(folder, name) {
+  var it = folder.getFilesByName(name);
+  return it.hasNext() ? it.next() : null;
+}
+
+function readJsonIn_(folder, name, fallback) {
+  var f = fileIn_(folder, name);
+  if (!f) return fallback;
+  try {
+    var parsed = JSON.parse(f.getBlob().getDataAsString());
+    return (parsed === null || parsed === undefined) ? fallback : parsed;
+  } catch (e) {
+    return fallback;
+  }
+}
+
+function writeJsonIn_(folder, name, obj) {
+  var content = JSON.stringify(obj);
+  var f = fileIn_(folder, name);
+  if (f) { f.setContent(content); return f; }
+  return folder.createFile(Utilities.newBlob(content, 'application/json', name));
+}
+
 function directoryFolder_(create) {
   return childFolder_(rootFolder_(), 'directory', create);
 }
@@ -176,8 +1091,8 @@ function directoryFolder_(create) {
 function membersFile_(create) {
   var dir = directoryFolder_(create);
   if (!dir) return null;
-  var it = dir.getFilesByName('members.json');
-  if (it.hasNext()) return it.next();
+  var f = fileIn_(dir, 'members.json');
+  if (f) return f;
   if (!create) return null;
   return dir.createFile(Utilities.newBlob('{}', 'application/json', 'members.json'));
 }
@@ -198,25 +1113,111 @@ function writeMembers_(members) {
   f.setContent(JSON.stringify(members));
 }
 
+function memberFolder_(email, create) {
+  var membersRoot = childFolder_(rootFolder_(), 'members', create);
+  if (!membersRoot) return null;
+  return childFolder_(membersRoot, email, create);
+}
+
 function ensureMemberFolder_(email) {
-  var membersRoot = childFolder_(rootFolder_(), 'members', true);
-  return childFolder_(membersRoot, email, true);
+  return memberFolder_(email, true);
 }
 
 function writeProfile_(folder, record) {
-  var it = folder.getFilesByName('profile.json');
-  var content = JSON.stringify(record);
-  if (it.hasNext()) { it.next().setContent(content); }
-  else { folder.createFile(Utilities.newBlob(content, 'application/json', 'profile.json')); }
+  writeJsonIn_(folder, 'profile.json', record);
+}
+
+function postFolder_(authorEmail, postId, create) {
+  var folder = memberFolder_(authorEmail, create);
+  if (!folder) return null;
+  var postsRoot = childFolder_(folder, 'posts', create);
+  if (!postsRoot) return null;
+  return childFolder_(postsRoot, postId, create);
+}
+
+/* amigos */
+function readFriends_(email) {
+  var folder = memberFolder_(email, false);
+  if (!folder) return [];
+  var list = readJsonIn_(folder, 'friends.json', []);
+  return Array.isArray(list) ? list : [];
+}
+function writeFriends_(email, list) {
+  var folder = memberFolder_(email, true);
+  writeJsonIn_(folder, 'friends.json', list);
+}
+function addFriend_(email, friend) {
+  var list = readFriends_(email);
+  if (list.indexOf(friend) < 0) { list.push(friend); writeFriends_(email, list); }
+}
+
+/* solicitudes en directory/requests/<id>.json */
+function requestsFolder_(create) {
+  var dir = directoryFolder_(create);
+  if (!dir) return null;
+  return childFolder_(dir, 'requests', create);
+}
+function readRequests_() {
+  var folder = requestsFolder_(false);
+  if (!folder) return [];
+  var out = [];
+  var it = folder.getFiles();
+  while (it.hasNext()) {
+    var f = it.next();
+    try {
+      var r = JSON.parse(f.getBlob().getDataAsString());
+      if (r && r.id) out.push(r);
+    } catch (e) {}
+  }
+  return out;
+}
+function readRequest_(id) {
+  if (!id) return null;
+  var folder = requestsFolder_(false);
+  if (!folder) return null;
+  var f = fileIn_(folder, id + '.json');
+  if (!f) return null;
+  try { return JSON.parse(f.getBlob().getDataAsString()); } catch (e) { return null; }
+}
+function writeRequest_(req) {
+  var folder = requestsFolder_(true);
+  writeJsonIn_(folder, req.id + '.json', req);
+}
+function deleteRequest_(id) {
+  var folder = requestsFolder_(false);
+  if (!folder) return;
+  var f = fileIn_(folder, id + '.json');
+  if (f) f.setTrashed(true);
+}
+
+/* ============================ medios ============================
+ * Las fotos y notas de voz viajan como data URI (la app las produce
+ * así) y se guardan como archivos de verdad en Drive. */
+function dataUriToBlob_(dataUri, name) {
+  var m = /^data:([^;,]+)?(;base64)?,([\s\S]*)$/.exec(dataUri);
+  if (!m) return Utilities.newBlob(dataUri, 'application/octet-stream', name);
+  var type = m[1] || 'application/octet-stream';
+  if (m[2]) {
+    return Utilities.newBlob(Utilities.base64Decode(m[3]), type, name);
+  }
+  return Utilities.newBlob(decodeURIComponent(m[3]), type, name);
+}
+function blobToDataUri_(blob) {
+  return 'data:' + (blob.getContentType() || 'application/octet-stream') +
+    ';base64,' + Utilities.base64Encode(blob.getBytes());
 }
 
 /* ====================== prueba manual (editor) ======================
  * El dueño puede ejecutar esta función desde el editor de Apps Script
  * para comprobar que el portero tiene acceso a la carpeta raíz: debe
- * registrar en el log el nombre de la carpeta («Jared's Scrolling»). */
+ * registrar en el log el nombre de la carpeta («Jared's Scrolling»),
+ * el número de miembros y el de solicitudes pendientes. */
 function setupCheck() {
   var root = rootFolder_();
   Logger.log('Carpeta raíz accesible: ' + root.getName() + ' (' + root.getId() + ')');
   var members = readMembers_();
   Logger.log('Miembros actuales en directory/members.json: ' + Object.keys(members).length);
+  var pending = readRequests_().filter(function (r) { return r.status === 'pending'; });
+  Logger.log('Solicitudes pendientes en directory/requests/: ' + pending.length);
+  Logger.log('Portero v' + GATEKEEPER_VERSION + ' listo: acciones de red completas (directorio, amigos, posts, mensajes, álbumes, historias, avisos, admin).');
 }

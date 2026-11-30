@@ -13,6 +13,46 @@
   var REACTIONS = ["❤️", "😂", "😮", "👍", "😢"];
   var MAX_PHOTOS = 4, MAX_TEXT = 500;
 
+  /* ============ set de iconos propio (v0.4) ============
+   * Requisito del dueño (2026-11-29): «Todos los iconos y funciones
+   * dentro de la app que se vean modernos y originales, no de bajo
+   * costo como los actuales». Set SVG original de trazo consistente
+   * (viewBox 24, trazo 1.8, extremos y esquinas redondeados,
+   * currentColor) para navegación y acciones. Los emojis SOLO quedan
+   * como contenido: las reacciones de posts/mensajes, nunca como
+   * iconos de interfaz. */
+  var ICONS = {
+    home: '<path d="M4 11.2 12 4l8 7.2"/><path d="M6.2 9.8V20h11.6V9.8"/><path d="M10 20v-5h4v5"/>',
+    plusCircle: '<circle cx="12" cy="12" r="8.6"/><path d="M12 8.4v7.2M8.4 12h7.2"/>',
+    users: '<circle cx="9" cy="8.6" r="3.4"/><path d="M3.6 19.4c.7-3 2.8-4.5 5.4-4.5s4.7 1.5 5.4 4.5"/><path d="M15.6 5.7a3.4 3.4 0 0 1 0 6.1M17.9 15.2c1.4.7 2.3 2 2.7 4.2"/>',
+    chat: '<path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5c-1.4 0-2.8-.3-4-.9L3 20l.9-5.5A8.5 8.5 0 1 1 21 11.5z"/>',
+    user: '<circle cx="12" cy="8.2" r="3.8"/><path d="M5 20.2c.9-3.6 3.6-5.4 7-5.4s6.1 1.8 7 5.4"/>',
+    userPlus: '<circle cx="10" cy="8.2" r="3.4"/><path d="M4.5 19.6c.7-3.1 2.8-4.7 5.5-4.7 1 0 2 .2 2.8.6M18.5 8v6M15.5 11h6"/>',
+    shield: '<path d="M12 3l7 2.6v5.2c0 4.6-3 8-7 10.2-4-2.2-7-5.6-7-10.2V5.6z"/><path d="M9.2 11.8l2 2 3.6-3.8"/>',
+    search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>',
+    bell: '<path d="M6.2 16.8v-6A5.8 5.8 0 0 1 12 5a5.8 5.8 0 0 1 5.8 5.8v6l1.5 3.2H4.7z"/><path d="M10.2 20a1.9 1.9 0 0 0 3.6 0"/>',
+    heart: '<path d="M12 20.3S4 15 4 9.9A4.4 4.4 0 0 1 12 7a4.4 4.4 0 0 1 8 2.9c0 5.1-8 10.4-8 10.4z"/>',
+    comment: '<path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7a2.5 2.5 0 0 1-2.5 2.5H9l-5 4z"/>',
+    send: '<path d="M20.5 3.5 10 14"/><path d="M20.5 3.5 13.8 20.5 10 14l-6.5-3.8z"/>',
+    camera: '<rect x="3" y="7" width="18" height="13" rx="2.5"/><circle cx="12" cy="13.5" r="3.4"/><path d="M8.5 7 10 4.5h4L15.5 7"/>',
+    mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/>',
+    trash: '<path d="M4 6.5h16M9.5 6V4.5A1.5 1.5 0 0 1 11 3h2a1.5 1.5 0 0 1 1.5 1.5V6M6.5 6.5l1 13A1.5 1.5 0 0 0 9 21h6a1.5 1.5 0 0 0 1.5-1.5l1-13"/><path d="M10 10.5v6M14 10.5v6"/>',
+    pencil: '<path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19z"/><path d="M14.5 6.5l3 3"/>',
+    refresh: '<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5"/>',
+    chevronLeft: '<path d="M14.5 5 8 12l6.5 7"/>',
+    lock: '<rect x="5" y="10.5" width="14" height="9.5" rx="2"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/><circle cx="12" cy="15.2" r="1.4"/>',
+    pin: '<path d="M12 21s-6.5-5.4-6.5-10.4A6.5 6.5 0 0 1 12 4a6.5 6.5 0 0 1 6.5 6.6C18.5 15.6 12 21 12 21z"/><circle cx="12" cy="10.5" r="2.3"/>',
+    folder: '<path d="M3.5 6.5A1.5 1.5 0 0 1 5 5h4l2 2.5h8A1.5 1.5 0 0 1 20.5 9v8.5a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5z"/>',
+    image: '<rect x="3.5" y="5" width="17" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="M4 17.5 9.5 12l3.5 3.5 2.8-2.8 4.7 4.8"/>',
+    check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+    article: '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 9.5h8M8 13h5.5"/>',
+    gear: '<circle cx="12" cy="12" r="3.2"/><path d="M12 3.5v2.6M12 17.9v2.6M3.5 12h2.6M17.9 12h2.6M6 6l1.8 1.8M16.2 16.2 18 18M18 6l-1.8 1.8M7.8 16.2 6 18"/>'
+  };
+  function icon(name) {
+    return '<svg class="ic-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      (ICONS[name] || "") + "</svg>";
+  }
+
   var ME = null;          // miembro con sesión iniciada
   var LAST_VIEW = null;   // función que repinta la vista actual (feed, perfil…)
   var DIR = {};           // email -> miembro público (directorio)
@@ -78,6 +118,19 @@
     });
   }
   function pickPhoto(cb) { fileCb = cb; $("#filePicker").click(); }
+  /* Nota de voz: se adjunta un archivo de audio (la grabación dentro
+   * de la propia vista web no se promete: en WKWebView no es fiable;
+   * el adjunto sí viaja y se reproduce en el chat). */
+  var audioCb = null;
+  function pickAudio(cb) { audioCb = cb; var p = $("#audioPicker"); if (p) p.click(); }
+  $("#audioPicker").addEventListener("change", function () {
+    var f = this.files && this.files[0];
+    var cb = audioCb; audioCb = null; this.value = "";
+    if (!f || !cb) return;
+    var rd = new FileReader();
+    rd.onload = function () { cb(rd.result); };
+    rd.readAsDataURL(f);
+  });
   $("#filePicker").addEventListener("change", function () {
     var f = this.files && this.files[0];
     var cb = fileCb; fileCb = null; this.value = "";
@@ -139,7 +192,7 @@
        * de identidades. En la app real NO hay camino de «crear cuenta»:
        * se entra con Google y el registro sale solo la primera vez. */
       '<button class="identity" data-action="register-open" data-testid="register-open">' +
-      '<span style="font-size:22px;width:44px;text-align:center">＋</span><span><span class="nm">' +
+      '<span style="width:44px;display:flex;align-items:center;justify-content:center;color:var(--accent)">' + icon("plusCircle") + '</span><span><span class="nm">' +
       esc(t("createDemoAccount")) + "</span></span></button>";
     });
   }
@@ -207,7 +260,7 @@
       '<div class="char-count" style="text-align:left">' + esc(t("usernameHint")) + "</div></div>" +
       '<div class="field"><label>' + esc(t("profilePhoto")) + "</label>" +
       (registerDraft.photo ? '<img class="reg-photo-preview" data-testid="reg-photo-preview" src="' + registerDraft.photo + '" alt="">' : "") +
-      '<button class="btn ghost small" data-action="register-photo" data-testid="reg-photo-btn">📷 ' + esc(t("addPhoto")) + "</button></div>" +
+      '<button class="btn ghost small" data-action="register-photo" data-testid="reg-photo-btn">' + icon("camera") + " " + esc(t("addPhoto")) + "</button></div>" +
       '<p class="demo-note" style="margin:0 0 12px">' + esc(t("registerNote")) + "</p>" +
       '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" data-action="register-submit" data-testid="reg-submit">' + esc(t("registerBtn")) + "</button>" +
       '<button class="btn ghost" data-action="register-cancel">' + esc(t("cancel")) + "</button></div>";
@@ -241,13 +294,13 @@
   /* ---------------- entrada a la app ---------------- */
   function buildTabbar() {
     var tabs = [
-      ["feed", "🏠", t("feed")], ["publish", "➕", t("publish")], ["friends", "👥", t("friends")],
-      ["messages", "💬", t("messages")], ["profile", "👤", t("profile")]
+      ["feed", "home", t("feed")], ["publish", "plusCircle", t("publish")], ["friends", "users", t("friends")],
+      ["messages", "chat", t("messages")], ["profile", "user", t("profile")]
     ];
-    if (ME.email === ADMIN) tabs.push(["admin", "🛡️", t("admin")]);
+    if (ME.email === ADMIN) tabs.push(["admin", "shield", t("admin")]);
     $("#tabbar").innerHTML = tabs.map(function (tb) {
       return '<button data-action="tab" data-tab="' + tb[0] + '" data-testid="tab-' + tb[0] +
-        '" class="' + (TAB === tb[0] ? "active" : "") + '"><span class="ic">' + tb[1] + "</span>" + esc(tb[2]) + "</button>";
+        '" class="' + (TAB === tb[0] ? "active" : "") + '"><span class="ic">' + icon(tb[1]) + "</span>" + esc(tb[2]) + "</button>";
     }).join("");
     $("#app-demo-badge").innerHTML = window.JS_IS_DEMO ? '<span class="badge-demo">' + esc(t("demoBadge")) + "</span>" : "";
   }
@@ -263,7 +316,7 @@
     $("#screen-access").style.display = "none";
     $("#screen-app").style.display = "flex";
     buildTabbar();
-    refreshDirectory().then(function () { showTab("feed"); });
+    refreshDirectory().then(function () { showTab("feed"); refreshBell(); });
   }
   function showTab(tab) {
     TAB = tab; NAV = [];
@@ -280,7 +333,7 @@
 
   /* ---------------- publicaciones ---------------- */
   function adminBadge() {
-    return '<span class="tag-admin inline" data-testid="admin-badge">🛡️ ' + esc(t("adminBadge")) + "</span>";
+    return '<span class="tag-admin inline" data-testid="admin-badge">' + icon("shield") + " " + esc(t("adminBadge")) + "</span>";
   }
   function postPhotosHtml(p) {
     var photos = p.photos || [];
@@ -320,7 +373,7 @@
     if (OPEN_COMMENTS[p.id]) {
       var draftBits = "";
       if (commentDraft.postId === p.id && commentDraft.parentId) {
-        draftBits += '<div style="margin-top:8px"><span class="chip">↩ ' + esc(commentDraft.replyName) +
+        draftBits += '<div style="margin-top:8px"><span class="chip">' + icon("comment") + " " + esc(commentDraft.replyName) +
           ' <button class="rm-inline" data-action="comment-reply-cancel">×</button></span></div>';
       }
       if (commentDraft.postId === p.id && commentDraft.photo) {
@@ -330,9 +383,9 @@
       commentsHtml = '<div class="comments" data-testid="comments">' + threadHtml(null, 0) +
         (canComment ?
           draftBits + '<div class="row-input"><input data-testid="comment-input" placeholder="' + esc(t("writeComment")) + '">' +
-          '<button class="chip" data-action="comment-photo" title="📷">📷</button>' +
+          '<button class="chip icon-chip" data-action="comment-photo" title="' + esc(t("sendPhoto")) + '">' + icon("camera") + '</button>' +
           '<button class="btn small" data-action="comment-send">' + esc(t("send")) + "</button></div>" :
-          '<div class="empty" data-testid="comment-locked">🔒 ' + esc(t("onlyFriendsComment")) + "</div>") +
+          '<div class="empty" data-testid="comment-locked">' + icon("lock") + " " + esc(t("onlyFriendsComment")) + "</div>") +
         "</div>";
     }
     var bodyHtml;
@@ -342,20 +395,20 @@
         '<button class="btn ghost small" data-action="post-edit-cancel">' + esc(t("cancel")) + "</button></div>";
     } else {
       bodyHtml = (p.text ? '<p class="post-text">' + richText(p.text) + "</p>" : "") +
-        (p.location ? '<div class="post-loc">📍 ' + esc(p.location) + "</div>" : "") + postPhotosHtml(p);
+        (p.location ? '<div class="post-loc">' + icon("pin") + " " + esc(p.location) + "</div>" : "") + postPhotosHtml(p);
     }
     return '<article class="card" data-testid="post" data-post-id="' + p.id + '" data-author="' + esc(p.author) + '">' +
       '<div class="post-head"><img class="av" src="' + a.photo + '" alt="" data-action="open-profile" data-email="' + esc(p.author) + '">' +
       '<div><div class="nm" data-action="open-profile" data-email="' + esc(p.author) + '">' + esc(a.name) +
       (p.author === ADMIN ? adminBadge() : "") + "</div>" +
       '<div class="tm">' + relTime(p.ts) + (p.edited ? ' · <span class="edited-mark">' + esc(t("edited")) + "</span>" : "") + "</div></div>" +
-      (mine && EDIT_POST_ID !== p.id ? '<button class="edit-btn" data-action="post-edit" title="' + esc(t("editPost")) + '">✏️</button>' : "") +
-      (canDelete ? '<button class="del" data-action="delete-post" title="' + esc(t("deletePost")) + '">🗑️</button>' : "") + "</div>" +
+      (mine && EDIT_POST_ID !== p.id ? '<button class="edit-btn" data-action="post-edit" title="' + esc(t("editPost")) + '">' + icon("pencil") + '</button>' : "") +
+      (canDelete ? '<button class="del" data-action="delete-post" title="' + esc(t("deletePost")) + '">' + icon("trash") + '</button>' : "") + "</div>" +
       bodyHtml +
       '<div class="post-actions">' +
-      '<button class="chip' + (liked ? " on" : "") + '" data-action="like">❤️ <span class="n" data-testid="like-count">' +
+      '<button class="chip' + (liked ? " on" : "") + '" data-action="like">' + icon("heart") + ' <span class="n" data-testid="like-count">' +
       p.likes.length + "</span></button>" + reactionChips +
-      '<button class="chip" data-action="comments-toggle">💬 ' + esc(t("comments")) + " (" + p.comments.length + ")</button>" +
+      '<button class="chip" data-action="comments-toggle">' + icon("comment") + " " + esc(t("comments")) + " (" + p.comments.length + ")</button>" +
       "</div>" + commentsHtml + "</article>";
   }
 
@@ -397,8 +450,9 @@
       lastStoryGroups = res[1];
       /* Feed cronológico (nº 7/51): abre siempre en lo más reciente. */
       $("#content").innerHTML = storiesStrip(lastStoryGroups) +
-        '<button class="btn ghost small" data-action="refresh" style="margin-bottom:12px">↻ ' + esc(t("refresh")) + "</button>" +
+        '<button class="btn ghost small" data-action="refresh" style="margin-bottom:12px">' + icon("refresh") + " " + esc(t("refresh")) + "</button>" +
         (posts.length ? posts.map(postCard).join("") : '<p class="empty">' + esc(t("noPostsYet")) + "</p>");
+      refreshBell();
     });
   }
 
@@ -429,10 +483,10 @@
         '<h2 class="sec">' + esc(t("whatsNew")) + "</h2>" +
         '<div class="card"><textarea class="ta" data-testid="post-text" maxlength="' + MAX_TEXT + '" placeholder="' + esc(t("writePost")) + '"></textarea>' +
         '<div class="char-count" data-testid="char-count">' + t("charCount", { n: (publishDraft.text || "").length }) + " · " + esc(t("photosMax")) + "</div>" +
-        '<input class="search-input" style="margin:10px 0 0" data-testid="post-location" placeholder="📍 ' + esc(t("addLocation")) + '">' +
+        '<input class="search-input" style="margin:10px 0 0" data-testid="post-location" placeholder="' + esc(t("addLocation")) + '">' +
         previews +
         '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">' +
-        '<button class="btn ghost small" data-action="photo-new">📷 ' + esc(t("addPhoto")) + "</button>" +
+        '<button class="btn ghost small" data-action="photo-new">' + icon("camera") + " " + esc(t("addPhoto")) + "</button>" +
         '<button class="btn" data-action="publish-submit" data-testid="publish-btn" style="margin-left:auto">' + esc(t("post")) + "</button></div>" +
         (albums.length ? '<div style="margin-top:14px"><div class="empty" style="padding:0 0 6px">' + esc(t("fromAlbum")) +
           ' · ' + esc(t("chooseFromAlbum")) + '</div><div style="display:flex;gap:6px;flex-wrap:wrap">' + albumBtns + "</div>" + albumPhotos + "</div>" : "") +
@@ -452,10 +506,10 @@
   /* ---------------- personas / amigos / búsqueda ---------------- */
   function personRow(m) {
     var act = "";
-    if (m.relation === "friend") act = '<span class="chip on">✓ ' + esc(t("friendsNow")) + "</span>";
+    if (m.relation === "friend") act = '<span class="chip on">' + icon("check") + " " + esc(t("friendsNow")) + "</span>";
     else if (m.relation === "outgoing") act = '<span class="chip">' + esc(t("requestSent")) + "</span>";
     else if (m.relation === "incoming") act = '<span class="chip on">' + esc(t("incomingRequests")) + "</span>";
-    else if (m.privacy && m.privacy.requests === "none") act = '<span class="chip">🔒 ' + esc(t("requestsPaused")) + "</span>";
+    else if (m.privacy && m.privacy.requests === "none") act = '<span class="chip">' + icon("lock") + " " + esc(t("requestsPaused")) + "</span>";
     else act = '<button class="btn small" data-action="friend-add" data-email="' + esc(m.email) + '">' + esc(t("addFriend")) + "</button>";
     return '<div class="person" data-testid="person" data-email="' + esc(m.email) + '" data-action="open-profile" data-email-link="' + esc(m.email) + '">' +
       '<img src="' + m.photo + '" alt=""><div class="sp"><div class="nm">' + esc(m.name) +
@@ -511,7 +565,7 @@
   function renderSearch(freshNav) {
     LAST_VIEW = function () { renderSearch(false); };
     if (freshNav !== false) NAV.push(function () { showTab(TAB); });
-    $("#content").innerHTML = '<button class="back-btn" data-action="back">← ' + esc(t("back")) + "</button>" +
+    $("#content").innerHTML = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
       '<h2 class="sec">' + esc(t("searchPeople")) + "</h2>" +
       '<input class="search-input" data-testid="search-input" placeholder="' + esc(t("searchByAll")) + '">' +
       '<div id="search-results"></div>';
@@ -524,6 +578,52 @@
     input.addEventListener("input", run);
     run();
     input.focus();
+  }
+
+  /* ---------------- avisos (Batería 2 §F) ----------------
+   * Centro de avisos interno alimentado por la capa de datos (en la
+   * red real, el portero añade un aviso a notifications.json en cada
+   * evento: solicitud, aceptación, comentario, like, reacción,
+   * mensaje y publicación de un amigo). La campana de la cabecera
+   * lleva el contador de no leídos. */
+  var NOTIF_ICONS = { request: "userPlus", request_accepted: "check", comment: "comment",
+                      like: "heart", reaction: "heart", message: "chat", friend_post: "article" };
+  function notifText(n) {
+    var m = memberOf(n.from);
+    var key = { request: "notifRequest", request_accepted: "notifAccepted", comment: "notifComment",
+                like: "notifLike", reaction: "notifReaction", message: "notifMessage",
+                friend_post: "notifPost" }[n.type] || "notifPost";
+    return t(key, { name: m.name });
+  }
+  function refreshBell() {
+    var badge = $("#bell-badge");
+    if (!badge || !ME) return;
+    soft(Drive.getNotifications(ME.email), { notifications: [], unread: 0 }).then(function (res) {
+      var n = (res && res.unread) || 0;
+      badge.style.display = n > 0 ? "flex" : "none";
+      badge.textContent = n > 99 ? "99" : String(n);
+    });
+  }
+  function renderNotifications(freshNav) {
+    LAST_VIEW = function () { renderNotifications(false); };
+    if (freshNav !== false) NAV.push(function () { showTab(TAB); });
+    soft(Drive.getNotifications(ME.email), { notifications: [], unread: 0 }).then(function (res) {
+      var list = (res && res.notifications) || [];
+      var html = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
+        '<h2 class="sec">' + icon("bell") + " " + esc(t("notifications")) + "</h2>";
+      html += list.length ? list.map(function (n) {
+        var m = memberOf(n.from);
+        return '<div class="person notif' + (n.read ? "" : " unread") + '" data-testid="notif" data-type="' + esc(n.type) +
+          '" data-action="notif-open" data-from="' + esc(n.from) + '" data-ntype="' + esc(n.type) + '">' +
+          '<img src="' + m.photo + '" alt=""><div class="sp"><div class="ntx">' + esc(notifText(n)) + "</div>" +
+          '<div class="ph">' + relTime(n.ts) + "</div></div>" +
+          '<span class="notif-ic">' + icon(NOTIF_ICONS[n.type] || "bell") + "</span>" +
+          (n.read ? "" : '<span class="unread-dot"></span>') + "</div>";
+      }).join("") : '<p class="empty">' + esc(t("noNotifications")) + "</p>";
+      $("#content").innerHTML = html;
+      window.scrollTo(0, 0);
+      soft(Drive.markNotificationsRead(ME.email), true).then(refreshBell);
+    });
   }
 
   /* ---------------- mensajes ---------------- */
@@ -539,7 +639,7 @@
       if (ME.email !== ADMIN && admin) {
         html += '<div class="person" data-testid="contact-admin" data-action="open-chat" data-email="' + esc(ADMIN) + '" data-email-link="' + esc(ADMIN) + '">' +
           '<img src="' + admin.photo + '" alt=""><div class="sp"><div class="nm">' + esc(admin.name) + adminBadge() +
-          '</div><div class="chat-list-msg">🛡️ ' + esc(t("contactAdmin")) + "</div></div></div>";
+          '</div><div class="chat-list-msg">' + icon("shield") + " " + esc(t("contactAdmin")) + "</div></div></div>";
       }
       if (friends.length) {
         html += '<div class="friends-strip">' + friends.map(function (f) {
@@ -547,9 +647,11 @@
         }).join("") + "</div>";
       }
       html += convs.length ? convs.map(function (c) {
+        var preview = c.last.text || (c.last.photo ? t("photoMsg") : (c.last.audio ? t("voiceMsg") : ""));
         return '<div class="person" data-testid="conversation" data-email="' + esc(c.with) + '" data-action="open-chat" data-email-link="' + esc(c.with) + '">' +
           '<img src="' + c.member.photo + '" alt=""><div class="sp"><div class="nm">' + esc(c.member.name) +
-          '</div><div class="chat-list-msg">' + esc(c.last.text) + "</div></div></div>";
+          '</div><div class="chat-list-msg">' + esc(preview) + "</div></div>" +
+          (c.unread ? '<span class="unread-badge" data-testid="conv-unread">' + c.unread + "</span>" : "") + "</div>";
       }).join("") : '<p class="empty">' + esc(t("noConversations")) + "</p>";
       $("#content").innerHTML = html;
     });
@@ -559,20 +661,28 @@
     if (freshNav !== false) NAV.push(function () { showTab("messages"); });
     var m = memberOf(other);
     soft(Drive.getMessages(ME.email, other), []).then(function (msgs) {
-      $("#content").innerHTML = '<button class="back-btn" data-action="back">← ' + esc(t("back")) + "</button>" +
+      $("#content").innerHTML = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
         '<div class="person" style="margin-bottom:14px"><img src="' + m.photo + '" alt=""><div class="sp"><div class="nm">' + esc(m.name) + "</div></div></div>" +
         '<div id="chat-msgs">' + msgs.map(function (x) {
-          return '<div class="bubble ' + (x.from === ME.email ? "me" : "them") + '" data-testid="msg">' + esc(x.text) + "</div>";
+          var inner = "";
+          if (x.photo) inner += '<img class="msg-photo" data-testid="msg-photo" src="' + x.photo + '" alt="">';
+          if (x.audio) inner += '<audio class="msg-audio" data-testid="msg-audio" controls src="' + x.audio + '"></audio>';
+          if (x.text) inner += esc(x.text);
+          return '<div class="bubble ' + (x.from === ME.email ? "me" : "them") + '" data-testid="msg">' + inner + "</div>" +
+            (x.from === ME.email && x.seen ? '<div class="msg-seen" data-testid="msg-seen">' + icon("check") + icon("check") + "</div>" : "");
         }).join("") + "</div>" +
-        '<div class="chat-bar"><input data-testid="chat-input" placeholder="' + esc(t("writeMessage")) + '">' +
-        '<button class="btn small" data-action="chat-send" data-email="' + esc(other) + '">' + esc(t("send")) + "</button></div>";
+        '<div class="chat-bar">' +
+        '<button class="icon-btn chat-attach" data-action="chat-photo" data-email="' + esc(other) + '" title="' + esc(t("sendPhoto")) + '">' + icon("camera") + '</button>' +
+        '<button class="icon-btn chat-attach" data-action="chat-voice" data-email="' + esc(other) + '" title="' + esc(t("attachVoice")) + '">' + icon("mic") + '</button>' +
+        '<input data-testid="chat-input" placeholder="' + esc(t("writeMessage")) + '">' +
+        '<button class="btn small" data-action="chat-send" data-email="' + esc(other) + '">' + icon("send") + " " + esc(t("send")) + "</button></div>";
       window.scrollTo(0, document.body.scrollHeight);
     });
   }
 
   /* ---------------- perfiles ---------------- */
   function lockCard(section) {
-    return '<div class="lock" data-testid="lock" data-section="' + section + '"><span class="lk">🔒</span>' +
+    return '<div class="lock" data-testid="lock" data-section="' + section + '"><span class="lk">' + icon("lock") + "</span>" +
       esc(t("friendsOnly")) + "<br>" + esc(t("becomeFriendsToSee")) + "</div>";
   }
   function albumsGrid(owner, albums) {
@@ -613,23 +723,23 @@
         var incoming = res[5].filter(function (r) { return r.from === email; })[0];
         var acts = "";
         if (relation === "friend") {
-          acts = '<span class="chip on">✓ ' + esc(t("friendsNow")) + "</span>" +
-            '<button class="btn small" data-action="open-chat" data-email="' + esc(email) + '">💬 ' + esc(t("message")) + "</button>";
+          acts = '<span class="chip on">' + icon("check") + " " + esc(t("friendsNow")) + "</span>" +
+            '<button class="btn small" data-action="open-chat" data-email="' + esc(email) + '">' + icon("chat") + " " + esc(t("message")) + "</button>";
         } else if (relation === "outgoing") {
           acts = '<span class="chip">' + esc(t("requestSent")) + "</span>";
         } else if (relation === "incoming" && incoming) {
           acts = '<button class="btn small" data-action="req-accept" data-request-id="' + incoming.id + '">' + esc(t("accept")) + "</button>" +
             '<button class="btn ghost small" data-action="req-reject" data-request-id="' + incoming.id + '">' + esc(t("reject")) + "</button>";
         } else if (m.privacy && m.privacy.requests === "none") {
-          acts = '<span class="chip">🔒 ' + esc(t("requestsPaused")) + "</span>";
+          acts = '<span class="chip">' + icon("lock") + " " + esc(t("requestsPaused")) + "</span>";
         } else {
           acts = '<button class="btn small" data-action="friend-add" data-email="' + esc(email) + '">' + esc(t("addFriend")) + "</button>";
         }
         if (email === ADMIN) {
           /* Contacto directo con el admin para cualquiera (nº 46). */
-          acts += '<button class="btn ghost small" data-action="open-chat" data-email="' + esc(email) + '">🛡️ ' + esc(t("contactAdmin")) + "</button>";
+          acts += '<button class="btn ghost small" data-action="open-chat" data-email="' + esc(email) + '">' + icon("shield") + " " + esc(t("contactAdmin")) + "</button>";
         }
-        var html = '<button class="back-btn" data-action="back">← ' + esc(t("back")) + "</button>" +
+        var html = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
           '<div class="card profile-head" data-testid="profile-page" data-email="' + esc(email) + '">' +
           '<img class="big" src="' + m.photo + '" alt=""><div class="nm">' + esc(m.name) +
           (email === ADMIN ? adminBadge() : "") + "</div>" +
@@ -674,7 +784,7 @@
         html += '<h2 class="sec">' + esc(t("myAlbums")) + "</h2>" + albumsGrid(ME.email, albums) +
           '<div class="card" style="margin-top:12px"><div class="field"><label>' + esc(t("albumName")) + '</label>' +
           '<input data-testid="album-name" placeholder="' + esc(t("albumName")) + '"></div>' +
-          '<button class="btn small" data-action="album-create">＋ ' + esc(t("newAlbum")) + "</button></div>";
+          '<button class="btn small" data-action="album-create">' + icon("plusCircle") + " " + esc(t("newAlbum")) + "</button></div>";
         html += '<h2 class="sec">' + esc(t("settings")) + "</h2>" +
           '<div class="card"><div class="set-row"><div class="lbl">' + esc(t("language")) + '</div><div class="seg">' +
           ["es", "en"].map(function (l) {
@@ -686,7 +796,7 @@
             return '<button data-action="theme-set" data-value="' + o[0] + '" class="' +
               (currentTheme() === o[0] ? "active" : "") + '">' + esc(t(o[1])) + "</button>";
           }).join("") + "</div></div>" +
-          '<h3 style="margin:18px 0 10px;font-size:15px">🔒 ' + esc(t("privacy")) + "</h3>" +
+          '<h3 style="margin:18px 0 10px;font-size:15px">' + icon("lock") + " " + esc(t("privacy")) + "</h3>" +
           privacyRow("posts", "privPosts", [["friends", "optFriends"], ["network", "optNetwork"]]) +
           privacyRow("albums", "privAlbums", [["friends", "optFriends"], ["network", "optNetwork"]]) +
           privacyRow("friendsList", "privFriends", [["friends", "optFriends"], ["network", "optNetwork"], ["onlyme", "optOnlyMe"]]) +
@@ -702,7 +812,7 @@
       '<input data-testid="edit-name" value="' + esc(ME.name) + '"></div>' +
       '<div class="field"><label>' + esc(t("phrase")) + '</label>' +
       '<input data-testid="edit-phrase" value="' + esc(ME.phrase || "") + '"></div>' +
-      '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost small" data-action="avatar-change">🖼️ ' + esc(t("changePhoto")) + "</button>" +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost small" data-action="avatar-change">' + icon("image") + " " + esc(t("changePhoto")) + "</button>" +
       '<button class="btn small" data-action="profile-save">' + esc(t("save")) + "</button>" +
       '<button class="btn ghost small" data-action="profile-cancel">' + esc(t("cancel")) + "</button></div></div>";
   }
@@ -716,8 +826,8 @@
       var a = albums.filter(function (x) { return x.id === albumId; })[0];
       if (!a) { goBack(); return; }
       var own = owner === ME.email;
-      var html = '<button class="back-btn" data-action="back">← ' + esc(t("back")) + "</button>" +
-        '<h2 class="sec" data-testid="album-page" data-album-id="' + a.id + '">📁 ' + esc(a.name) + "</h2>";
+      var html = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
+        '<h2 class="sec" data-testid="album-page" data-album-id="' + a.id + '">' + icon("folder") + " " + esc(a.name) + "</h2>";
       if (own) {
         var cur = a.privacy || "inherit";
         html += '<div class="set-row" data-testid="album-privacy"><div class="lbl">' + esc(t("albumPrivacy")) + '</div><div class="seg">' +
@@ -730,7 +840,7 @@
         var privBtn = "";
         if (own) {
           var pv = ph.privacy || "inherit";
-          var lbl = pv === "friends" ? "🔒 " + t("optFriends") : (pv === "network" ? "🌐 " + t("optNetwork") : "↔ " + t("privInherit"));
+          var lbl = pv === "friends" ? icon("lock") + " " + t("optFriends") : (pv === "network" ? icon("users") + " " + t("optNetwork") : t("privInherit"));
           privBtn = '<button class="priv" data-action="photo-privacy" data-album-id="' + a.id + '" data-idx="' + ph.idx +
             '" data-priv="' + pv + '" title="' + esc(t("photoPrivacy")) + '">' + esc(lbl) + "</button>";
         }
@@ -739,7 +849,7 @@
           (own && ph.idx !== a.coverIndex ? '<button class="setcov" data-action="album-set-cover" data-album-id="' + a.id + '" data-idx="' + ph.idx + '">' + esc(t("setCover")) + "</button>" : "") +
           "</figure>";
       }).join("") + "</div>" : '<p class="empty">' + esc(t("emptyAlbum")) + "</p>";
-      if (own) html += '<div style="margin-top:14px"><button class="btn small" data-action="album-add-photo" data-album-id="' + a.id + '">＋ ' + esc(t("addPhotos")) + "</button></div>";
+      if (own) html += '<div style="margin-top:14px"><button class="btn small" data-action="album-add-photo" data-album-id="' + a.id + '">' + icon("plusCircle") + " " + esc(t("addPhotos")) + "</button></div>";
       $("#content").innerHTML = html;
       window.scrollTo(0, 0);
     });
@@ -751,7 +861,7 @@
     if (ME.email !== ADMIN) { showTab("feed"); return; }
     Promise.all([soft(Drive.adminGetMembers(ME.email), []), soft(Drive.getAllPosts(), [])]).then(function (res) {
       var members = res[0], posts = res[1];
-      var html = '<h2 class="sec">🛡️ ' + esc(t("adminPanel")) + "</h2>" +
+      var html = '<h2 class="sec">' + icon("shield") + " " + esc(t("adminPanel")) + "</h2>" +
         '<h2 class="sec">' + esc(t("members")) + '</h2><div data-testid="admin-members">' +
         members.map(function (m) {
           var right = m.email === ME.email ? '<span class="tag-admin">' + esc(t("demoAdminNote")) + "</span>"
@@ -764,7 +874,7 @@
         (posts.length ? posts.map(function (p) {
           var a = memberOf(p.author);
           return '<div class="person" data-testid="admin-post" data-post-id="' + p.id + '"><img src="' + a.photo + '" alt="">' +
-            '<div class="sp"><div class="nm">' + esc(a.name) + '</div><div class="ph" style="max-width:150px">' + esc(p.text || "📷") + "</div></div>" +
+            '<div class="sp"><div class="nm">' + esc(a.name) + '</div><div class="ph" style="max-width:150px">' + esc(p.text || t("photoMsg")) + "</div></div>" +
             '<button class="btn danger small" data-action="admin-delete-post" data-post-id="' + p.id + '">' + esc(t("deleteBtn")) + "</button></div>";
         }).join("") : '<p class="empty">' + esc(t("noPostsYet")) + "</p>") + "</div>";
       $("#content").innerHTML = html;
@@ -984,6 +1094,34 @@
         break;
       }
       case "open-chat": renderChat(el.getAttribute("data-email")); break;
+      case "chat-photo": {
+        var otherPh = el.getAttribute("data-email");
+        pickPhoto(function (dataUrl) {
+          Drive.sendMessage(ME.email, otherPh, "", { photo: dataUrl }).then(function () {
+            NAV.pop();
+            renderChat(otherPh);
+          }).catch(function () { toast(t("genericError")); });
+        });
+        break;
+      }
+      case "chat-voice": {
+        var otherVo = el.getAttribute("data-email");
+        pickAudio(function (dataUrl) {
+          Drive.sendMessage(ME.email, otherVo, "", { audio: dataUrl }).then(function () {
+            NAV.pop();
+            renderChat(otherVo);
+          }).catch(function () { toast(t("genericError")); });
+        });
+        break;
+      }
+      case "notif-open": {
+        var nFrom = el.getAttribute("data-from");
+        var nType = el.getAttribute("data-ntype");
+        if (nType === "message") renderChat(nFrom);
+        else if (nType === "request" || nType === "request_accepted") showTab("friends");
+        else renderProfile(nFrom);
+        break;
+      }
       case "chat-send": {
         var other = el.getAttribute("data-email");
         var inp = $("[data-testid='chat-input']");
@@ -1093,6 +1231,7 @@
     }
   });
   $("#btn-search").addEventListener("click", function () { if (ME) renderSearch(); });
+  $("#btn-bell").addEventListener("click", function () { if (ME) renderNotifications(); });
   $("#btn-signin").addEventListener("click", function () {
     if (window.JS_IS_DEMO) { showIdentities(); return; }
     googleSignInFlow();

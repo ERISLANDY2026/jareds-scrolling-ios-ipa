@@ -13,9 +13,11 @@
  *      Google» (OAuth 2.0 + PKCE vía ASWebAuthenticationSession en la
  *      carcasa; v0.2) a través de window.__NativeBridge. La PUERTA es
  *      real entera: sign-in, sesión persistente y el registro de
- *      miembros en directory/members.json. El resto de la orquestación
- *      (posts, álbumes, mensajes en Drive) sigue como esqueleto tipado
- *      GOOGLE_ADAPTER_PENDING, sin fingir un backend inexistente.
+ *      miembros en directory/members.json. Desde la v0.4, TODA la
+ *      orquestación (directorio, amigos, posts, comentarios, mensajes,
+ *      álbumes, historias, avisos, admin) es real también: corre por
+ *      el PORTERO (gatekeeper/Code.gs v2), porque el token de un
+ *      miembro no puede ver ni la raíz ni el espacio de otro.
  *
  * Modelo (resumen; detalle en ESPECIFICACION.md):
  *   carpeta raíz de la red (del admin)
@@ -190,6 +192,9 @@
         { id: "m3", from: "maria@demo.local", to: "jacoberis@gmail.com", text: "Te mandé la foto del atardecer 🌅", ts: now - 4.5 * H }
       ],
       albums: albums,
+      /* Avisos internos por miembro (Batería 2 §F): el portero real
+       * los alimenta igual en members/<correo>/notifications.json. */
+      notifications: {},
       /* Historias: desaparecen a las 24 h (la capa filtra por ts). */
       stories: [
         { id: "story_jared_1", author: "jared@demo.local", photo: photoURI(45, 90, "🎂"), ts: now - 1 * H },
@@ -203,6 +208,7 @@
     var raw = null;
     try { raw = localStorage.getItem(LS_NET); } catch (e) {}
     this.state = raw ? JSON.parse(raw) : seedState();
+    this.state.notifications = this.state.notifications || {};
     if (!raw) this._save();
   };
   MockDrive.prototype._save = function () {
@@ -215,6 +221,26 @@
       if (pair[1] === email) out.push(pair[0]);
     });
     return out;
+  };
+  /* Aviso interno (paridad con el portero real): se añade a la lista
+   * del destinatario; tope de 100, como en producción. */
+  MockDrive.prototype._notify = function (email, evt) {
+    if (!this.state.members[email]) return;
+    var list = this.state.notifications[email] = this.state.notifications[email] || [];
+    list.push({ id: uid("n"), type: evt.type, from: evt.from, postId: evt.postId || null,
+                text: evt.text || "", ts: Date.now(), read: false });
+    if (list.length > 100) this.state.notifications[email] = list.slice(list.length - 100);
+  };
+  MockDrive.prototype.getNotifications = function (me) {
+    var list = (this.state.notifications[me] || []).slice()
+      .sort(function (a, b) { return b.ts - a.ts; });
+    var unread = list.filter(function (n) { return !n.read; }).length;
+    return Promise.resolve({ notifications: JSON.parse(JSON.stringify(list)), unread: unread });
+  };
+  MockDrive.prototype.markNotificationsRead = function (me) {
+    (this.state.notifications[me] || []).forEach(function (n) { n.read = true; });
+    this._save();
+    return Promise.resolve(true);
   };
   MockDrive.prototype._publicMember = function (m) {
     return { email: m.email, name: m.name, lastName: m.lastName || "", username: m.username || "",
@@ -341,6 +367,7 @@
       return Promise.reject(new Error("REQUESTS_PAUSED"));
     }
     this.state.requests.push({ id: uid("req"), from: from, to: to, status: "pending", ts: Date.now() });
+    this._notify(to, { type: "request", from: from });
     this._save();
     return Promise.resolve(true);
   };
@@ -358,7 +385,10 @@
     this.state.requests.forEach(function (x) { if (x.id === requestId) r = x; });
     if (!r || r.to !== me || r.status !== "pending") return Promise.reject(new Error("REQUEST_NOT_FOUND"));
     r.status = accept ? "accepted" : "rejected";
-    if (accept) this.state.friendships.push([r.from, r.to]);
+    if (accept) {
+      this.state.friendships.push([r.from, r.to]);
+      this._notify(r.from, { type: "request_accepted", from: me });
+    }
     this._save();
     return Promise.resolve(true);
   };
@@ -411,6 +441,10 @@
                  location: (data.location || "").trim() || null,
                  ts: Date.now(), likes: [], reactions: {}, comments: [], deleted: false, edited: false };
     this.state.posts.push(post);
+    var self = this;
+    this._friendsOf(me).forEach(function (f) {
+      self._notify(f, { type: "friend_post", from: me, postId: post.id });
+    });
     this._save();
     return Promise.resolve(post);
   };
@@ -444,7 +478,9 @@
     this.state.posts.forEach(function (x) { if (x.id === postId) p = x; });
     if (!p) return Promise.reject(new Error("POST_NOT_FOUND"));
     var i = p.likes.indexOf(me);
-    if (i >= 0) p.likes.splice(i, 1); else p.likes.push(me);
+    var added = i < 0;
+    if (added) p.likes.push(me); else p.likes.splice(i, 1);
+    if (added && p.author !== me) this._notify(p.author, { type: "like", from: me, postId: p.id });
     this._save();
     return Promise.resolve(p);
   };
@@ -454,8 +490,10 @@
     if (!p) return Promise.reject(new Error("POST_NOT_FOUND"));
     p.reactions[emoji] = p.reactions[emoji] || [];
     var i = p.reactions[emoji].indexOf(me);
-    if (i >= 0) p.reactions[emoji].splice(i, 1); else p.reactions[emoji].push(me);
+    var added = i < 0;
+    if (added) p.reactions[emoji].push(me); else p.reactions[emoji].splice(i, 1);
     if (!p.reactions[emoji].length) delete p.reactions[emoji];
+    if (added && p.author !== me) this._notify(p.author, { type: "reaction", from: me, postId: p.id, text: emoji });
     this._save();
     return Promise.resolve(p);
   };
@@ -489,6 +527,7 @@
     if (!body && !opts.photo) return Promise.reject(new Error("EMPTY_COMMENT"));
     p.comments.push({ id: uid("c"), author: me, text: body, photo: opts.photo || null,
                       parentId: parentId, ts: Date.now() });
+    if (p.author !== me) this._notify(p.author, { type: "comment", from: me, postId: p.id, text: body.slice(0, 80) });
     this._save();
     return Promise.resolve(p);
   };
@@ -496,27 +535,41 @@
   /* mensajes */
   MockDrive.prototype.getConversations = function (me) {
     var last = {};
+    var unread = {};
     this.state.messages.forEach(function (m) {
       var other = m.from === me ? m.to : (m.to === me ? m.from : null);
       if (!other) return;
       if (!last[other] || last[other].ts < m.ts) last[other] = m;
+      if (m.to === me && !m.seen) unread[other] = (unread[other] || 0) + 1;
     });
     var self = this;
     var list = Object.keys(last).map(function (other) {
-      return { with: other, member: self._publicMember(self.state.members[other]), last: last[other] };
+      return { with: other, member: self._publicMember(self.state.members[other]),
+               last: last[other], unread: unread[other] || 0 };
     }).sort(function (a, b) { return b.last.ts - a.last.ts; });
     return Promise.resolve(list);
   };
   MockDrive.prototype.getMessages = function (me, other) {
-    return Promise.resolve(this.state.messages
+    var changed = false;
+    var list = this.state.messages
       .filter(function (m) {
         return (m.from === me && m.to === other) || (m.from === other && m.to === me);
       })
-      .sort(function (a, b) { return a.ts - b.ts; }));
+      .sort(function (a, b) { return a.ts - b.ts; });
+    /* «Visto» (nº 30): al abrir la conversación, los suyos dirigidos
+     * a mí quedan marcados, como hace el portero real. */
+    list.forEach(function (m) { if (m.to === me && !m.seen) { m.seen = true; changed = true; } });
+    if (changed) this._save();
+    return Promise.resolve(list);
   };
-  MockDrive.prototype.sendMessage = function (me, to, text) {
-    var msg = { id: uid("m"), from: me, to: to, text: text, ts: Date.now() };
+  /* Mensajes de texto, con foto o con nota de voz (opts.photo /
+   * opts.audio como data URI; paridad con el adaptador real). */
+  MockDrive.prototype.sendMessage = function (me, to, text, opts) {
+    opts = opts || {};
+    var msg = { id: uid("m"), from: me, to: to, text: text || "", ts: Date.now(),
+                photo: opts.photo || null, audio: opts.audio || null, seen: false };
     this.state.messages.push(msg);
+    this._notify(to, { type: "message", from: me, text: (text || "").slice(0, 80) });
     this._save();
     return Promise.resolve(msg);
   };
@@ -668,6 +721,7 @@
     if (!this.state.members[target]) return Promise.reject(new Error("MEMBER_NOT_FOUND"));
     delete this.state.members[target];
     delete this.state.albums[target];
+    delete this.state.notifications[target];
     this.state.posts = this.state.posts.filter(function (p) { return p.author !== target; });
     this.state.stories = (this.state.stories || []).filter(function (s) { return s.author !== target; });
     this.state.messages = this.state.messages.filter(function (m) {
@@ -699,8 +753,11 @@
    *    abajo). OJO: escribir ahí exige acceso de escritura a la carpeta
    *    del admin; la semántica de compartidos entre miembros sigue
    *    pendiente de confirmar con cuentas reales (ver informe).
-   * El resto de la orquestación (posts, álbumes, mensajes…) queda como
-   * esqueleto tipado GOOGLE_ADAPTER_PENDING: no se finge backend.
+   * Desde la v0.4 el resto de la orquestación TAMBIÉN es real, pero
+   * no por Drive directo: corre por el portero (ver la sección
+   * «v0.4: la red entera por el portero» más abajo), que es la única
+   * vía posible entre cuentas con la raíz sin compartir y el scope
+   * drive.file.
    *
    * v0.3 — EL PORTERO: la confirmación llegó el 2026-11-29 con una
    * cuenta real (jaredgeris@gmail.com): el registro de un miembro
@@ -1020,22 +1077,152 @@
       });
     });
   };
-  /* El resto de métodos sigue el mismo patrón (buscar la carpeta del
-   * miembro → leer/escribir sus JSON y fotos) según el modelo documentado
-   * en ESPECIFICACION.md §3; quedan como esqueleto tipado hasta su
-   * implementación, para no fingir un backend que aún no existe. */
-  function pending(name) {
-    return function () { return Promise.reject(new Error("GOOGLE_ADAPTER_PENDING:" + name)); };
-  }
-  ["getDirectory", "getFriends", "getProfileFriends", "sendRequest", "getIncomingRequests",
-   "respondRequest", "getFeed", "getWall", "getAllPosts", "createPost", "editPost", "deletePost",
-   "toggleLike", "toggleReaction", "addComment", "canComment", "getConversations", "getMessages",
-   "sendMessage", "updateProfile", "updatePrivacy", "getAlbums", "createAlbum",
-   "addPhotoToAlbum", "setAlbumCover", "setAlbumPrivacy", "setPhotoPrivacy",
-   "getStories", "addStory",
-   "adminGetMembers", "adminExpel"].forEach(function (name) {
-    GoogleDriveAdapter.prototype[name] = pending(name);
-  });
+  /* ==================== v0.4: la red entera por el portero ====================
+   * La orquestación completa (ESPECIFICACION.md §3) corre por el
+   * portero: es la única vía entre cuentas, porque el token de un
+   * miembro no ve ni la raíz ni el espacio de otro (drive.file +
+   * raíz sin compartir). Cada método es una acción del portero con
+   * la MISMA forma de entrada/salida que el MockDrive: el portero
+   * aplica las reglas (privacidad, solo-amigos para comentar,
+   * límites) y devuelve los objetos ya formados (fotos incrustadas
+   * como data URI). El actor lo verifica el portero desde el token;
+   * el parámetro `me` se mantiene por paridad de interfaz.
+   * Sin la URL del portero resuelta, estos métodos rechazan con
+   * GATEKEEPER_NOT_CONFIGURED y la app pinta las vistas vacías
+   * (soft()): la red se enciende en cuanto el portero v2 está
+   * desplegado, sin otra versión de la app. */
+  GoogleDriveAdapter.prototype.getDirectory = function (me) {
+    return this._gatekeeper("directory", {}).then(function (res) { return res.members || []; });
+  };
+  GoogleDriveAdapter.prototype.getFriends = function (me) {
+    return this._gatekeeper("friends", {}).then(function (res) { return res.friends || []; });
+  };
+  GoogleDriveAdapter.prototype.getProfileFriends = function (me, owner) {
+    return this._gatekeeper("profileFriends", { email: owner }).then(function (res) {
+      return res.friends === undefined ? null : res.friends;
+    });
+  };
+  GoogleDriveAdapter.prototype.sendRequest = function (from, to) {
+    return this._gatekeeper("sendRequest", { to: to }).then(function () { return true; });
+  };
+  GoogleDriveAdapter.prototype.getIncomingRequests = function (me) {
+    return this._gatekeeper("incomingRequests", {}).then(function (res) { return res.requests || []; });
+  };
+  GoogleDriveAdapter.prototype.respondRequest = function (me, requestId, accept) {
+    return this._gatekeeper("respondRequest", { requestId: requestId, accept: !!accept })
+      .then(function () { return true; });
+  };
+  GoogleDriveAdapter.prototype.createPost = function (me, data) {
+    data = data || {};
+    return this._gatekeeper("createPost", { post: {
+      text: data.text || "", location: data.location || "",
+      photos: (data.photos || []).filter(Boolean)
+    } }).then(function (res) { return res.post; });
+  };
+  GoogleDriveAdapter.prototype.editPost = function (me, postId, data) {
+    return this._gatekeeper("editPost", { postId: postId, text: (data && data.text) || "" })
+      .then(function (res) { return res.post; });
+  };
+  GoogleDriveAdapter.prototype.deletePost = function (me, postId) {
+    return this._gatekeeper("deletePost", { postId: postId }).then(function () { return true; });
+  };
+  GoogleDriveAdapter.prototype.getFeed = function (me) {
+    return this._gatekeeper("feed", {}).then(function (res) { return res.posts || []; });
+  };
+  GoogleDriveAdapter.prototype.getWall = function (me, owner) {
+    return this._gatekeeper("wall", { email: owner }).then(function (res) {
+      return res.posts === undefined ? [] : res.posts;
+    });
+  };
+  GoogleDriveAdapter.prototype.getAllPosts = function () {
+    return this._gatekeeper("allPosts", {}).then(function (res) { return res.posts || []; });
+  };
+  GoogleDriveAdapter.prototype.toggleLike = function (me, postId) {
+    return this._gatekeeper("toggleLike", { postId: postId }).then(function (res) { return res.post; });
+  };
+  GoogleDriveAdapter.prototype.toggleReaction = function (me, postId, emoji) {
+    return this._gatekeeper("toggleReaction", { postId: postId, emoji: emoji })
+      .then(function (res) { return res.post; });
+  };
+  GoogleDriveAdapter.prototype.canComment = function (me, postId) {
+    return this._gatekeeper("canComment", { postId: postId }).then(function (res) { return !!res.can; });
+  };
+  GoogleDriveAdapter.prototype.addComment = function (me, postId, text, opts) {
+    opts = opts || {};
+    return this._gatekeeper("addComment", { postId: postId, text: text || "",
+      parentId: opts.parentId || null, photo: opts.photo || null })
+      .then(function (res) { return res.post; });
+  };
+  GoogleDriveAdapter.prototype.getConversations = function (me) {
+    return this._gatekeeper("conversations", {}).then(function (res) { return res.conversations || []; });
+  };
+  GoogleDriveAdapter.prototype.getMessages = function (me, other) {
+    return this._gatekeeper("messages", { "with": other }).then(function (res) { return res.messages || []; });
+  };
+  /* Mensajes de texto, con foto o con nota de voz (opts.photo /
+   * opts.audio como data URI): el portero guarda el adjunto como
+   * archivo en el espacio del emisor y lo incrusta al servir. */
+  GoogleDriveAdapter.prototype.sendMessage = function (me, to, text, opts) {
+    opts = opts || {};
+    return this._gatekeeper("sendMessage", { to: to, text: text || "",
+      photo: opts.photo || null, audio: opts.audio || null })
+      .then(function (res) { return res.message; });
+  };
+  GoogleDriveAdapter.prototype.updateProfile = function (me, data) {
+    data = data || {};
+    return this._gatekeeper("updateProfile", { name: data.name, phrase: data.phrase, photo: data.photo })
+      .then(function (res) { return res.member; });
+  };
+  GoogleDriveAdapter.prototype.updatePrivacy = function (me, privacy) {
+    return this._gatekeeper("updatePrivacy", { privacy: privacy || {} })
+      .then(function (res) { return res.member; });
+  };
+  GoogleDriveAdapter.prototype.getAlbums = function (me, owner) {
+    return this._gatekeeper("albums", { email: owner }).then(function (res) {
+      return res.albums === undefined ? null : res.albums;
+    });
+  };
+  GoogleDriveAdapter.prototype.createAlbum = function (me, name) {
+    return this._gatekeeper("createAlbum", { name: name }).then(function (res) { return res.album; });
+  };
+  GoogleDriveAdapter.prototype.addPhotoToAlbum = function (me, albumId, photo) {
+    return this._gatekeeper("addPhotoToAlbum", { albumId: albumId, photo: photo })
+      .then(function (res) { return res.count; });
+  };
+  GoogleDriveAdapter.prototype.setAlbumCover = function (me, albumId, index) {
+    return this._gatekeeper("setAlbumCover", { albumId: albumId, index: index })
+      .then(function () { return true; });
+  };
+  GoogleDriveAdapter.prototype.setAlbumPrivacy = function (me, albumId, value) {
+    return this._gatekeeper("setAlbumPrivacy", { albumId: albumId, value: value })
+      .then(function () { return true; });
+  };
+  GoogleDriveAdapter.prototype.setPhotoPrivacy = function (me, albumId, index, value) {
+    return this._gatekeeper("setPhotoPrivacy", { albumId: albumId, index: index, value: value })
+      .then(function () { return true; });
+  };
+  GoogleDriveAdapter.prototype.getStories = function (me) {
+    return this._gatekeeper("stories", {}).then(function (res) { return res.groups || []; });
+  };
+  GoogleDriveAdapter.prototype.addStory = function (me, photo) {
+    return this._gatekeeper("addStory", { photo: photo }).then(function (res) { return res.story; });
+  };
+  /* Avisos internos (Batería 2 §F): el portero los alimenta en cada
+   * evento; aquí se leen y se marcan como leídos. */
+  GoogleDriveAdapter.prototype.getNotifications = function (me) {
+    return this._gatekeeper("notifications", {}).then(function (res) {
+      return { notifications: res.notifications || [], unread: res.unread || 0 };
+    });
+  };
+  GoogleDriveAdapter.prototype.markNotificationsRead = function (me) {
+    return this._gatekeeper("markNotificationsRead", {}).then(function () { return true; });
+  };
+  GoogleDriveAdapter.prototype.adminGetMembers = function (me) {
+    return this._gatekeeper("adminMembers", {}).then(function (res) { return res.members || []; });
+  };
+  GoogleDriveAdapter.prototype.adminExpel = function (me, target) {
+    return this._gatekeeper("adminExpel", { email: target }).then(function () { return true; });
+  };
 
   /* ============================ fábrica ===============================
    * Con la configuración de Google presente (desde el 2026-11-29), la

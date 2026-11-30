@@ -216,6 +216,70 @@ try{document.documentElement.setAttribute("data-theme",localStorage.getItem("js_
   .link-btn{background:none;border:none;color:var(--accent);font-weight:700;font-size:14.5px;margin-top:16px;}
   .photos-grid button.priv{position:absolute;left:5px;top:5px;background:rgba(0,0,0,.65);color:#fff;
     border:none;font-size:10px;font-weight:700;padding:4px 7px;border-radius:999px;}
+
+  /* ===== v0.4: acabado visual moderno (requisito del dueño) =====
+   * Set de iconos SVG propio (en app.js), superficies con sombra
+   * suave, radios amplios, foco visible y micro-transiciones. El
+   * lenguaje: oscuro elegante, acento violeta eléctrico con
+   * degradado sutil a azul en los botones principales. */
+  :root{ --radius:16px; --shadow:0 8px 24px rgba(2,4,12,.35); --shadow-sm:0 3px 10px rgba(2,4,12,.25);
+         --ring:0 0 0 3px rgba(162,89,255,.28); }
+  html[data-theme="light"]{ --shadow:0 8px 24px rgba(31,27,71,.12); --shadow-sm:0 3px 10px rgba(31,27,71,.08);
+         --ring:0 0 0 3px rgba(139,61,255,.22); }
+  .ic-svg{width:20px;height:20px;flex:none;vertical-align:-4px;}
+  .card,.person{box-shadow:var(--shadow-sm);}
+  .card{border-radius:var(--radius);}
+  button{transition:transform .15s ease, background-color .2s ease, color .2s ease, border-color .2s ease, box-shadow .2s ease;}
+  button:active{transform:scale(.97);}
+  .btn{box-shadow:0 6px 18px rgba(120,72,255,.35);}
+  .btn.ghost,.btn.danger{box-shadow:none;}
+  input:focus,textarea:focus{outline:none;border-color:var(--accent);box-shadow:var(--ring);}
+  header.appbar img.mark{box-shadow:var(--shadow-sm);}
+  .icon-btn{position:relative;transition:background-color .2s ease,color .2s ease,transform .15s ease;}
+  .icon-btn .ic-svg{width:20px;height:20px;vertical-align:0;}
+  .bell-badge{position:absolute;top:-4px;right:-4px;min-width:19px;height:19px;border-radius:999px;
+    background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;font-size:10.5px;font-weight:800;
+    display:flex;align-items:center;justify-content:center;padding:0 5px;border:2px solid var(--bg);}
+  nav.tabbar button .ic{display:flex;align-items:center;justify-content:center;width:46px;height:30px;border-radius:999px;
+    transition:background-color .2s ease,color .2s ease;}
+  nav.tabbar button .ic .ic-svg{width:23px;height:23px;vertical-align:0;}
+  nav.tabbar button.active .ic{background:rgba(162,89,255,.16);color:var(--accent);}
+  html[data-theme="light"] nav.tabbar button.active .ic{background:rgba(139,61,255,.13);}
+  .chip .ic-svg{width:15.5px;height:15.5px;vertical-align:-3px;}
+  .chip.icon-chip{padding:6px 9px;}
+  .post-head .del .ic-svg,.post-head .edit-btn .ic-svg{width:18px;height:18px;vertical-align:0;}
+  .post-head img.av,.person img{box-shadow:0 0 0 2px var(--surface2);}
+  .post-loc .ic-svg{width:14.5px;height:14.5px;vertical-align:-3px;color:var(--accent);}
+  .back-btn{display:inline-flex;align-items:center;gap:2px;}
+  .back-btn .ic-svg{width:19px;height:19px;vertical-align:0;}
+  h2.sec .ic-svg{width:19px;height:19px;vertical-align:-3.5px;color:var(--accent);}
+  .tag-admin .ic-svg{width:12.5px;height:12.5px;vertical-align:-2px;}
+  .lock .lk .ic-svg{width:32px;height:32px;color:var(--accent);}
+  .chat-list-msg .ic-svg{width:14px;height:14px;vertical-align:-2.5px;color:var(--accent);}
+  .seg button.active{background:linear-gradient(135deg,var(--accent),var(--accent2));border-color:transparent;}
+  .profile-head img.big{box-shadow:0 10px 30px rgba(120,72,255,.35);}
+  /* avisos */
+  .person.notif{cursor:pointer;}
+  .person.notif .ntx{font-size:14px;line-height:1.4;}
+  .person.notif.unread{border-color:rgba(162,89,255,.55);}
+  .notif-ic{color:var(--accent);display:flex;}
+  .notif-ic .ic-svg{width:19px;height:19px;vertical-align:0;}
+  .unread-dot{width:9px;height:9px;border-radius:50%;background:var(--accent);flex:none;}
+  .unread-badge{min-width:21px;height:21px;border-radius:999px;background:linear-gradient(135deg,var(--accent),var(--accent2));
+    color:#fff;font-size:11.5px;font-weight:800;display:flex;align-items:center;justify-content:center;padding:0 6px;flex:none;}
+  /* chat con foto y voz */
+  .bubble img.msg-photo{max-width:216px;width:100%;border-radius:10px;margin-bottom:5px;}
+  .bubble audio.msg-audio{width:216px;max-width:100%;height:38px;display:block;margin-bottom:5px;}
+  .msg-seen{font-size:10px;color:var(--accent);text-align:right;margin:-5px 3px 9px;font-weight:700;}
+  .msg-seen .ic-svg{width:11px;height:11px;vertical-align:-1.5px;margin-left:-5px;}
+  .chat-bar{align-items:center;}
+  .chat-bar input{min-width:0;}
+  .chat-bar .btn{flex:none;display:inline-flex;align-items:center;gap:6px;white-space:nowrap;}
+  .chat-bar .btn .ic-svg{width:16px;height:16px;vertical-align:0;}
+  .chat-attach{flex:none;}
+  .photos-grid button.priv .ic-svg{width:12px;height:12px;vertical-align:-2px;}
+  /* registro */
+  #register-box{box-shadow:var(--shadow);}
 </style>
 </head>
 <body>
@@ -240,13 +304,15 @@ try{document.documentElement.setAttribute("data-theme",localStorage.getItem("js_
     <img class="mark" src="logo.png" alt="">
     <div class="ttl">Jared's Scrolling</div>
     <span id="app-demo-badge"></span>
-    <button class="icon-btn" id="btn-search" data-testid="search-open" aria-label="Search">🔍</button>
+    <button class="icon-btn" id="btn-bell" data-testid="bell-open" aria-label="Notifications"><svg class="ic-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.2 16.8v-6A5.8 5.8 0 0 1 12 5a5.8 5.8 0 0 1 5.8 5.8v6l1.5 3.2H4.7z"/><path d="M10.2 20a1.9 1.9 0 0 0 3.6 0"/></svg><span id="bell-badge" class="bell-badge" style="display:none"></span></button>
+    <button class="icon-btn" id="btn-search" data-testid="search-open" aria-label="Search"><svg class="ic-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg></button>
   </header>
   <main id="content"></main>
   <nav class="tabbar" id="tabbar"></nav>
 </section>
 
 <input type="file" id="filePicker" accept="image/*" style="display:none">
+<input type="file" id="audioPicker" accept="audio/*" style="display:none">
 <div id="story-viewer"></div>
 <div id="toast"></div>
 <div id="modal-veil"><div id="modal-box"><p id="modal-text"></p>

@@ -156,7 +156,21 @@
       storyReplyPh: "Responder a la historia…",
       messageSent: "Mensaje enviado",
       changesSaved: "Cambios guardados",
-      albumLimit: "Máximo 20 álbumes por persona"
+      albumLimit: "Máximo 20 álbumes por persona",
+      notifications: "Avisos",
+      noNotifications: "No tienes avisos todavía.",
+      notifRequest: "{name} te envió una solicitud de amistad",
+      notifAccepted: "{name} aceptó tu solicitud de amistad",
+      notifComment: "{name} comentó tu publicación",
+      notifLike: "A {name} le gustó tu publicación",
+      notifReaction: "{name} reaccionó a tu publicación",
+      notifMessage: "{name} te envió un mensaje",
+      notifPost: "{name} publicó algo nuevo",
+      photoMsg: "Foto",
+      voiceMsg: "Nota de voz",
+      sendPhoto: "Enviar foto",
+      attachVoice: "Adjuntar una nota de voz",
+      voiceNote: "Nota de voz"
     },
     en: {
       appTagline: "The small network for close friends",
@@ -311,7 +325,21 @@
       storyReplyPh: "Reply to the story…",
       messageSent: "Message sent",
       changesSaved: "Changes saved",
-      albumLimit: "Maximum 20 albums per person"
+      albumLimit: "Maximum 20 albums per person",
+      notifications: "Notifications",
+      noNotifications: "No notifications yet.",
+      notifRequest: "{name} sent you a friend request",
+      notifAccepted: "{name} accepted your friend request",
+      notifComment: "{name} commented on your post",
+      notifLike: "{name} liked your post",
+      notifReaction: "{name} reacted to your post",
+      notifMessage: "{name} sent you a message",
+      notifPost: "{name} posted something new",
+      photoMsg: "Photo",
+      voiceMsg: "Voice note",
+      sendPhoto: "Send photo",
+      attachVoice: "Attach a voice note",
+      voiceNote: "Voice note"
     }
   };
 
