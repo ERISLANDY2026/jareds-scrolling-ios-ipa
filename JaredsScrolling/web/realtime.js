@@ -1,0 +1,351 @@
+/* Jared's Scrolling — capa de TIEMPO REAL (v0.5).
+ *
+ * El problema que cura: hasta la v0.4 TODO pasaba por el portero
+ * (Apps Script), que serializa con LockService y lee/escribe archivos
+ * de Drive en cada acción: al enviar o recibir mensajes y avisos la
+ * app se trababa, y al liberarse la cola salía todo de golpe.
+ *
+ * Desde la v0.5, los datos «vivos» (mensajes, avisos internos,
+ * presencia y documentos del feed) viven en Firebase Firestore con
+ * listeners en tiempo real: llegan al instante con la app abierta y
+ * la interfaz nunca espera a un envío para pintarse (la bandeja de
+ * salida vive en drive.js). Drive y el portero se quedan con lo que
+ * es suyo: registro de miembros (members.json manda), originales de
+ * fotos, acciones de admin y correo externo (MailApp).
+ *
+ * Autenticación: Firebase Auth con la credencial de Google (idToken)
+ * que el inicio de sesión nativo ya obtiene, para que las reglas de
+ * Firestore (firestore.rules, en el proyecto) puedan exigir identidad
+ * por correo: solo miembros registrados, mensajes solo entre
+ * participantes de la conversación — ni el admin lee chats ajenos.
+ *
+ * Configuración: se resuelve en tiempo de ejecución desde
+ * docs/firebase.json en GitHub Pages (mismo patrón que
+ * gatekeeper.json: caché de 6 h, el vacío NO se cachea, respaldo en
+ * config.js). Así el proyecto Firebase se activa SIN nueva versión.
+ * Sin config resuelta, connect() devuelve null y la app degrada al
+ * comportamiento de la v0.4 por el portero.
+ *
+ * Transporte: interfaz propia (ver «contrato de transporte» abajo).
+ * En producción se carga el SDK compat de Firebase desde gstatic;
+ * en la suite de pruebas se inyecta un doble local
+ * (window.__JSRealtimeMakeTransport) que implementa el mismo
+ * contrato y las mismas reglas sobre localStorage.
+ *
+ * Contrato de transporte (ambas implementaciones):
+ *   connect({email, idToken}) -> Promise<transport>
+ *   close()
+ *   convId(a, b)                       id estable de la conversación
+ *   onMessages(convId, cb) -> unsub    cb(msgs ordenados por ts)
+ *   sendMessage(convId, msg) -> Promise  (msg trae participants[])
+ *   markSeen(convId, email) -> Promise
+ *   onConversations(email, cb) -> unsub  cb([{with,last,unread}])
+ *   onNotifications(email, cb) -> unsub  cb({items, unread})
+ *   addNotification(email, item) -> Promise
+ *   markNotificationsRead(email) -> Promise
+ *   onPosts(spec, cb) -> unsub   spec {authors:[..]}|{author}|{all:1}
+ *   putPost(doc) -> Promise
+ *   mutatePost(id, fn) -> Promise<doc>   fn(doc, myEmail) -> doc|null
+ *   setPresence(email, ts) / deletePresence(email) -> Promise
+ *   onPresence(cb) -> unsub            cb({email: ts})
+ *   putMember(doc) / deleteMemberDeep(email) -> Promise
+ */
+(function () {
+  "use strict";
+
+  var LS_CFG = "js_firebase_config";
+  var SDK_VER = "10.12.2";
+  var SDK_BASE = "https://www.gstatic.com/firebasejs/" + SDK_VER + "/";
+
+  /* ---------------- resolución de la configuración ----------------
+   * (1) la fijada en config.js (FIREBASE_CONFIG, hoy null);
+   * (2) la cacheada de una resolución remota anterior (TTL 6 h, solo
+   * valores no vacíos); (3) el JSON público de FIREBASE_CONFIG_URL.
+   * El vacío NO se cachea: en cuanto el JSON exista, la siguiente
+   * apertura activa el tiempo real sin reinstalar. */
+  function resolveConfig() {
+    var bundled = (window.JS_CONFIG && window.JS_CONFIG.FIREBASE_CONFIG) || null;
+    if (bundled && bundled.apiKey) return Promise.resolve(bundled);
+    try {
+      var c = JSON.parse(localStorage.getItem(LS_CFG) || "null");
+      if (c && c.config && c.config.apiKey && (Date.now() - c.ts) < 6 * 3600e3) {
+        return Promise.resolve(c.config);
+      }
+    } catch (e) {}
+    var url = (window.JS_CONFIG && window.JS_CONFIG.FIREBASE_CONFIG_URL) || "";
+    if (!url) return Promise.resolve(null);
+    var ctrl = ("AbortController" in window) ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 6000) : null;
+    return fetch(url, { cache: "no-store", signal: ctrl ? ctrl.signal : undefined })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) {
+        if (timer) clearTimeout(timer);
+        var cfg = (j && j.firebaseConfig && j.firebaseConfig.apiKey) ? j.firebaseConfig : null;
+        if (cfg) {
+          try { localStorage.setItem(LS_CFG, JSON.stringify({ config: cfg, ts: Date.now() })); } catch (e) {}
+        }
+        return cfg;
+      })
+      .catch(function () { if (timer) clearTimeout(timer); return null; });
+  }
+
+  /* ---------------- carga del SDK de Firebase ---------------- */
+  var sdkPromise = null;
+  function loadSdk() {
+    if (window.firebase && window.firebase.firestore) return Promise.resolve(window.firebase);
+    if (sdkPromise) return sdkPromise;
+    sdkPromise = new Promise(function (resolve, reject) {
+      var files = ["firebase-app-compat.js", "firebase-auth-compat.js", "firebase-firestore-compat.js"];
+      var chain = Promise.resolve();
+      files.forEach(function (f) {
+        chain = chain.then(function () {
+          return new Promise(function (res, rej) {
+            var s = document.createElement("script");
+            s.src = SDK_BASE + f;
+            s.onload = res;
+            s.onerror = function () { rej(new Error("FIREBASE_SDK_LOAD_FAILED")); };
+            document.head.appendChild(s);
+          });
+        });
+      });
+      chain.then(function () {
+        if (window.firebase && window.firebase.firestore) resolve(window.firebase);
+        else reject(new Error("FIREBASE_SDK_MISSING"));
+      }, reject);
+    });
+    sdkPromise.catch(function () { sdkPromise = null; });
+    return sdkPromise;
+  }
+
+  function convId(a, b) {
+    return [String(a || "").toLowerCase(), String(b || "").toLowerCase()].sort().join("__");
+  }
+
+  /* ================= transporte Firestore (producción) ================= */
+  function FirestoreTransport(fb, cfg) {
+    this.kind = "firestore";
+    this.email = null;
+    this._unsubs = [];
+    if (!fb.apps || !fb.apps.length) fb.initializeApp(cfg);
+    this.db = fb.firestore();
+    this.auth = fb.auth();
+    this.fb = fb;
+  }
+  FirestoreTransport.prototype.connect = function (identity) {
+    var self = this;
+    this.email = String(identity.email || "").toLowerCase();
+    if (!identity.idToken) return Promise.reject(new Error("FIREBASE_NO_IDTOKEN"));
+    var cred = this.fb.auth.GoogleAuthProvider.credential(identity.idToken);
+    return this.auth.signInWithCredential(cred).then(function () { return self; });
+  };
+  FirestoreTransport.prototype.close = function () {
+    this._unsubs.forEach(function (u) { try { u(); } catch (e) {} });
+    this._unsubs = [];
+    try { this.auth.signOut(); } catch (e) {}
+  };
+  FirestoreTransport.prototype._track = function (unsub) { this._unsubs.push(unsub); return unsub; };
+  FirestoreTransport.prototype._convRef = function (id) {
+    return this.db.collection("conversations").doc(id);
+  };
+  FirestoreTransport.prototype.onMessages = function (id, cb) {
+    var self = this;
+    var parts = id.split("__");
+    if (parts.indexOf(this.email) < 0) throw new Error("PERMISSION_DENIED");
+    var un = this._convRef(id).collection("messages").orderBy("ts")
+      .onSnapshot(function (snap) {
+        var out = [];
+        snap.forEach(function (d) { out.push(d.data()); });
+        cb(out);
+      }, function () {});
+    return this._track(un);
+  };
+  FirestoreTransport.prototype.sendMessage = function (id, msg) {
+    var self = this;
+    var convRef = this._convRef(id);
+    var msgRef = convRef.collection("messages").doc(msg.id);
+    return this.db.runTransaction(function (tx) {
+      return tx.get(convRef).then(function (snap) {
+        var unread = (snap.exists && snap.data().unread) || {};
+        unread[msg.to] = (unread[msg.to] || 0) + 1;
+        tx.set(msgRef, msg);
+        tx.set(convRef, {
+          participants: msg.participants, lastText: msg.text || "",
+          lastPhoto: !!msg.photo, lastAudio: !!msg.audio,
+          lastTs: msg.ts, lastFrom: msg.from, unread: unread
+        }, { merge: true });
+      });
+    }).then(function () { return msg; });
+  };
+  FirestoreTransport.prototype.markSeen = function (id, email) {
+    var self = this;
+    var convRef = this._convRef(id);
+    return convRef.collection("messages").where("to", "==", email).where("seen", "==", false).get()
+      .then(function (snap) {
+        var batch = self.db.batch();
+        snap.forEach(function (d) { batch.update(d.ref, { seen: true }); });
+        var unread = {};
+        unread[email] = 0;
+        batch.set(convRef, { unread: unread }, { merge: true });
+        return batch.commit();
+      });
+  };
+  FirestoreTransport.prototype.onConversations = function (email, cb) {
+    var self = this;
+    if (email !== this.email) throw new Error("PERMISSION_DENIED");
+    var un = this.db.collection("conversations")
+      .where("participants", "array-contains", email)
+      .onSnapshot(function (snap) {
+        var out = [];
+        snap.forEach(function (d) {
+          var v = d.data();
+          var other = (v.participants || []).filter(function (e) { return e !== email; })[0];
+          if (!other) return;
+          out.push({ "with": other,
+                     last: { from: v.lastFrom, to: other === v.lastFrom ? email : other,
+                             text: v.lastText || "", photo: v.lastPhoto ? "1" : null,
+                             audio: v.lastAudio ? "1" : null, ts: v.lastTs || 0 },
+                     unread: (v.unread && v.unread[email]) || 0 });
+        });
+        out.sort(function (a, b) { return b.last.ts - a.last.ts; });
+        cb(out);
+      }, function () {});
+    return this._track(un);
+  };
+  FirestoreTransport.prototype.onNotifications = function (email, cb) {
+    if (email !== this.email) throw new Error("PERMISSION_DENIED");
+    var un = this.db.collection("notifications").doc(email)
+      .onSnapshot(function (snap) {
+        var v = snap.exists ? snap.data() : { items: [], unread: 0 };
+        cb({ items: v.items || [], unread: v.unread || 0 });
+      }, function () {});
+    return this._track(un);
+  };
+  FirestoreTransport.prototype.addNotification = function (email, item) {
+    var ref = this.db.collection("notifications").doc(email);
+    return this.db.runTransaction(function (tx) {
+      return tx.get(ref).then(function (snap) {
+        var v = snap.exists ? snap.data() : { items: [], unread: 0 };
+        var items = (v.items || []).concat([item]);
+        if (items.length > 100) items = items.slice(items.length - 100);
+        tx.set(ref, { items: items, unread: (v.unread || 0) + 1 });
+      });
+    });
+  };
+  FirestoreTransport.prototype.markNotificationsRead = function (email) {
+    if (email !== this.email) return Promise.reject(new Error("PERMISSION_DENIED"));
+    var ref = this.db.collection("notifications").doc(email);
+    return this.db.runTransaction(function (tx) {
+      return tx.get(ref).then(function (snap) {
+        if (!snap.exists) return;
+        var items = (snap.data().items || []).map(function (n) {
+          var c = {}; Object.keys(n).forEach(function (k) { c[k] = n[k]; }); c.read = true; return c;
+        });
+        tx.set(ref, { items: items, unread: 0 });
+      });
+    });
+  };
+  FirestoreTransport.prototype.onPosts = function (spec, cb) {
+    var q = this.db.collection("posts");
+    if (spec.all) { /* colección entera (panel del admin) */ }
+    else if (spec.author) q = q.where("author", "==", spec.author);
+    else if (spec.authors && spec.authors.length) q = q.where("author", "in", spec.authors.slice(0, 30));
+    else { cb([]); return function () {}; }
+    var un = q.onSnapshot(function (snap) {
+      var out = [];
+      snap.forEach(function (d) { out.push(d.data()); });
+      cb(out);
+    }, function () {});
+    return this._track(un);
+  };
+  FirestoreTransport.prototype.putPost = function (doc) {
+    return this.db.collection("posts").doc(doc.id).set(doc).then(function () { return doc; });
+  };
+  FirestoreTransport.prototype.mutatePost = function (id, fn) {
+    var ref = this.db.collection("posts").doc(id);
+    var email = this.email;
+    return this.db.runTransaction(function (tx) {
+      return tx.get(ref).then(function (snap) {
+        if (!snap.exists) throw new Error("POST_NOT_FOUND");
+        var next = fn(snap.data(), email);
+        if (!next) throw new Error("MUTATION_ABORTED");
+        tx.set(ref, next);
+        return next;
+      });
+    });
+  };
+  FirestoreTransport.prototype.setPresence = function (email, ts) {
+    if (email !== this.email) return Promise.reject(new Error("PERMISSION_DENIED"));
+    return this.db.collection("presence").doc(email).set({ ts: ts });
+  };
+  FirestoreTransport.prototype.deletePresence = function (email) {
+    if (email !== this.email) return Promise.reject(new Error("PERMISSION_DENIED"));
+    return this.db.collection("presence").doc(email).delete();
+  };
+  FirestoreTransport.prototype.onPresence = function (cb) {
+    var un = this.db.collection("presence").onSnapshot(function (snap) {
+      var map = {};
+      snap.forEach(function (d) { map[d.id] = (d.data() || {}).ts || 0; });
+      cb(map);
+    }, function () {});
+    return this._track(un);
+  };
+  FirestoreTransport.prototype.putMember = function (doc) {
+    if (doc.email !== this.email) return Promise.reject(new Error("PERMISSION_DENIED"));
+    return this.db.collection("members").doc(doc.email).set(doc);
+  };
+  FirestoreTransport.prototype.deleteMemberDeep = function (email) {
+    var self = this;
+    if (this.email !== (window.JS_CONFIG && window.JS_CONFIG.ADMIN_EMAIL)) {
+      return Promise.reject(new Error("NOT_ADMIN"));
+    }
+    var batch = this.db.batch();
+    batch.delete(this.db.collection("members").doc(email));
+    batch.delete(this.db.collection("presence").doc(email));
+    batch.delete(this.db.collection("notifications").doc(email));
+    return this.db.collection("posts").where("author", "==", email).get().then(function (snap) {
+      snap.forEach(function (d) { batch.delete(d.ref); });
+      return batch.commit();
+    });
+  };
+
+  /* ============================ sesión ============================ */
+  var session = null;
+  /* connect({email, idToken}) -> Promise<sesión|null>.
+   * Sesión: {email, kind, transport}. Null = sin tiempo real
+   * (sin config, sin token o SDK/Auth falló): la app degrada a la
+   * vía del portero, como en la v0.4. Con el doble inyectado por la
+   * suite (window.__JSRealtimeMakeTransport) se usa ese transporte
+   * con la config resuelta (la de prueba), sin cargar el SDK. */
+  function connect(identity) {
+    if (session && session.email === identity.email) return Promise.resolve(session);
+    return resolveConfig().then(function (cfg) {
+      if (!cfg) return null;
+      var make = window.__JSRealtimeMakeTransport;
+      var build = make
+        ? Promise.resolve(make(cfg))
+        : loadSdk().then(function (fb) { return new FirestoreTransport(fb, cfg); });
+      return build.then(function (transport) {
+        return transport.connect(identity).then(function () {
+          session = { email: identity.email, kind: transport.kind || "firestore", transport: transport };
+          return session;
+        });
+      });
+    }).catch(function () { return null; });
+  }
+  function close() {
+    if (session) { try { session.transport.close(); } catch (e) {} session = null; }
+  }
+  function current() { return session; }
+  /* Gancho para la suite: el transporte activo (o null). */
+  function debugTransport() { return session ? session.transport : null; }
+
+  window.JSRealtime = {
+    resolveConfig: resolveConfig,
+    connect: connect,
+    close: close,
+    current: current,
+    convId: convId,
+    debugTransport: debugTransport,
+    _FirestoreTransport: FirestoreTransport
+  };
+})();

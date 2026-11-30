@@ -51,6 +51,15 @@ window.JS_CONFIG = {
    * (que sirve al dueño de la carpeta). */
   GATEKEEPER_URL: "",
   GATEKEEPER_CONFIG_URL: "https://erislandy2026.github.io/jareds-scrolling-ios-ipa/gatekeeper.json",
+  /* Tiempo real (v0.5): la configuración del proyecto Firebase se
+   * resuelve en tiempo de ejecución desde FIREBASE_CONFIG_URL — un
+   * JSON público en GitHub Pages (docs/firebase.json), cacheado 6 h,
+   * mismo patrón que el portero — así se activa SIN nueva versión.
+   * FIREBASE_CONFIG es el respaldo empaquetado (null = ninguno). La
+   * apiKey de una app web de Firebase es un identificador público del
+   * cliente: la seguridad la ponen las reglas de Firestore. */
+  FIREBASE_CONFIG: null,
+  FIREBASE_CONFIG_URL: "https://erislandy2026.github.io/jareds-scrolling-ios-ipa/firebase.json",
   ADMIN_EMAIL: "jacoberis@gmail.com",
   NETWORK_NAME: "Jared's Scrolling"
 };

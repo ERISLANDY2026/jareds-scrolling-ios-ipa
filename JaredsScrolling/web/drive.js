@@ -110,7 +110,7 @@
                     * friendsList:  'friends' | 'network' | 'onlyme'
                     * requests:     'all' | 'none' (pausar solicitudes)
                     * emailVis:     'nobody' | 'friends' | 'network' */
-                   privacy: { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "friends" } };
+                   privacy: { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "friends", presenceVis: "friends" } };
     }
     member("jacoberis@gmail.com", "Erislandy", "Guerra", "erislandy", "1988-03-14", "Papá de Jared. Aquí mando yo 😄", "E", 262, 60);
     member("jared@demo.local", "Jared", "Guerra", "jared", "2017-06-22", "Me encanta el béisbol ⚾", "J", 205, 58);
@@ -246,7 +246,7 @@
     return { email: m.email, name: m.name, lastName: m.lastName || "", username: m.username || "",
              phrase: m.phrase, photo: m.photo, since: m.since,
              expelled: !!m.expelled,
-             privacy: JSON.parse(JSON.stringify(m.privacy || { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "friends" })) };
+             privacy: JSON.parse(JSON.stringify(m.privacy || { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "friends", presenceVis: "friends" })) };
   };
   /* ¿Puede `me` ver la sección `section` del perfil de `owner`?
    * El dueño y el admin siempre; un amigo ve lo puesto en 'friends' o
@@ -323,7 +323,7 @@
     var m = { email: email, name: first + " " + last, lastName: last, username: username,
               birthdate: data.birthdate, phrase: "", photo: data.photo,
               since: Date.now(), expelled: false,
-              privacy: { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "friends" } };
+              privacy: { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "friends", presenceVis: "friends" } };
     this.state.members[email] = m;
     this.state.albums[email] = [];
     this._save();
@@ -697,7 +697,7 @@
     if (!m) return Promise.reject(new Error("MEMBER_NOT_FOUND"));
     var valid = { posts: ["friends", "network"], albums: ["friends", "network"],
                   friendsList: ["friends", "network", "onlyme"], requests: ["all", "none"],
-                  emailVis: ["nobody", "friends", "network"] };
+                  emailVis: ["nobody", "friends", "network"], presenceVis: ["friends", "network", "nobody"] };
     Object.keys(valid).forEach(function (k) {
       if (privacy && valid[k].indexOf(privacy[k]) >= 0) m.privacy[k] = privacy[k];
     });
@@ -736,6 +736,24 @@
     this._save();
     return Promise.resolve(true);
   };
+
+  /* v0.5 — paridad de interfaz con el adaptador real: en el DEMO no
+   * hay tiempo real (todo es local e instantáneo de por sí), no hay
+   * presencia ni bandeja de salida, la foto «original» es la que ya
+   * trae el post y la grabación de voz no existe (la app cae al
+   * selector de archivos, como en la v0.4). */
+  MockDrive.prototype.startRealtime = function () { return Promise.resolve(false); };
+  MockDrive.prototype.realtimeActive = function () { return false; };
+  MockDrive.prototype.getPendingMessages = function () { return []; };
+  MockDrive.prototype.getMessagesLive = function (me, other) { return this.getMessages(me, other); };
+  MockDrive.prototype.touchPresence = function () { return Promise.resolve(false); };
+  MockDrive.prototype.getPresence = function () { return {}; };
+  MockDrive.prototype.getOriginalPhoto = function (post, idx) {
+    return Promise.resolve((post.photos || [])[idx] || null);
+  };
+  MockDrive.prototype.voiceRecordStart = function () { return Promise.reject(new Error("VOICE_UNAVAILABLE")); };
+  MockDrive.prototype.voiceRecordStop = function () { return Promise.reject(new Error("VOICE_UNAVAILABLE")); };
+  MockDrive.prototype.voiceRecordCancel = function () { return Promise.resolve(true); };
 
   /* ====================== GoogleDriveAdapter ==========================
    * Código real contra la Drive API v3 (https://www.googleapis.com/drive/v3).
@@ -780,15 +798,47 @@
     this.gatekeeperConfigUrl = config.GATEKEEPER_CONFIG_URL || null;
     this._gkUrl = "";
     this._gkUrlPromise = null;
+    /* v0.5 — tiempo real (Firestore vía realtime.js): sesión, cachés
+     * alimentadas por listeners y bandeja de salida. Todo arranca en
+     * null/vacío: sin sesión de tiempo real, cada método degrada a la
+     * vía del portero de la v0.4. */
+    this._rt = null;              // sesión JSRealtime {email, kind, transport}
+    this._rtStarting = null;      // promesa de arranque en curso
+    this._me = null;              // mi correo (al arrancar el tiempo real)
+    this._msgCache = {};          // convId -> [mensajes]
+    this._msgListeners = {};      // convId -> unsub
+    this._openConv = null;        // convId del chat abierto (para «visto»)
+    this._convCache = null;       // [{with,last,unread}] de Firestore
+    this._notifCache = null;      // {items, unread} de Firestore
+    this._feedCache = null;       // posts de Firestore (autores del feed)
+    this._feedAuthorsKey = "";    // firma del conjunto de autores oído
+    this._wallCache = {};         // email -> posts de Firestore
+    this._wallListeners = {};     // email -> unsub
+    this._allPostsCache = null;   // posts de Firestore (admin)
+    this._presenceCache = {};     // email -> ts
+    this._memberCache = {};       // email -> miembro público conocido
+    this._friendsCache = null;    // [emails] de mis amigos (o null)
+    this._outboxTimer = null;
+    this._flushing = false;
+    this.onRealtimeEvent = null;  // la app pone aquí su manejador
   }
   /* Token de acceso vigente: el guardado si no caduca; si caducó, se le
    * pide otro a la carcasa (que lo renueva con el refresh token del
    * Keychain). Sin token posible → GOOGLE_AUTH_PENDING. */
   GoogleDriveAdapter.prototype._token = function () {
+    return this._tokenBundle().then(function (b) { return b.accessToken; });
+  };
+  /* Paquete de tokens vigente: el de acceso (para Drive y el portero)
+   * y el de identidad (idToken, para Firebase Auth — v0.5). La
+   * carcasa entrega ambos en el inicio de sesión y en cada
+   * renovación (la respuesta del endpoint de tokens de Google trae
+   * id_token también al refrescar); se guardan juntos y se renuevan
+   * juntos cuando el de acceso está por caducar. */
+  GoogleDriveAdapter.prototype._tokenBundle = function () {
     var auth = null;
     try { auth = JSON.parse(localStorage.getItem(LS_G_AUTH) || "null"); } catch (e) {}
     if (auth && auth.accessToken && auth.expiresAt > Date.now() + 60e3) {
-      return Promise.resolve(auth.accessToken);
+      return Promise.resolve({ accessToken: auth.accessToken, idToken: auth.idToken || null });
     }
     if (window.__NativeBridge.available()) {
       return window.__NativeBridge.call("googleAccessToken").then(function (res) {
@@ -796,10 +846,11 @@
         try {
           localStorage.setItem(LS_G_AUTH, JSON.stringify({
             accessToken: res.accessToken,
+            idToken: res.idToken || (auth && auth.idToken) || null,
             expiresAt: res.expiresAt || (Date.now() + 3600e3)
           }));
         } catch (e) {}
-        return res.accessToken;
+        return { accessToken: res.accessToken, idToken: res.idToken || (auth && auth.idToken) || null };
       });
     }
     return Promise.reject(new Error("GOOGLE_AUTH_PENDING"));
@@ -811,6 +862,7 @@
       if (res.accessToken) {
         localStorage.setItem(LS_G_AUTH, JSON.stringify({
           accessToken: res.accessToken,
+          idToken: res.idToken || null,
           expiresAt: res.expiresAt || (Date.now() + 3600e3)
         }));
       }
@@ -967,6 +1019,7 @@
   GoogleDriveAdapter.prototype.demoIdentities = function () { return Promise.resolve([]); };
   GoogleDriveAdapter.prototype.signInDemo = function () { return Promise.reject(new Error("GOOGLE_AUTH_PENDING")); };
   GoogleDriveAdapter.prototype.signOut = function () {
+    this._stopRealtime();
     try {
       localStorage.removeItem(LS_G_EMAIL);
       localStorage.removeItem(LS_G_PROFILE);
@@ -1007,6 +1060,9 @@
       return self._gatekeeper("lookup", { email: email }).then(function (res) {
         return res.member ? JSON.parse(JSON.stringify(res.member)) : null;
       }).catch(function () { return self._getMemberDirect(email); });
+    }).then(function (m) {
+      if (m) self._memberCache[m.email] = m;
+      return m;
     });
   };
   GoogleDriveAdapter.prototype._getMemberDirect = function (email) {
@@ -1092,10 +1148,25 @@
    * (soft()): la red se enciende en cuanto el portero v2 está
    * desplegado, sin otra versión de la app. */
   GoogleDriveAdapter.prototype.getDirectory = function (me) {
-    return this._gatekeeper("directory", {}).then(function (res) { return res.members || []; });
+    var self = this;
+    return this._gatekeeper("directory", {}).then(function (res) {
+      var list = res.members || [];
+      list.forEach(function (m) { self._memberCache[m.email] = m; });
+      return list;
+    });
   };
   GoogleDriveAdapter.prototype.getFriends = function (me) {
-    return this._gatekeeper("friends", {}).then(function (res) { return res.friends || []; });
+    var self = this;
+    return this._gatekeeper("friends", {}).then(function (res) {
+      var list = res.friends || [];
+      list.forEach(function (m) { self._memberCache[m.email] = m; });
+      self._friendsCache = list.map(function (m) { return m.email; });
+      /* Con el conjunto de amigos conocido, el listener del feed se
+       * (re)registra con los autores correctos y mi proyección de
+       * miembro (con amigos) se espeja en Firestore. */
+      if (self._rt) { self._ensureFeedListener(); self._mirrorMember(); }
+      return list;
+    });
   };
   GoogleDriveAdapter.prototype.getProfileFriends = function (me, owner) {
     return this._gatekeeper("profileFriends", { email: owner }).then(function (res) {
@@ -1103,79 +1174,297 @@
     });
   };
   GoogleDriveAdapter.prototype.sendRequest = function (from, to) {
-    return this._gatekeeper("sendRequest", { to: to }).then(function () { return true; });
+    var self = this;
+    return this._gatekeeper("sendRequest", { to: to }).then(function () {
+      /* Espejo del aviso en Firestore (el portero también lo escribe
+       * en su notifications.json, que es la vía de la v0.4). */
+      self._rtNotify(to, { type: "request", from: from });
+      return true;
+    });
   };
   GoogleDriveAdapter.prototype.getIncomingRequests = function (me) {
     return this._gatekeeper("incomingRequests", {}).then(function (res) { return res.requests || []; });
   };
   GoogleDriveAdapter.prototype.respondRequest = function (me, requestId, accept) {
-    return this._gatekeeper("respondRequest", { requestId: requestId, accept: !!accept })
-      .then(function () { return true; });
+    var self = this;
+    /* Primero se localiza al solicitante (para el aviso espejo de la
+     * aceptación); luego responde el portero, que es quien manda. */
+    return this._gatekeeper("incomingRequests", {}).then(function (res) {
+      var req = (res.requests || []).filter(function (r) { return r.id === requestId; })[0];
+      return self._gatekeeper("respondRequest", { requestId: requestId, accept: !!accept })
+        .then(function () {
+          if (accept && req) {
+            self._rtNotify(req.from, { type: "request_accepted", from: me });
+            self._friendsCache = null;
+            self.getFriends(me).catch(function () {});
+          }
+          return true;
+        });
+    });
   };
+  /* v0.5: publicar sigue pasando por el portero (los ORIGINALES
+   * quedan en Drive, en el espacio del autor) y, con tiempo real
+   * activo, el documento del post se espeja en Firestore SOLO con
+   * miniaturas (~400 px generadas en el cliente): el feed se pinta
+   * con ellas y la foto original solo se trae al abrirla
+   * (getOriginalPhoto → acción postPhoto del portero). */
   GoogleDriveAdapter.prototype.createPost = function (me, data) {
     data = data || {};
+    var self = this;
     return this._gatekeeper("createPost", { post: {
       text: data.text || "", location: data.location || "",
       photos: (data.photos || []).filter(Boolean)
-    } }).then(function (res) { return res.post; });
+    } }).then(function (res) {
+      var post = res.post;
+      if (self._rt && post) {
+        var photos = post.photos || [];
+        Promise.all(photos.map(function (src) { return self._makeThumb(src); }))
+          .then(function (thumbs) {
+            return self._rt.transport.putPost({
+              id: post.id, author: me, text: post.text || "",
+              location: post.location || null, ts: post.ts,
+              thumbs: thumbs, photoCount: photos.length,
+              likes: [], reactions: {}, comments: [],
+              edited: false, deleted: false
+            });
+          }).then(function () {
+            (self._friendsCache || []).forEach(function (f) {
+              self._rtNotify(f, { type: "friend_post", from: me, postId: post.id });
+            });
+          }).catch(function () {});
+      }
+      return post;
+    });
   };
   GoogleDriveAdapter.prototype.editPost = function (me, postId, data) {
+    var self = this;
     return this._gatekeeper("editPost", { postId: postId, text: (data && data.text) || "" })
-      .then(function (res) { return res.post; });
+      .then(function (res) {
+        if (self._rt && self._fsPost(postId)) {
+          self._rt.transport.mutatePost(postId, function (doc) {
+            doc.text = res.post.text; doc.edited = true; return doc;
+          }).catch(function () {});
+        }
+        return res.post;
+      });
   };
   GoogleDriveAdapter.prototype.deletePost = function (me, postId) {
-    return this._gatekeeper("deletePost", { postId: postId }).then(function () { return true; });
+    var self = this;
+    return this._gatekeeper("deletePost", { postId: postId }).then(function () {
+      if (self._rt && self._fsPost(postId)) {
+        self._rt.transport.mutatePost(postId, function (doc) {
+          doc.deleted = true; return doc;
+        }).catch(function () {});
+      }
+      return true;
+    });
   };
+  /* Feed fusionado: lo del portero (histórico y originales) + lo de
+   * Firestore (tiempo real), sin duplicar por id. Con tiempo real
+   * activo, los posts de Firestore mandan (son la copia viva). */
   GoogleDriveAdapter.prototype.getFeed = function (me) {
-    return this._gatekeeper("feed", {}).then(function (res) { return res.posts || []; });
+    var self = this;
+    var gk = this._gatekeeper("feed", {}).then(function (res) { return res.posts || []; },
+                                               function () { return []; });
+    if (!this._rt) return gk;
+    this._ensureFeedListener();
+    return gk.then(function (gkPosts) {
+      return self._mergePosts(gkPosts, self._feedCache || []);
+    });
   };
   GoogleDriveAdapter.prototype.getWall = function (me, owner) {
+    var self = this;
     return this._gatekeeper("wall", { email: owner }).then(function (res) {
-      return res.posts === undefined ? [] : res.posts;
+      var gkPosts = res.posts === undefined ? [] : res.posts;
+      if (gkPosts === null) return null;   /* candado por privacidad: manda el portero */
+      if (!self._rt) return gkPosts;
+      self._ensureWallListener(owner);
+      return self._mergePosts(gkPosts, self._wallCache[owner] || []);
     });
   };
   GoogleDriveAdapter.prototype.getAllPosts = function () {
-    return this._gatekeeper("allPosts", {}).then(function (res) { return res.posts || []; });
+    var self = this;
+    var gk = this._gatekeeper("allPosts", {}).then(function (res) { return res.posts || []; },
+                                                function () { return []; });
+    if (!this._rt) return gk;
+    this._ensureAllPostsListener();
+    return gk.then(function (gkPosts) {
+      return self._mergePosts(gkPosts, self._allPostsCache || []);
+    });
   };
+  /* Interacciones: si el post vive en Firestore, la mutación va por
+   * el transporte (instantánea para todos los que lo ven); si es un
+   * post heredado de la v0.4 (solo existe en Drive), va por el
+   * portero, como hasta ahora. */
   GoogleDriveAdapter.prototype.toggleLike = function (me, postId) {
+    var self = this;
+    if (this._rt && this._fsPost(postId)) {
+      return this._rt.transport.mutatePost(postId, function (doc) {
+        var i = doc.likes.indexOf(me);
+        if (i < 0) doc.likes.push(me);
+        else doc.likes.splice(i, 1);
+        return doc;
+      }).then(function (doc) {
+        var added = doc.likes.indexOf(me) >= 0;
+        if (added && doc.author !== me) self._rtNotify(doc.author, { type: "like", from: me, postId: postId });
+        return self._fsToAppPost(doc);
+      });
+    }
     return this._gatekeeper("toggleLike", { postId: postId }).then(function (res) { return res.post; });
   };
   GoogleDriveAdapter.prototype.toggleReaction = function (me, postId, emoji) {
+    var self = this;
+    if (this._rt && this._fsPost(postId)) {
+      return this._rt.transport.mutatePost(postId, function (doc) {
+        doc.reactions[emoji] = doc.reactions[emoji] || [];
+        var i = doc.reactions[emoji].indexOf(me);
+        if (i < 0) doc.reactions[emoji].push(me); else doc.reactions[emoji].splice(i, 1);
+        if (!doc.reactions[emoji].length) delete doc.reactions[emoji];
+        return doc;
+      }).then(function (doc) {
+        var added = ((doc.reactions[emoji] || []).indexOf(me) >= 0);
+        if (added && doc.author !== me) {
+          self._rtNotify(doc.author, { type: "reaction", from: me, postId: postId, text: emoji });
+        }
+        return self._fsToAppPost(doc);
+      });
+    }
     return this._gatekeeper("toggleReaction", { postId: postId, emoji: emoji })
       .then(function (res) { return res.post; });
   };
   GoogleDriveAdapter.prototype.canComment = function (me, postId) {
+    if (this._rt) {
+      var doc = this._fsPost(postId);
+      if (doc) {
+        /* La amistad es simétrica: si el autor está entre MIS amigos,
+         * yo estoy entre los suyos. El transporte vuelve a exigir la
+         * regla al mutar (doble y reglas de Firestore). */
+        return Promise.resolve(me === doc.author ||
+          (this._friendsCache || []).indexOf(doc.author) >= 0);
+      }
+    }
     return this._gatekeeper("canComment", { postId: postId }).then(function (res) { return !!res.can; });
   };
   GoogleDriveAdapter.prototype.addComment = function (me, postId, text, opts) {
     opts = opts || {};
+    var self = this;
+    if (this._rt && this._fsPost(postId)) {
+      var comment = { id: uid("c"), author: me, text: (text || "").trim(),
+                      photo: opts.photo || null, parentId: opts.parentId || null, ts: Date.now() };
+      return this._rt.transport.mutatePost(postId, function (doc) {
+        doc.comments.push(comment);
+        return doc;
+      }).then(function (doc) {
+        if (doc.author !== me) {
+          self._rtNotify(doc.author, { type: "comment", from: me, postId: postId, text: comment.text.slice(0, 80) });
+        }
+        return self._fsToAppPost(doc);
+      });
+    }
     return this._gatekeeper("addComment", { postId: postId, text: text || "",
       parentId: opts.parentId || null, photo: opts.photo || null })
       .then(function (res) { return res.post; });
   };
+  /* Conversaciones fusionadas: las del portero (histórico v0.4) y
+   * las de Firestore (tiempo real), una por persona; si una persona
+   * está en las dos, manda la de Firestore (es la viva). */
   GoogleDriveAdapter.prototype.getConversations = function (me) {
-    return this._gatekeeper("conversations", {}).then(function (res) { return res.conversations || []; });
+    var self = this;
+    var gk = this._gatekeeper("conversations", {}).then(function (res) { return res.conversations || []; },
+                                                        function () { return []; });
+    if (!this._rt) return gk;
+    return gk.then(function (gkConvs) {
+      var byWith = {};
+      gkConvs.forEach(function (c) { byWith[c["with"]] = c; });
+      (self._convCache || []).forEach(function (c) {
+        var member = self._memberCache[c["with"]] ||
+          { email: c["with"], name: c["with"], photo: avatarURI("?", 262), phrase: "" };
+        byWith[c["with"]] = { "with": c["with"], member: member, last: c.last, unread: c.unread };
+      });
+      return Object.keys(byWith).map(function (k) { return byWith[k]; })
+        .sort(function (a, b) { return (b.last.ts || 0) - (a.last.ts || 0); });
+    });
   };
+  /* Abrir una conversación: se registra el listener de su convId,
+   * se fusiona histórico (portero) + vivo (Firestore) + pendientes
+   * de mi bandeja de salida, y se marca «visto» en ambas vías. */
   GoogleDriveAdapter.prototype.getMessages = function (me, other) {
-    return this._gatekeeper("messages", { "with": other }).then(function (res) { return res.messages || []; });
+    var self = this;
+    if (!this._rt) {
+      return this._gatekeeper("messages", { "with": other }).then(function (res) { return res.messages || []; });
+    }
+    var convId = window.JSRealtime.convId(me, other);
+    this._openConv = convId;
+    this._ensureMsgListener(convId);
+    var gk = this._gatekeeper("messages", { "with": other })
+      .then(function (res) { return res.messages || []; }, function () { return []; });
+    return gk.then(function (gkMsgs) {
+      self._rt.transport.markSeen(convId, me).catch(function () {});
+      return self._mergeMessages(me, other, gkMsgs);
+    });
   };
-  /* Mensajes de texto, con foto o con nota de voz (opts.photo /
-   * opts.audio como data URI): el portero guarda el adjunto como
-   * archivo en el espacio del emisor y lo incrusta al servir. */
+  /* Lo vivo sin tocar el portero: es lo que repinta el chat cuando
+   * llega un mensaje por el listener (nada de peticiones por aviso:
+   * esa era la enfermedad de la v0.4). */
+  GoogleDriveAdapter.prototype.getMessagesLive = function (me, other) {
+    if (!this._rt) return this.getMessages(me, other);
+    return Promise.resolve(this._mergeMessages(me, other, []));
+  };
+  GoogleDriveAdapter.prototype.getPendingMessages = function (me, other) {
+    if (!this._rt) return [];
+    return this._loadOutbox(me).filter(function (e) {
+      return e.msg.to === other;
+    }).map(function (e) {
+      var m = JSON.parse(JSON.stringify(e.msg));
+      m.pending = true;
+      return m;
+    }).sort(function (a, b) { return a.ts - b.ts; });
+  };
+  /* Envío OPTIMISTA con bandeja de salida (v0.5): con tiempo real
+   * activo, el mensaje se devuelve al instante (la app lo pinta ya),
+   * queda guardado en la bandeja local y se confirma por detrás; un
+   * fallo reintenta solo con espera creciente, sin congelar la UI.
+   * La cola es FIFO estricta: un mensaje no sale antes que el que se
+   * envió primero (el desorden al volver la conexión era el fallo de
+   * la v0.4). La deduplicación es por id: el documento de Firestore
+   * usa el id del cliente, así un reintento nunca duplica. Sin
+   * tiempo real, vía del portero de la v0.4. */
   GoogleDriveAdapter.prototype.sendMessage = function (me, to, text, opts) {
     opts = opts || {};
-    return this._gatekeeper("sendMessage", { to: to, text: text || "",
-      photo: opts.photo || null, audio: opts.audio || null })
-      .then(function (res) { return res.message; });
+    if (!this._rt) {
+      return this._gatekeeper("sendMessage", { to: to, text: text || "",
+        photo: opts.photo || null, audio: opts.audio || null })
+        .then(function (res) { return res.message; });
+    }
+    var msg = { id: uid("m"), from: me, to: to, text: text || "",
+                photo: opts.photo || null, audio: opts.audio || null,
+                ts: Date.now(), seen: false,
+                participants: [me, to] };
+    this._enqueueMessage(msg);
+    var shown = JSON.parse(JSON.stringify(msg));
+    shown.pending = true;
+    return Promise.resolve(shown);
   };
   GoogleDriveAdapter.prototype.updateProfile = function (me, data) {
     data = data || {};
+    var self = this;
     return this._gatekeeper("updateProfile", { name: data.name, phrase: data.phrase, photo: data.photo })
-      .then(function (res) { return res.member; });
+      .then(function (res) {
+        if (res.member) self._memberCache[me] = res.member;
+        self._mirrorMember();
+        return res.member;
+      });
   };
   GoogleDriveAdapter.prototype.updatePrivacy = function (me, privacy) {
+    var self = this;
     return this._gatekeeper("updatePrivacy", { privacy: privacy || {} })
-      .then(function (res) { return res.member; });
+      .then(function (res) {
+        if (res.member) self._memberCache[me] = res.member;
+        self._mirrorMember();
+        /* Si mi presencia pasa a «nadie», el latido la retira. */
+        self.touchPresence(me);
+        return res.member;
+      });
   };
   GoogleDriveAdapter.prototype.getAlbums = function (me, owner) {
     return this._gatekeeper("albums", { email: owner }).then(function (res) {
@@ -1207,21 +1496,380 @@
   GoogleDriveAdapter.prototype.addStory = function (me, photo) {
     return this._gatekeeper("addStory", { photo: photo }).then(function (res) { return res.story; });
   };
-  /* Avisos internos (Batería 2 §F): el portero los alimenta en cada
-   * evento; aquí se leen y se marcan como leídos. */
+  /* Avisos internos (Batería 2 §F): con tiempo real activo se leen
+   * de la caché del listener de Firestore (llegan al instante, sin
+   * sondeo); sin él, del portero como en la v0.4. */
   GoogleDriveAdapter.prototype.getNotifications = function (me) {
+    if (this._rt && this._notifCache) {
+      var items = this._notifCache.items.slice().sort(function (a, b) { return b.ts - a.ts; });
+      return Promise.resolve({ notifications: items, unread: this._notifCache.unread });
+    }
     return this._gatekeeper("notifications", {}).then(function (res) {
       return { notifications: res.notifications || [], unread: res.unread || 0 };
     });
   };
   GoogleDriveAdapter.prototype.markNotificationsRead = function (me) {
-    return this._gatekeeper("markNotificationsRead", {}).then(function () { return true; });
+    var self = this;
+    var gkP = this._gatekeeper("markNotificationsRead", {}).then(function () { return true; },
+                                                                 function () { return true; });
+    if (this._rt) {
+      return this._rt.transport.markNotificationsRead(me)
+        .then(function () { return gkP; }, function () { return gkP; });
+    }
+    return gkP;
   };
   GoogleDriveAdapter.prototype.adminGetMembers = function (me) {
     return this._gatekeeper("adminMembers", {}).then(function (res) { return res.members || []; });
   };
   GoogleDriveAdapter.prototype.adminExpel = function (me, target) {
-    return this._gatekeeper("adminExpel", { email: target }).then(function () { return true; });
+    var self = this;
+    return this._gatekeeper("adminExpel", { email: target }).then(function () {
+      /* Borrado total también en Firestore (miembro, presencia,
+       * avisos y posts), como manda la decisión nº 44. */
+      if (self._rt) self._rt.transport.deleteMemberDeep(target).catch(function () {});
+      delete self._memberCache[target];
+      return true;
+    });
+  };
+
+  /* ==================== v0.5: motor de tiempo real ====================
+   * Se enciende con startRealtime(email) cuando la app entra. Si la
+   * configuración de Firebase no se resuelve o Firebase Auth rechaza
+   * la credencial, queda apagado y todo sigue por el portero (v0.4).
+   * Los listeners alimentan cachés y avisan a la app por
+   * onRealtimeEvent: la UI se repinta desde la caché, sin peticiones
+   * por cada aviso — eso era la enfermedad de la v0.4. */
+  GoogleDriveAdapter.prototype._emit = function (evt) {
+    if (typeof this.onRealtimeEvent === "function") {
+      try { this.onRealtimeEvent(evt); } catch (e) {}
+    }
+  };
+  GoogleDriveAdapter.prototype.realtimeActive = function () { return !!this._rt; };
+  GoogleDriveAdapter.prototype.startRealtime = function (email) {
+    var self = this;
+    email = String(email || "").toLowerCase();
+    if (this._rt && this._rt.email === email) return Promise.resolve(true);
+    if (this._rtStarting) return this._rtStarting;
+    this._me = email;
+    var p = this._tokenBundle().then(function (bundle) {
+      return window.JSRealtime.connect({ email: email, idToken: bundle.idToken });
+    }).then(function (session) {
+      self._rtStarting = null;
+      if (!session) return false;
+      self._rt = session;
+      var tr = session.transport;
+      /* Avisos y conversaciones: listeners de por vida de la sesión. */
+      try {
+        tr.onNotifications(email, function (n) {
+          self._notifCache = { items: n.items || [], unread: n.unread || 0 };
+          self._emit({ kind: "notifications" });
+        });
+      } catch (e) {}
+      try {
+        tr.onConversations(email, function (list) {
+          self._convCache = list || [];
+          self._emit({ kind: "conversations" });
+        });
+      } catch (e) {}
+      try {
+        tr.onPresence(function (map) {
+          var before = JSON.stringify(self._presenceCache);
+          self._presenceCache = map || {};
+          if (JSON.stringify(self._presenceCache) !== before) self._emit({ kind: "presence" });
+        });
+      } catch (e) {}
+      self._mirrorMember();
+      self.touchPresence(email);
+      self._flushOutbox();
+      if (self._friendsCache) self._ensureFeedListener();
+      return true;
+    }).catch(function () { self._rtStarting = null; return false; });
+    this._rtStarting = p;
+    return p;
+  };
+  GoogleDriveAdapter.prototype._stopRealtime = function () {
+    if (this._outboxTimer) { clearTimeout(this._outboxTimer); this._outboxTimer = null; }
+    this._rt = null;
+    this._msgCache = {}; this._msgListeners = {}; this._openConv = null;
+    this._convCache = null; this._notifCache = null; this._feedCache = null;
+    this._wallCache = {}; this._wallListeners = {}; this._allPostsCache = null;
+    window.JSRealtime.close();
+  };
+  /* Mi proyección pública en Firestore: las reglas la necesitan para
+   * saber quién es miembro y quién es amigo de quién. Se espeja tras
+   * cada cambio (registro lo hace el portero; aquí va la copia de
+   * lectura rápida para reglas y presencia). */
+  GoogleDriveAdapter.prototype._mirrorMember = function () {
+    if (!this._rt || !this._me) return;
+    var self = this;
+    var me = this._me;
+    var known = this._memberCache[me];
+    var build = function (m) {
+      if (!m) return;
+      self._rt.transport.putMember({
+        email: m.email, name: m.name, lastName: m.lastName || "",
+        username: m.username || "", phrase: m.phrase || "", photo: m.photo,
+        since: m.since, expelled: !!m.expelled, isAdmin: m.email === window.JS_CONFIG.ADMIN_EMAIL,
+        privacy: m.privacy || {}, friends: (self._friendsCache || []).slice()
+      }).catch(function () {});
+    };
+    if (known) build(known);
+    else this.getMember(me).then(build).catch(function () {});
+  };
+  /* Aviso espejo en Firestore (el portero guarda el suyo en Drive;
+   * con tiempo real activo la app lee los de Firestore). */
+  GoogleDriveAdapter.prototype._rtNotify = function (email, evt) {
+    if (!this._rt) return;
+    this._rt.transport.addNotification(email, {
+      id: uid("n"), type: evt.type, from: evt.from, postId: evt.postId || null,
+      text: evt.text || "", ts: Date.now(), read: false
+    }).catch(function () {});
+  };
+  /* ------------------------- listeners por vista ------------------------- */
+  GoogleDriveAdapter.prototype._ensureMsgListener = function (convId) {
+    if (!this._rt || this._msgListeners[convId]) return;
+    var self = this;
+    try {
+      this._msgListeners[convId] = this._rt.transport.onMessages(convId, function (msgs) {
+        self._msgCache[convId] = msgs || [];
+        if (self._openConv === convId && self._me) {
+          self._rt.transport.markSeen(convId, self._me).catch(function () {});
+        }
+        self._emit({ kind: "messages", convId: convId });
+      });
+    } catch (e) { /* PERMISSION_DENIED: no soy participante; sin listener */ }
+  };
+  GoogleDriveAdapter.prototype._ensureFeedListener = function () {
+    if (!this._rt || !this._me) return;
+    var authors = [this._me].concat(this._friendsCache || []);
+    var key = authors.slice().sort().join(",");
+    if (key === this._feedAuthorsKey && this._feedCache !== null) return;
+    this._feedAuthorsKey = key;
+    var self = this;
+    try {
+      this._rt.transport.onPosts({ authors: authors }, function (posts) {
+        self._feedCache = posts || [];
+        self._emit({ kind: "feed" });
+      });
+    } catch (e) {}
+  };
+  GoogleDriveAdapter.prototype._ensureWallListener = function (owner) {
+    if (!this._rt || this._wallListeners[owner]) return;
+    var self = this;
+    try {
+      this._wallListeners[owner] = this._rt.transport.onPosts({ author: owner }, function (posts) {
+        self._wallCache[owner] = posts || [];
+        self._emit({ kind: "wall", email: owner });
+      });
+    } catch (e) {}
+  };
+  GoogleDriveAdapter.prototype._ensureAllPostsListener = function () {
+    if (!this._rt || this._allPostsCache !== null) return;
+    var self = this;
+    try {
+      this._rt.transport.onPosts({ all: true }, function (posts) {
+        self._allPostsCache = posts || [];
+        self._emit({ kind: "feed" });
+      });
+    } catch (e) {}
+  };
+  /* ------------------------- posts: formas y fusión ------------------------- */
+  GoogleDriveAdapter.prototype._fsPost = function (postId) {
+    var pools = [this._feedCache, this._allPostsCache].concat(Object.keys(this._wallCache).map(function (k) {
+      return this._wallCache[k];
+    }.bind(this)));
+    for (var i = 0; i < pools.length; i++) {
+      var list = pools[i] || [];
+      for (var j = 0; j < list.length; j++) if (list[j].id === postId) return list[j];
+    }
+    return null;
+  };
+  /* Documento de Firestore → forma de la app: photos = miniaturas
+   * (la original se trae al abrirla, getOriginalPhoto). */
+  GoogleDriveAdapter.prototype._fsToAppPost = function (doc) {
+    return { id: doc.id, author: doc.author, text: doc.text || "",
+             location: doc.location || null, ts: doc.ts,
+             photos: (doc.thumbs || []).slice(), photoCount: doc.photoCount || (doc.thumbs || []).length,
+             likes: doc.likes || [], reactions: doc.reactions || {},
+             comments: doc.comments || [], edited: !!doc.edited, deleted: !!doc.deleted,
+             _thumbs: true };
+  };
+  GoogleDriveAdapter.prototype._mergePosts = function (gkPosts, fsDocs) {
+    var byId = {};
+    (gkPosts || []).forEach(function (p) { byId[p.id] = p; });
+    (fsDocs || []).forEach(function (d) {
+      if (d.deleted) { delete byId[d.id]; return; }
+      byId[d.id] = this._fsToAppPost(d);
+    }.bind(this));
+    return Object.keys(byId).map(function (k) { return byId[k]; })
+      .filter(function (p) { return !p.deleted; })
+      .sort(function (a, b) { return b.ts - a.ts; });
+  };
+  GoogleDriveAdapter.prototype._mergeMessages = function (me, other, gkMsgs) {
+    var convId = window.JSRealtime.convId(me, other);
+    var byId = {};
+    (gkMsgs || []).forEach(function (m) { byId[m.id] = m; });
+    (this._msgCache[convId] || []).forEach(function (m) { byId[m.id] = m; });
+    var out = Object.keys(byId).map(function (k) { return byId[k]; });
+    this.getPendingMessages(me, other).forEach(function (m) {
+      if (!byId[m.id]) out.push(m);
+    });
+    return out.sort(function (a, b) { return a.ts - b.ts; });
+  };
+  /* ------------------------- bandeja de salida ------------------------- */
+  GoogleDriveAdapter.prototype._outboxKey = function (email) { return "js_outbox_v1_" + email; };
+  GoogleDriveAdapter.prototype._loadOutbox = function (email) {
+    try { return JSON.parse(localStorage.getItem(this._outboxKey(email)) || "[]"); } catch (e) { return []; }
+  };
+  GoogleDriveAdapter.prototype._saveOutbox = function (email, list) {
+    try { localStorage.setItem(this._outboxKey(email), JSON.stringify(list)); } catch (e) {}
+  };
+  GoogleDriveAdapter.prototype._enqueueMessage = function (msg) {
+    var list = this._loadOutbox(msg.from);
+    list.push({ msg: msg, attempts: 0, nextTry: 0 });
+    this._saveOutbox(msg.from, list);
+    this._flushOutbox();
+  };
+  /* Vaciado FIFO estricto: se intenta SOLO la cabeza de la cola.
+   * Si confirma, sale de la bandeja y se sigue con la siguiente; si
+   * falla (o aún no le toca tras un fallo), las demás ESPERAN detrás
+   * con su espera creciente (1,2,4… máx. 30 s). Con el vaciado por
+   * entradas anterior, un segundo mensaje podía adelantar al primero
+   * si la espera de este era más larga, y la conversación recibía
+   * «dos» antes que «uno» al volver la conexión — el desorden de la
+   * v0.4 que esta bandeja viene a curar (ejercido en la suite de
+   * acceso, Fase G). Al confirmar, el aviso externo por correo sale
+   * por el portero (acción notifyMail, con su tope de 1/hora) y el
+   * listener trae el mensaje «oficial». */
+  GoogleDriveAdapter.prototype._flushOutbox = function () {
+    if (!this._rt || !this._me || this._flushing) return;
+    var self = this;
+    var list = this._loadOutbox(this._me);
+    if (!list.length) { this._scheduleOutbox(list); return; }
+    var head = list[0];
+    if (head.nextTry && head.nextTry > Date.now()) { this._scheduleOutbox(list); return; }
+    this._flushing = true;
+    var convId = window.JSRealtime.convId(head.msg.from, head.msg.to);
+    this._rt.transport.sendMessage(convId, head.msg).then(function () {
+      var cur = self._loadOutbox(self._me).filter(function (e) { return e.msg.id !== head.msg.id; });
+      self._saveOutbox(self._me, cur);
+      /* Aviso interno espejo + correo externo por el portero
+       * (acción notifyMail, con su tope de 1/hora). */
+      self._rtNotify(head.msg.to, { type: "message", from: head.msg.from,
+                                    text: (head.msg.text || "").slice(0, 80) });
+      self._gatekeeper("notifyMail", { to: head.msg.to, kind: "message" }).catch(function () {});
+      self._emit({ kind: "messages", convId: convId });
+      self._flushing = false;
+      self._flushOutbox();
+    }).catch(function () {
+      var cur = self._loadOutbox(self._me);
+      cur.forEach(function (e) {
+        if (e.msg.id === head.msg.id) {
+          e.attempts = (e.attempts || 0) + 1;
+          e.nextTry = Date.now() + Math.min(1000 * Math.pow(2, e.attempts), 30000);
+        }
+      });
+      self._saveOutbox(self._me, cur);
+      self._flushing = false;
+      self._scheduleOutbox(self._loadOutbox(self._me));
+    });
+  };
+  GoogleDriveAdapter.prototype._scheduleOutbox = function (list) {
+    if (this._outboxTimer) { clearTimeout(this._outboxTimer); this._outboxTimer = null; }
+    if (!list.length) return;
+    var wait = Math.max(250, (list[0].nextTry || 0) - Date.now());
+    var self = this;
+    this._outboxTimer = setTimeout(function () { self._flushOutbox(); }, wait);
+  };
+  /* ------------------------- fotos: miniatura y original ------------------------- */
+  GoogleDriveAdapter.prototype._makeThumb = function (dataUri) {
+    return new Promise(function (resolve) {
+      if (!dataUri || typeof dataUri !== "string" || dataUri.indexOf("data:image") !== 0) {
+        resolve(dataUri);
+        return;
+      }
+      var img = new Image();
+      img.onload = function () {
+        try {
+          var max = 400, w = img.width, h = img.height;
+          var scale = Math.min(1, max / Math.max(w, h));
+          if (scale >= 1) { resolve(dataUri); return; }
+          var cv = document.createElement("canvas");
+          cv.width = Math.round(w * scale); cv.height = Math.round(h * scale);
+          cv.getContext("2d").drawImage(img, 0, 0, cv.width, cv.height);
+          resolve(cv.toDataURL("image/jpeg", 0.72));
+        } catch (e) { resolve(dataUri); }
+      };
+      img.onerror = function () { resolve(dataUri); };
+      img.src = dataUri;
+    });
+  };
+  /* La foto ORIGINAL de un post: si el post se pintó con miniaturas
+   * (Firestore), se pide al portero (acción postPhoto, que la lee de
+   * Drive y exige poder ver el post); si no, la que ya trae el post. */
+  GoogleDriveAdapter.prototype.getOriginalPhoto = function (post, idx) {
+    if (post && post._thumbs) {
+      return this._gatekeeper("postPhoto", { postId: post.id, index: idx })
+        .then(function (res) { return res.photo || (post.photos || [])[idx] || null; })
+        .catch(function () { return (post.photos || [])[idx] || null; });
+    }
+    return Promise.resolve((post && post.photos || [])[idx] || null);
+  };
+  /* ------------------------- presencia ------------------------- */
+  /* Latido: escribe mi marca de tiempo si mi ajuste lo permite
+   * (presenceVis); en «nadie» retira mi documento. La app late cada
+   * ~45 s y al entrar; «en línea» = marca de menos de 150 s y el
+   * ajuste del OTRO me deja verlo. */
+  GoogleDriveAdapter.prototype.touchPresence = function (me) {
+    if (!this._rt) return Promise.resolve(false);
+    var mine = this._memberCache[me];
+    var vis = (mine && mine.privacy && mine.privacy.presenceVis) || "friends";
+    if (vis === "nobody") {
+      return this._rt.transport.deletePresence(me).then(function () { return true; },
+                                                        function () { return false; });
+    }
+    return this._rt.transport.setPresence(me, Date.now()).then(function () { return true; },
+                                                               function () { return false; });
+  };
+  GoogleDriveAdapter.prototype.getPresence = function (emails) {
+    var out = {};
+    if (!this._rt || !this._me) return out;
+    var now = Date.now();
+    (emails || []).forEach(function (email) {
+      var ts = this._presenceCache[email] || 0;
+      if (!ts || now - ts > 150e3) { out[email] = false; return; }
+      var target = this._memberCache[email];
+      var vis = (target && target.privacy && target.privacy.presenceVis) || "friends";
+      if (email === this._me) out[email] = true;
+      else if (vis === "network") out[email] = true;
+      else if (vis === "friends") out[email] = (this._friendsCache || []).indexOf(email) >= 0;
+      else out[email] = false;
+    }.bind(this));
+    return out;
+  };
+  /* ------------------------- notas de voz (carcasa) -------------------------
+   * Grabación DENTRO de la app (Fase 2): la carcasa graba con
+   * AVAudioRecorder vía el puente (getUserMedia no es fiable en
+   * WKWebView). Sin puente o sin micrófono, la app cae al selector
+   * de archivos de la v0.4. */
+  GoogleDriveAdapter.prototype.voiceRecordStart = function () {
+    if (!window.__NativeBridge.available()) return Promise.reject(new Error("VOICE_UNAVAILABLE"));
+    return window.__NativeBridge.call("voiceStart").then(function (res) {
+      if (!res || res.error) throw new Error((res && res.error) || "VOICE_FAILED");
+      return true;
+    });
+  };
+  GoogleDriveAdapter.prototype.voiceRecordStop = function () {
+    if (!window.__NativeBridge.available()) return Promise.reject(new Error("VOICE_UNAVAILABLE"));
+    return window.__NativeBridge.call("voiceStop").then(function (res) {
+      if (!res || res.error || !res.audio) throw new Error((res && res.error) || "VOICE_FAILED");
+      return res;
+    });
+  };
+  GoogleDriveAdapter.prototype.voiceRecordCancel = function () {
+    if (!window.__NativeBridge.available()) return Promise.resolve(true);
+    return window.__NativeBridge.call("voiceCancel").then(function () { return true; },
+                                                          function () { return true; });
   };
 
   /* ============================ fábrica ===============================

@@ -1,0 +1,139 @@
+// Jared's Scrolling — reglas de seguridad de Firestore (v0.5).
+//
+// Modelo: el registro de miembros MANDA en el portero/Drive
+// (directory/members.json). Firestore guarda la copia viva: la
+// proyección pública de cada miembro (members/{email}, con su lista
+// de amigos), los posts con miniaturas, las conversaciones con sus
+// mensajes, los avisos internos y la presencia.
+//
+// Principios que fijó el dueño:
+//  - Solo miembros registrados: sin documento en members/, no hay
+//    acceso a nada (el documento lo crea el propio miembro tras
+//    registrarse por el portero; la identidad es el correo verificado
+//    de Firebase Auth con la credencial de Google).
+//  - Mensajes SOLO entre los dos participantes de la conversación.
+//    Ni el admin puede leer chats ajenos: su documento no está en
+//    participants[] y ninguna regla se lo permite.
+//  - El admin (jacoberis@gmail.com) modera posts y expulsa miembros;
+//    eso NO incluye leer mensajes ni avisos de otros.
+//
+// Pegado en la consola (lo hace el agente principal tras la v0.5):
+// Firebase Console → Firestore Database → Reglas → pegar y publicar.
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function myEmail() { return request.auth.token.email; }
+    function signedIn() {
+      return request.auth != null && request.auth.token.email != null;
+    }
+    function isAdmin() { return signedIn() && myEmail() == 'jacoberis@gmail.com'; }
+    function memberExists(email) {
+      return exists(/databases/$(database)/documents/members/$(email));
+    }
+    function isMember() { return signedIn() && memberExists(myEmail()); }
+    function friendsDoc(email) {
+      return get(/databases/$(database)/documents/members/$(email)).data;
+    }
+    // La amistad es simétrica: basta que conste en uno de los dos lados.
+    function areFriends(a, b) {
+      return (memberExists(a) && friendsDoc(a).friends.hasAny([b])) ||
+             (memberExists(b) && friendsDoc(b).friends.hasAny([a]));
+    }
+    function canSeePost(post) {
+      return post.author == myEmail() || isAdmin() ||
+             areFriends(myEmail(), post.author);
+    }
+
+    // ---------- proyección pública de miembros ----------
+    match /members/{email} {
+      allow read: if isMember();
+      // Cada quien escribe SOLO su propia proyección (el registro lo
+      // valida el portero; aquí se exige identidad y forma mínima).
+      allow create, update: if signedIn() && myEmail() == email
+                            && request.resource.data.email == email;
+      // Expulsar = borrado total (nº 44): solo el admin borra ajenos;
+      // el propio miembro podría borrar la suya.
+      allow delete: if isAdmin() || (signedIn() && myEmail() == email);
+    }
+
+    // ---------- publicaciones (documento con miniaturas) ----------
+    match /posts/{postId} {
+      allow read: if isMember() && resource.data.deleted == false && canSeePost(resource.data);
+      allow create: if isMember() && request.resource.data.author == myEmail()
+                    && request.resource.data.deleted == false;
+      allow update: if isMember() && canSeePost(resource.data) && (
+        // El autor edita texto o marca borrado (nunca cambia autoría).
+        (resource.data.author == myEmail()
+          && request.resource.data.author == resource.data.author
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['text', 'edited', 'deleted', 'likes', 'reactions', 'comments']))
+        ||
+        // Likes y reacciones: cualquier miembro que pueda ver el post.
+        (request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['likes', 'reactions']))
+        ||
+        // Comentario nuevo: solo autor o amigo del autor, y el
+        // comentario añadido al final es del que llama.
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['comments'])
+          && request.resource.data.comments.size() == resource.data.comments.size() + 1
+          && request.resource.data.comments[request.resource.data.comments.size() - 1].author == myEmail())
+        ||
+        // El admin puede marcar borrado (moderación), nada más.
+        (isAdmin() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deleted']))
+      );
+      allow delete: if false; // borrado lógico con deleted:true
+    }
+
+    // ---------- conversaciones y mensajes ----------
+    match /conversations/{convId} {
+      // Solo los dos participantes. SIN excepción para el admin.
+      allow read: if isMember() && myEmail() in resource.data.participants;
+      allow create, update: if isMember()
+        && myEmail() in request.resource.data.participants
+        && request.resource.data.participants.size() == 2;
+      allow delete: if false;
+
+      match /messages/{msgId} {
+        // Cada mensaje lleva su participants[]: la regla no necesita
+        // leer el documento padre y nadie fuera de la pareja entra.
+        allow read: if isMember() && myEmail() in resource.data.participants;
+        allow create: if isMember()
+          && request.resource.data.from == myEmail()
+          && myEmail() in request.resource.data.participants
+          && request.resource.data.participants.size() == 2
+          && (areFriends(myEmail(), request.resource.data.to)
+              || request.resource.data.to == 'jacoberis@gmail.com'
+              || myEmail() == 'jacoberis@gmail.com');
+        // «Visto»: solo el destinatario, y solo ese campo.
+        allow update: if isMember()
+          && resource.data.to == myEmail()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seen']);
+        allow delete: if false;
+      }
+    }
+
+    // ---------- avisos internos ----------
+    match /notifications/{email} {
+      // Leer y marcar leídos: solo el dueño del buzón.
+      allow read: if signedIn() && myEmail() == email;
+      // Crear el buzón o añadir avisos: cualquier miembro (un aviso
+      // siempre nace de un evento real de otro miembro); el dueño
+      // además puede reescribirlo al marcar leídos.
+      allow create, update: if isMember();
+      allow delete: if isAdmin() || (signedIn() && myEmail() == email);
+    }
+
+    // ---------- presencia ----------
+    match /presence/{email} {
+      allow read: if isMember();
+      allow create, update, delete: if signedIn() && myEmail() == email;
+    }
+
+    // Todo lo demás: denegado.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

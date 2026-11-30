@@ -3,6 +3,7 @@ import WebKit
 import AuthenticationServices
 import CryptoKit
 import Security
+import AVFoundation
 
 /// Carcasa de «Jared's Scrolling»: un WKWebView a pantalla completa con la
 /// aplicación web local (carpeta `web`) sobre el fondo oscuro de la marca.
@@ -13,6 +14,12 @@ import Security
 ///   {action:"googleRestoreSession", requestId} → renueva desde Keychain.
 ///   {action:"googleAccessToken", requestId}    → token vigente/renovado.
 ///   {action:"googleSignOut", requestId}        → borra la sesión nativa.
+///   {action:"capabilities", requestId}         → {voice: true} (v0.5).
+///   {action:"voiceStart", requestId}           → graba nota de voz.
+///   {action:"voiceStop", requestId}            → {audio: dataURI m4a}.
+///   {action:"voiceCancel", requestId}          → descarta la grabación.
+/// Las respuestas de tokens incluyen también el idToken (v0.5): la
+/// capa web lo usa como credencial de Google para Firebase Auth.
 /// Nativo → JS: window.__nativeDispatch(requestId, base64delJSON), que
 /// resuelve la promesa que la capa web abrió con ese requestId.
 ///
@@ -46,6 +53,13 @@ class ViewController: UIViewController, WKNavigationDelegate, WKScriptMessageHan
     private var pendingState: String?
     private var accessToken: String?
     private var accessTokenExpiry: Date?
+    private var idToken: String?
+
+    // MARK: - Notas de voz (v0.5)
+
+    private var voiceRecorder: AVAudioRecorder?
+    private var voiceFileURL: URL?
+    private var voiceStartedAt: Date?
 
     override func loadView() {
         let container = UIView()
@@ -106,12 +120,103 @@ class ViewController: UIViewController, WKNavigationDelegate, WKScriptMessageHan
             deleteRefreshToken()
             accessToken = nil
             accessTokenExpiry = nil
+            idToken = nil
+            if let rid = body["requestId"] as? String {
+                dispatch(requestId: rid, payload: ["ok": true])
+            }
+        case "capabilities":
+            if let rid = body["requestId"] as? String {
+                dispatch(requestId: rid, payload: ["voice": true])
+            }
+        case "voiceStart":
+            if let rid = body["requestId"] as? String { startVoiceRecording(requestId: rid) }
+        case "voiceStop":
+            if let rid = body["requestId"] as? String { stopVoiceRecording(requestId: rid) }
+        case "voiceCancel":
+            cancelVoiceRecording()
             if let rid = body["requestId"] as? String {
                 dispatch(requestId: rid, payload: ["ok": true])
             }
         default:
             break
         }
+    }
+
+    // MARK: - Grabación de notas de voz (AVAudioRecorder)
+
+    /// Empieza a grabar en un temporal .m4a (AAC, mono, 22,05 kHz):
+    /// tamaño pequeño y reproducción directa en el <audio> del chat.
+    /// El permiso de micrófono lo pide el sistema la primera vez
+    /// (NSMicrophoneUsageDescription está en el Info.plist).
+    private func startVoiceRecording(requestId: String) {
+        cancelVoiceRecording()
+        let session = AVAudioSession.sharedInstance()
+        session.requestRecordPermission { [weak self] granted in
+            guard let self = self else { return }
+            guard granted else {
+                self.dispatch(requestId: requestId, payload: ["error": "MIC_DENIED"])
+                return
+            }
+            do {
+                try session.setCategory(.playAndRecord, mode: .default)
+                try session.setActive(true)
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("voice-\(UUID().uuidString).m4a")
+                let settings: [String: Any] = [
+                    AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+                    AVSampleRateKey: 22050,
+                    AVNumberOfChannelsKey: 1,
+                    AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue,
+                ]
+                let recorder = try AVAudioRecorder(url: url, settings: settings)
+                recorder.prepareToRecord()
+                guard recorder.record() else {
+                    self.dispatch(requestId: requestId, payload: ["error": "VOICE_FAILED"])
+                    return
+                }
+                self.voiceRecorder = recorder
+                self.voiceFileURL = url
+                self.voiceStartedAt = Date()
+                self.dispatch(requestId: requestId, payload: ["ok": true])
+            } catch {
+                self.dispatch(requestId: requestId, payload: ["error": "VOICE_FAILED"])
+            }
+        }
+    }
+
+    /// Para la grabación y entrega el audio como data URI base64.
+    private func stopVoiceRecording(requestId: String) {
+        guard let recorder = voiceRecorder, let url = voiceFileURL else {
+            dispatch(requestId: requestId, payload: ["error": "VOICE_FAILED"])
+            return
+        }
+        let elapsed = voiceStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+        recorder.stop()
+        voiceRecorder = nil
+        voiceFileURL = nil
+        voiceStartedAt = nil
+        try? AVAudioSession.sharedInstance().setActive(false)
+        guard let data = try? Data(contentsOf: url) else {
+            dispatch(requestId: requestId, payload: ["error": "VOICE_FAILED"])
+            return
+        }
+        try? FileManager.default.removeItem(at: url)
+        dispatch(requestId: requestId, payload: [
+            "audio": "data:audio/mp4;base64," + data.base64EncodedString(),
+            "durationMs": Int(elapsed * 1000),
+        ])
+    }
+
+    private func cancelVoiceRecording() {
+        if let recorder = voiceRecorder {
+            recorder.stop()
+            voiceRecorder = nil
+        }
+        if let url = voiceFileURL {
+            try? FileManager.default.removeItem(at: url)
+            voiceFileURL = nil
+        }
+        voiceStartedAt = nil
     }
 
     /// Nativo → JS: entrega el resultado a la promesa del requestId.
@@ -212,10 +317,12 @@ class ViewController: UIViewController, WKNavigationDelegate, WKScriptMessageHan
     private func provideAccessToken(requestId: String) {
         if let token = accessToken, let expiry = accessTokenExpiry,
            expiry.timeIntervalSinceNow > 60 {
-            dispatch(requestId: requestId, payload: [
+            var payload: [String: Any] = [
                 "accessToken": token,
                 "expiresAt": Int64(expiry.timeIntervalSince1970 * 1000),
-            ])
+            ]
+            if let idt = idToken { payload["idToken"] = idt }
+            dispatch(requestId: requestId, payload: payload)
             return
         }
         guard let rt = loadRefreshToken() else {
@@ -258,10 +365,15 @@ class ViewController: UIViewController, WKNavigationDelegate, WKScriptMessageHan
         let expiry = Date().addingTimeInterval(expiresIn)
         accessToken = token
         accessTokenExpiry = expiry
+        /* El id_token viaja con cada respuesta de tokens (también al
+         * refrescar): es la credencial de Google para Firebase Auth. */
+        if let idt = obj["id_token"] as? String { idToken = idt }
         if let rt = obj["refresh_token"] as? String { saveRefreshToken(rt) }
         let expiresAtMs = Int64(expiry.timeIntervalSince1970 * 1000)
         if !withProfile {
-            dispatch(requestId: requestId, payload: ["accessToken": token, "expiresAt": expiresAtMs])
+            var payload: [String: Any] = ["accessToken": token, "expiresAt": expiresAtMs]
+            if let idt = idToken { payload["idToken"] = idt }
+            dispatch(requestId: requestId, payload: payload)
             return
         }
         fetchUserInfo(accessToken: token) { [weak self] info in
@@ -276,9 +388,11 @@ class ViewController: UIViewController, WKNavigationDelegate, WKScriptMessageHan
                 "familyName": (info["family_name"] as? String) ?? "",
                 "picture": (info["picture"] as? String) ?? "",
             ]
-            self.dispatch(requestId: requestId, payload: [
+            var payload: [String: Any] = [
                 "profile": profile, "accessToken": token, "expiresAt": expiresAtMs,
-            ])
+            ]
+            if let idt = self.idToken { payload["idToken"] = idt }
+            self.dispatch(requestId: requestId, payload: payload)
         }
     }
 

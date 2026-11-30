@@ -36,6 +36,7 @@ jobs:
           file "$APP/JaredsScrolling"
           test -f "$APP/web/index.html"
           test -f "$APP/web/config.js"
+          test -f "$APP/web/realtime.js"
           test -f "$APP/web/drive.js"
           test -f "$APP/web/app.js"
           if [ -d "$APP/_CodeSignature" ]; then echo "ERROR: app esta firmada"; exit 1; fi

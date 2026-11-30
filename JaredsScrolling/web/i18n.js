@@ -170,7 +170,13 @@
       voiceMsg: "Nota de voz",
       sendPhoto: "Enviar foto",
       attachVoice: "Adjuntar una nota de voz",
-      voiceNote: "Nota de voz"
+      voiceNote: "Nota de voz",
+      recordVoice: "Grabar nota de voz",
+      recordingVoice: "Grabando…",
+      sendingMsg: "Enviando…",
+      onlineNow: "En línea",
+      privPresence: "Quién ve si estoy en línea",
+      micDenied: "Sin permiso de micrófono"
     },
     en: {
       appTagline: "The small network for close friends",
@@ -339,7 +345,13 @@
       voiceMsg: "Voice note",
       sendPhoto: "Send photo",
       attachVoice: "Attach a voice note",
-      voiceNote: "Voice note"
+      voiceNote: "Voice note",
+      recordVoice: "Record voice note",
+      recordingVoice: "Recording…",
+      sendingMsg: "Sending…",
+      onlineNow: "Online",
+      privPresence: "Who can see when I'm online",
+      micDenied: "Microphone permission denied"
     }
   };
 

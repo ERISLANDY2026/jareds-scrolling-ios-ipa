@@ -84,7 +84,7 @@
 var ROOT_FOLDER_ID = '11pz1R3I-AMVYgzBDkAltktEgpa6BrmXE';
 var OAUTH_CLIENT_ID = '782123277941-b2vi3gh4bbc28cgh0inh51ghk64mp484.apps.googleusercontent.com';
 var ADMIN_EMAIL = 'jacoberis@gmail.com';
-var GATEKEEPER_VERSION = 2;
+var GATEKEEPER_VERSION = 3;
 var REQUEST_TTL_MS = 30 * 24 * 3600e3;   /* Batería 2 nº 25: caducan a los 30 días */
 var STORY_TTL_MS = 24 * 3600e3;          /* Batería 2 nº 54 */
 var NOTIF_CAP = 100;                     /* avisos guardados por miembro */
@@ -118,7 +118,8 @@ function doPost(e) {
       setAlbumPrivacy: actionSetAlbumPrivacy_, setPhotoPrivacy: actionSetPhotoPrivacy_,
       stories: actionStories_, addStory: actionAddStory_,
       notifications: actionNotifications_, markNotificationsRead: actionMarkNotificationsRead_,
-      adminMembers: actionAdminMembers_, adminExpel: actionAdminExpel_
+      adminMembers: actionAdminMembers_, adminExpel: actionAdminExpel_,
+      notifyMail: actionNotifyMail_, postPhoto: actionPostPhoto_
     };
     if (!ACTIONS[action]) return jsonOut_({ ok: false, error: 'UNKNOWN_ACTION' });
     var caller = verifyCaller_(payload.accessToken);
@@ -131,7 +132,7 @@ function doPost(e) {
       action !== 'feed' && action !== 'wall' && action !== 'allPosts' &&
       action !== 'canComment' && action !== 'conversations' &&
       action !== 'messages' && action !== 'albums' && action !== 'stories' &&
-      action !== 'notifications' && action !== 'adminMembers';
+      action !== 'notifications' && action !== 'adminMembers' && action !== 'postPhoto';
     if (!mutating) return jsonOut_(ACTIONS[action](payload, caller, members));
     var lock = LockService.getScriptLock();
     lock.waitLock(25000);
@@ -218,7 +219,7 @@ function actionRegister_(payload) {
       since: Date.now(),
       expelled: false,
       privacy: { posts: 'friends', albums: 'friends', friendsList: 'friends',
-                 requests: 'all', emailVis: 'friends' }
+                 requests: 'all', emailVis: 'friends', presenceVis: 'friends' }
     };
 
     /* Su espacio propio dentro de la red: members/<correo>/ con su
@@ -268,7 +269,7 @@ function publicMember_(rec) {
     since: rec.since, expelled: !!rec.expelled,
     isAdmin: rec.email === ADMIN_EMAIL,
     privacy: JSON.parse(JSON.stringify(rec.privacy ||
-      { posts: 'friends', albums: 'friends', friendsList: 'friends', requests: 'all', emailVis: 'friends' }))
+      { posts: 'friends', albums: 'friends', friendsList: 'friends', requests: 'all', emailVis: 'friends', presenceVis: 'friends' }))
   };
 }
 
@@ -736,9 +737,10 @@ function actionUpdateProfile_(payload, caller, members) {
 function actionUpdatePrivacy_(payload, caller, members) {
   var valid = { posts: ['friends', 'network'], albums: ['friends', 'network'],
                 friendsList: ['friends', 'network', 'onlyme'], requests: ['all', 'none'],
-                emailVis: ['nobody', 'friends', 'network'] };
+                emailVis: ['nobody', 'friends', 'network'],
+                presenceVis: ['friends', 'network', 'nobody'] };
   var rec = members[caller];
-  rec.privacy = rec.privacy || { posts: 'friends', albums: 'friends', friendsList: 'friends', requests: 'all', emailVis: 'friends' };
+  rec.privacy = rec.privacy || { posts: 'friends', albums: 'friends', friendsList: 'friends', requests: 'all', emailVis: 'friends', presenceVis: 'friends' };
   var incoming = payload.privacy || {};
   Object.keys(valid).forEach(function (k) {
     if (valid[k].indexOf(incoming[k]) >= 0) rec.privacy[k] = incoming[k];
@@ -966,6 +968,55 @@ function actionMarkNotificationsRead_(payload, caller, members) {
   list.forEach(function (n) { n.read = true; });
   writeJsonIn_(folder, 'notifications.json', list);
   return { ok: true };
+}
+
+/* ============================ v0.5 ============================
+ * Dos acciones ligeras al servicio de la capa de tiempo real:
+ *  - notifyMail: el mensaje ya viajó por Firestore; el portero solo
+ *    presta su canal de correo externo (MailApp con el tope de
+ *    siempre). Sin esto, el aviso por correo moriría con el sondeo.
+ *  - postPhoto: el feed de Firestore pinta MINIATURAS; la foto
+ *    ORIGINAL de un post sigue en Drive y solo se trae al abrirla,
+ *    con la misma exigencia de visibilidad que el muro. */
+
+/* kind: 'message' | 'request'. El actor es el emisor (del token). */
+function actionNotifyMail_(payload, caller, members) {
+  var to = String(payload.to || '').trim().toLowerCase();
+  var kind = String(payload.kind || 'message');
+  if (!members[to] || members[to].expelled || to === caller) {
+    return { ok: false, error: 'MEMBER_NOT_FOUND' };
+  }
+  if (kind !== 'message' && kind !== 'request') return { ok: false, error: 'BAD_KIND' };
+  maybeMail_(to, kind, caller, members);
+  return { ok: true };
+}
+
+/* La foto original (índice 0-based) de un post. Visibilidad: el
+ * autor, sus amigos, el admin, o cualquier miembro si el autor
+ * tiene los posts en «Toda la red». */
+function actionPostPhoto_(payload, caller, members) {
+  var postId = String(payload.postId || '');
+  var index = Number(payload.index || 0);
+  var found = findPost_(caller, postId, members);
+  if (!found) {
+    /* Segunda pasada: posts visibles para toda la red. */
+    Object.keys(members).some(function (author) {
+      if (found) return true;
+      var rec = members[author];
+      if (!rec || rec.expelled) return false;
+      if (!rec.privacy || rec.privacy.posts !== 'network') return false;
+      var stored = readPost_(author, postId);
+      if (stored && !stored.deleted) { found = { author: author, stored: stored }; return true; }
+      return false;
+    });
+  }
+  if (!found) return { ok: false, error: 'POST_NOT_FOUND' };
+  var name = (found.stored.photoFiles || [])[index];
+  if (!name) return { ok: false, error: 'PHOTO_NOT_FOUND' };
+  var folder = postFolder_(found.author, found.stored.id, false);
+  var f = folder ? fileIn_(folder, name) : null;
+  if (!f) return { ok: false, error: 'PHOTO_NOT_FOUND' };
+  return { ok: true, photo: blobToDataUri_(f.getBlob()) };
 }
 
 /* Correo externo (MailApp) con tope: 1 por hora y combinación

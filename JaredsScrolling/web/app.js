@@ -62,6 +62,13 @@
   var NAV = [];           // pila de «atrás» para pantallas superpuestas
   var OPEN_COMMENTS = {}; // postId -> true si los comentarios están abiertos
   var EDIT_POST_ID = null;
+  /* v0.5 — tiempo real: qué está abierto (para repintar solo eso
+   * cuando llega algo por los listeners) y la grabación de voz. */
+  var CHAT_OPEN = null;   // correo del chat abierto (o null)
+  var NOTIF_OPEN = false; // vista de avisos abierta
+  var POST_CACHE = {};    // postId -> post (para abrir la foto original)
+  var VOICE_REC = null;   // {other, startedAt, timer} grabando, o null
+  var presenceTimer = null;
   var publishDraft = { photos: [], albumId: null };
   var registerDraft = { photo: null };
   var fileCb = null;
@@ -316,10 +323,44 @@
     $("#screen-access").style.display = "none";
     $("#screen-app").style.display = "flex";
     buildTabbar();
+    /* v0.5: arranca el tiempo real (si Firebase se resuelve) y el
+     * latido de presencia. Si no arranca, la app sigue por el
+     * portero como en la v0.4 — nada de esto bloquea la entrada. */
+    Drive.onRealtimeEvent = handleRealtimeEvent;
+    if (Drive.startRealtime) Drive.startRealtime(ME.email);
+    if (!presenceTimer) {
+      presenceTimer = setInterval(function () {
+        if (ME && Drive.touchPresence) Drive.touchPresence(ME.email);
+      }, 45000);
+    }
     refreshDirectory().then(function () { showTab("feed"); refreshBell(); });
   }
+  /* Lo que llega por los listeners de Firestore: repintar SOLO lo
+   * que el usuario está mirando, desde la caché del adaptador (sin
+   * peticiones nuevas). Nada de sondeos: esta función solo corre
+   * cuando el transporte avisa de un cambio real. */
+  function handleRealtimeEvent(evt) {
+    if (!ME || !evt) return;
+    if (evt.kind === "notifications") {
+      refreshBell();
+      if (NOTIF_OPEN) renderNotifications(false);
+    } else if (evt.kind === "messages") {
+      if (CHAT_OPEN && evt.convId === window.JSRealtime.convId(ME.email, CHAT_OPEN)) {
+        paintChatMessages(CHAT_OPEN);
+      }
+      refreshBell();
+    } else if (evt.kind === "conversations") {
+      if (TAB === "messages" && !CHAT_OPEN && !NAV.length) renderMessages();
+    } else if (evt.kind === "feed") {
+      var anyComments = Object.keys(OPEN_COMMENTS).some(function (k) { return OPEN_COMMENTS[k]; });
+      if (TAB === "feed" && !NAV.length && !anyComments && !EDIT_POST_ID) renderFeed();
+    } else if (evt.kind === "presence") {
+      if (CHAT_OPEN) paintChatPresence(CHAT_OPEN);
+      else if (TAB === "messages" && !NAV.length) renderMessages();
+    }
+  }
   function showTab(tab) {
-    TAB = tab; NAV = [];
+    TAB = tab; NAV = []; CHAT_OPEN = null; NOTIF_OPEN = false;
     buildTabbar();
     if (tab === "feed") renderFeed();
     else if (tab === "publish") renderPublish();
@@ -338,12 +379,23 @@
   function postPhotosHtml(p) {
     var photos = p.photos || [];
     if (!photos.length) return "";
-    if (photos.length === 1) return '<img class="post-photo" src="' + photos[0] + '" alt="">';
-    return '<div class="post-photos">' + photos.map(function (src) {
-      return '<img src="' + src + '" alt="">';
+    /* v0.5: en el feed se pinta la MINIATURA; al tocarla se trae la
+     * foto original (acción photo-open → Drive.getOriginalPhoto). */
+    if (photos.length === 1) return '<img class="post-photo" data-action="photo-open" data-idx="0" src="' + photos[0] + '" alt="">';
+    return '<div class="post-photos">' + photos.map(function (src, i) {
+      return '<img data-action="photo-open" data-idx="' + i + '" src="' + src + '" alt="">';
     }).join("") + "</div>";
   }
+  /* Visor de foto a pantalla completa con la ORIGINAL. */
+  function openPhotoViewer(src) {
+    if (!src) return;
+    var viewer = $("#story-viewer");
+    viewer.innerHTML = '<img data-testid="photo-full" src="' + src + '" alt="">' +
+      '<button class="btn ghost close" data-action="story-close" data-testid="photo-close">' + esc(t("cancel")) + "</button>";
+    viewer.classList.add("show");
+  }
   function postCard(p) {
+    POST_CACHE[p.id] = p;
     var a = memberOf(p.author);
     var mine = p.author === ME.email;
     var canDelete = mine || ME.email === ADMIN;
@@ -563,6 +615,7 @@
       });
   }
   function renderSearch(freshNav) {
+    NOTIF_OPEN = false;
     LAST_VIEW = function () { renderSearch(false); };
     if (freshNav !== false) NAV.push(function () { showTab(TAB); });
     $("#content").innerHTML = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
@@ -606,6 +659,7 @@
   }
   function renderNotifications(freshNav) {
     LAST_VIEW = function () { renderNotifications(false); };
+    NOTIF_OPEN = true;
     if (freshNav !== false) NAV.push(function () { showTab(TAB); });
     soft(Drive.getNotifications(ME.email), { notifications: [], unread: 0 }).then(function (res) {
       var list = (res && res.notifications) || [];
@@ -629,8 +683,10 @@
   /* ---------------- mensajes ---------------- */
   function renderMessages() {
     LAST_VIEW = renderMessages;
+    NOTIF_OPEN = false;
     Promise.all([soft(Drive.getConversations(ME.email), []), soft(Drive.getFriends(ME.email), []), soft(Drive.getMember(ADMIN), null)]).then(function (res) {
       var convs = res[0], friends = res[1], admin = res[2];
+      var presence = Drive.getPresence ? Drive.getPresence(convs.map(function (c) { return c["with"]; })) : {};
       var html = '<h2 class="sec">' + esc(t("conversations")) + "</h2>";
       /* Canal directo al admin (nº 46): cualquiera puede escribirle
        * aunque no sea su amigo. Es la excepción a «mensajes solo entre
@@ -650,34 +706,118 @@
         var preview = c.last.text || (c.last.photo ? t("photoMsg") : (c.last.audio ? t("voiceMsg") : ""));
         return '<div class="person" data-testid="conversation" data-email="' + esc(c.with) + '" data-action="open-chat" data-email-link="' + esc(c.with) + '">' +
           '<img src="' + c.member.photo + '" alt=""><div class="sp"><div class="nm">' + esc(c.member.name) +
+          (presence[c["with"]] ? '<span class="online-dot" data-testid="presence-dot"></span>' : "") +
           '</div><div class="chat-list-msg">' + esc(preview) + "</div></div>" +
           (c.unread ? '<span class="unread-badge" data-testid="conv-unread">' + c.unread + "</span>" : "") + "</div>";
       }).join("") : '<p class="empty">' + esc(t("noConversations")) + "</p>";
       $("#content").innerHTML = html;
     });
   }
+  function chatMsgsHtml(msgs) {
+    return msgs.map(function (x) {
+      var inner = "";
+      if (x.photo) inner += '<img class="msg-photo" data-testid="msg-photo" src="' + x.photo + '" alt="">';
+      if (x.audio) inner += '<audio class="msg-audio" data-testid="msg-audio" controls src="' + x.audio + '"></audio>';
+      if (x.text) inner += esc(x.text);
+      if (x.pending) inner += '<span class="msg-status" data-testid="msg-status">' + esc(t("sendingMsg")) + "</span>";
+      return '<div class="bubble ' + (x.from === ME.email ? "me" : "them") + (x.pending ? " pending" : "") + '"' +
+        (x.pending ? ' data-testid="msg-pending"' : ' data-testid="msg"') + ">" + inner + "</div>" +
+        (x.from === ME.email && x.seen ? '<div class="msg-seen" data-testid="msg-seen">' + icon("check") + icon("check") + "</div>" : "");
+    }).join("");
+  }
+  /* Repinta SOLO la zona de mensajes del chat abierto (v0.5): así un
+   * mensaje que llega en vivo no destruye lo que el usuario está
+   * escribiendo en la caja. */
+  function paintChatMessages(other) {
+    var box = $("#chat-msgs");
+    if (!box || CHAT_OPEN !== other) return;
+    var nearBottom = (window.innerHeight + window.scrollY) >= (document.body.scrollHeight - 260);
+    Drive.getMessagesLive(ME.email, other).then(function (msgs) {
+      var box2 = $("#chat-msgs");
+      if (!box2 || CHAT_OPEN !== other) return;
+      box2.innerHTML = chatMsgsHtml(msgs);
+      if (nearBottom) window.scrollTo(0, document.body.scrollHeight);
+    });
+  }
+  function paintChatPresence(other) {
+    var el = $("#chat-presence");
+    if (!el || CHAT_OPEN !== other) return;
+    var on = Drive.getPresence && Drive.getPresence([other])[other];
+    el.innerHTML = on ? '<span class="online-dot" data-testid="presence-dot"></span> ' + esc(t("onlineNow")) : "";
+  }
   function renderChat(other, freshNav) {
     LAST_VIEW = function () { renderChat(other, false); };
+    NOTIF_OPEN = false;
+    CHAT_OPEN = other;
     if (freshNav !== false) NAV.push(function () { showTab("messages"); });
     var m = memberOf(other);
     soft(Drive.getMessages(ME.email, other), []).then(function (msgs) {
+      if (CHAT_OPEN !== other) return;
       $("#content").innerHTML = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
-        '<div class="person" style="margin-bottom:14px"><img src="' + m.photo + '" alt=""><div class="sp"><div class="nm">' + esc(m.name) + "</div></div></div>" +
-        '<div id="chat-msgs">' + msgs.map(function (x) {
-          var inner = "";
-          if (x.photo) inner += '<img class="msg-photo" data-testid="msg-photo" src="' + x.photo + '" alt="">';
-          if (x.audio) inner += '<audio class="msg-audio" data-testid="msg-audio" controls src="' + x.audio + '"></audio>';
-          if (x.text) inner += esc(x.text);
-          return '<div class="bubble ' + (x.from === ME.email ? "me" : "them") + '" data-testid="msg">' + inner + "</div>" +
-            (x.from === ME.email && x.seen ? '<div class="msg-seen" data-testid="msg-seen">' + icon("check") + icon("check") + "</div>" : "");
-        }).join("") + "</div>" +
-        '<div class="chat-bar">' +
-        '<button class="icon-btn chat-attach" data-action="chat-photo" data-email="' + esc(other) + '" title="' + esc(t("sendPhoto")) + '">' + icon("camera") + '</button>' +
-        '<button class="icon-btn chat-attach" data-action="chat-voice" data-email="' + esc(other) + '" title="' + esc(t("attachVoice")) + '">' + icon("mic") + '</button>' +
-        '<input data-testid="chat-input" placeholder="' + esc(t("writeMessage")) + '">' +
-        '<button class="btn small" data-action="chat-send" data-email="' + esc(other) + '">' + icon("send") + " " + esc(t("send")) + "</button></div>";
+        '<div class="person" style="margin-bottom:14px"><img src="' + m.photo + '" alt=""><div class="sp"><div class="nm">' + esc(m.name) + "</div>" +
+        '<div class="ph" id="chat-presence"></div></div></div>' +
+        '<div id="chat-msgs">' + chatMsgsHtml(msgs) + "</div>" +
+        '<div id="chat-bar-zone">' + chatBarHtml(other) + "</div>";
+      paintChatPresence(other);
       window.scrollTo(0, document.body.scrollHeight);
     });
+  }
+  function chatBarHtml(other) {
+    return '<div class="chat-bar">' +
+      '<button class="icon-btn chat-attach" data-action="chat-photo" data-email="' + esc(other) + '" title="' + esc(t("sendPhoto")) + '">' + icon("camera") + '</button>' +
+      '<button class="icon-btn chat-attach" data-action="chat-voice" data-email="' + esc(other) + '" title="' + esc(t("recordVoice")) + '">' + icon("mic") + '</button>' +
+      '<input data-testid="chat-input" placeholder="' + esc(t("writeMessage")) + '">' +
+      '<button class="btn small" data-action="chat-send" data-email="' + esc(other) + '">' + icon("send") + " " + esc(t("send")) + "</button></div>";
+  }
+  /* Grabación de nota de voz DENTRO de la app (Fase 2 de la v0.5):
+   * la carcasa graba (AVAudioRecorder por el puente); la barra del
+   * chat se convierte en barra de grabación con tiempo, cancelar y
+   * enviar. Sin carcasa capaz, chat-voice cae al selector de
+   * archivos de la v0.4. */
+  function startVoiceRecording(other) {
+    Drive.voiceRecordStart().then(function () {
+      VOICE_REC = { other: other, startedAt: Date.now(), timer: null };
+      var zone = $("#chat-bar-zone");
+      if (!zone) { Drive.voiceRecordCancel(); VOICE_REC = null; return; }
+      zone.innerHTML = '<div class="chat-bar rec-bar" data-testid="voice-rec">' +
+        '<span class="rec-dot"></span><span class="rec-label">' + esc(t("recordingVoice")) +
+        ' <span id="voice-timer">0:00</span></span>' +
+        '<button class="btn ghost small" data-action="voice-cancel">' + esc(t("cancel")) + "</button>" +
+        '<button class="btn small" data-action="voice-send" data-email="' + esc(other) + '">' + icon("send") + " " + esc(t("send")) + "</button></div>";
+      VOICE_REC.timer = setInterval(function () {
+        var el = $("#voice-timer");
+        if (!el || !VOICE_REC) return;
+        var s = Math.floor((Date.now() - VOICE_REC.startedAt) / 1000);
+        el.textContent = Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2);
+      }, 500);
+    }).catch(function () {
+      /* Sin grabación posible (demo, sin puente o permiso denegado):
+       * se ofrece el adjunto de audio de siempre. */
+      pickAudio(function (dataUrl) {
+        Drive.sendMessage(ME.email, other, "", { audio: dataUrl }).then(function () {
+          NAV.pop();
+          renderChat(other);
+        }).catch(function () { toast(t("genericError")); });
+      });
+    });
+  }
+  function stopVoiceRecording(send) {
+    if (!VOICE_REC) return;
+    var rec = VOICE_REC;
+    VOICE_REC = null;
+    if (rec.timer) clearInterval(rec.timer);
+    if (!send) {
+      Drive.voiceRecordCancel();
+      var zone = $("#chat-bar-zone");
+      if (zone && CHAT_OPEN === rec.other) zone.innerHTML = chatBarHtml(rec.other);
+      return;
+    }
+    Drive.voiceRecordStop().then(function (res) {
+      Drive.sendMessage(ME.email, rec.other, "", { audio: res.audio }).then(function () {
+        NAV.pop();
+        renderChat(rec.other);
+      });
+    }).catch(function () { toast(t("genericError")); });
   }
 
   /* ---------------- perfiles ---------------- */
@@ -710,6 +850,7 @@
   }
   function renderProfile(email, freshNav) {
     if (email === ME.email) { renderMyProfile(true); return; }
+    NOTIF_OPEN = false;
     LAST_VIEW = function () { renderProfile(email, false); };
     if (freshNav !== false) NAV.push(function () { showTab(TAB); });
     Promise.all([soft(Drive.getMember(email), null), directoryList(""), soft(Drive.getWall(ME.email, email), null),
@@ -802,6 +943,7 @@
           privacyRow("friendsList", "privFriends", [["friends", "optFriends"], ["network", "optNetwork"], ["onlyme", "optOnlyMe"]]) +
           privacyRow("requests", "privRequests", [["all", "optAll"], ["none", "optNobody"]]) +
           privacyRow("emailVis", "privEmail", [["nobody", "optNobodySee"], ["friends", "optFriends"], ["network", "optNetwork"]]) +
+          privacyRow("presenceVis", "privPresence", [["friends", "optFriends"], ["network", "optNetwork"], ["nobody", "optNobodySee"]]) +
           '<button class="btn danger" data-action="signout" style="margin-top:8px">' + esc(t("signOut")) + "</button></div>";
         $("#content").innerHTML = html;
         if (!fromNav) window.scrollTo(0, 0);
@@ -819,6 +961,7 @@
 
   /* ---------------- álbum ---------------- */
   function renderAlbum(owner, albumId, freshNav) {
+    NOTIF_OPEN = false;
     LAST_VIEW = function () { renderAlbum(owner, albumId, false); };
     if (freshNav !== false) NAV.push(function () { renderProfile(owner); });
     soft(Drive.getAlbums(ME.email, owner), []).then(function (albums) {
@@ -1105,13 +1248,20 @@
         break;
       }
       case "chat-voice": {
-        var otherVo = el.getAttribute("data-email");
-        pickAudio(function (dataUrl) {
-          Drive.sendMessage(ME.email, otherVo, "", { audio: dataUrl }).then(function () {
-            NAV.pop();
-            renderChat(otherVo);
-          }).catch(function () { toast(t("genericError")); });
-        });
+        /* v0.5: grabar dentro de la app (carcasa); si no se puede,
+         * startVoiceRecording cae al selector de archivos. */
+        startVoiceRecording(el.getAttribute("data-email"));
+        break;
+      }
+      case "voice-cancel": stopVoiceRecording(false); break;
+      case "voice-send": stopVoiceRecording(true); break;
+      case "photo-open": {
+        var cardP = el.closest("[data-post-id]");
+        var postP = cardP ? POST_CACHE[cardP.getAttribute("data-post-id")] : null;
+        if (postP) {
+          Drive.getOriginalPhoto(postP, parseInt(el.getAttribute("data-idx"), 10) || 0)
+            .then(function (src) { openPhotoViewer(src); });
+        }
         break;
       }
       case "notif-open": {
