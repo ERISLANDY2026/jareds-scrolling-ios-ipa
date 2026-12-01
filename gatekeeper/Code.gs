@@ -259,7 +259,7 @@ function actionRegister_(payload) {
       chatPrefs: { readReceipts: true, ringtone: true },
       blocked: [],
       privacy: { posts: 'friends', albums: 'friends', friendsList: 'friends',
-                 requests: 'all', emailVis: 'friends', presenceVis: 'friends' }
+                 requests: 'all', emailVis: 'nobody', presenceVis: 'friends' }
     };
     if (password) {
       record.pwSalt = salt_();
@@ -299,7 +299,15 @@ function actionLookup_(payload) {
   var members = readMembers_();
   var allowed = (caller === target) || (caller === ADMIN_EMAIL) || !!members[caller];
   if (!allowed) return { ok: false, error: 'FORBIDDEN' };
-  return { ok: true, member: members[target] || null };
+  /* Arreglo build 16 (P1, lado portero): el registro CRUDO (con
+   * fecha de nacimiento, bloqueos y los hash/sal de credenciales)
+   * solo lo recibe el PROPIO miembro o el admin; para cualquier
+   * otro miembro, la consulta devuelve la proyección pública.
+   * (Copia del repo: el despliegue en el editor es manual.) */
+  if (caller === target || caller === ADMIN_EMAIL) {
+    return { ok: true, member: members[target] || null };
+  }
+  return { ok: true, member: publicMember_(members[target]) };
 }
 
 /* ============================ proyecciones ============================
@@ -313,21 +321,24 @@ function actionLookup_(payload) {
  * ≤1000 px; queda documentado como límite de escala en el informe. */
 function publicMember_(rec) {
   if (!rec) return null;
+  /* Arreglo build 16 (P1, lado portero): la proyección pública
+   * ya NO lleva las preferencias de avisos/chat de su dueño (son
+   * suyas, no del directorio); quien las necesita del lado del
+   * servidor las lee del registro crudo, no de esta proyección.
+   * Y emailVis nace en 'nobody' (nota d): el correo solo se
+   * muestra si su dueño lo activa en Privacidad.
+   * OJO: este cambio vive en la COPIA del repo — el portero en
+   * producción se pega a mano en el editor de Apps Script. */
   return {
     email: rec.email, name: rec.name, lastName: rec.lastName || '',
     username: rec.username || '', phrase: rec.phrase || '', photo: rec.photo,
     cover: rec.cover || '',
-    notifPrefs: JSON.parse(JSON.stringify(rec.notifPrefs ||
-      { messages: true, calls: true, friendPosts: true, requests: true,
-        likesComments: true, adminAnnouncements: true })),
-    chatPrefs: JSON.parse(JSON.stringify(rec.chatPrefs ||
-      { readReceipts: true, ringtone: true })),
     since: rec.since, expelled: !!rec.expelled,
     hasPassword: !!rec.pwHash,
     pubFolderId: rec.pubFolderId || '',
     isAdmin: rec.email === ADMIN_EMAIL,
     privacy: JSON.parse(JSON.stringify(rec.privacy ||
-      { posts: 'friends', albums: 'friends', friendsList: 'friends', requests: 'all', emailVis: 'friends', presenceVis: 'friends' }))
+      { posts: 'friends', albums: 'friends', friendsList: 'friends', requests: 'all', emailVis: 'nobody', presenceVis: 'friends' }))
   };
 }
 
@@ -833,7 +844,7 @@ function actionUpdatePrivacy_(payload, caller, members) {
                 emailVis: ['nobody', 'friends', 'network'],
                 presenceVis: ['friends', 'network', 'nobody'] };
   var rec = members[caller];
-  rec.privacy = rec.privacy || { posts: 'friends', albums: 'friends', friendsList: 'friends', requests: 'all', emailVis: 'friends', presenceVis: 'friends' };
+  rec.privacy = rec.privacy || { posts: 'friends', albums: 'friends', friendsList: 'friends', requests: 'all', emailVis: 'nobody', presenceVis: 'friends' };
   var incoming = payload.privacy || {};
   Object.keys(valid).forEach(function (k) {
     if (valid[k].indexOf(incoming[k]) >= 0) rec.privacy[k] = incoming[k];

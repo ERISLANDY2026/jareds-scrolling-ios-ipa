@@ -249,7 +249,7 @@
                     * friendsList:  'friends' | 'network' | 'onlyme'
                     * requests:     'all' | 'none' (pausar solicitudes)
                     * emailVis:     'nobody' | 'friends' | 'network' */
-                   privacy: { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "friends", presenceVis: "friends" } };
+                   privacy: { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "nobody", presenceVis: "friends" } };
     }
     member("jacoberis@gmail.com", "Erislandy", "Guerra", "erislandy", "1988-03-14", "Papá de Jared. Aquí mando yo 😄", "E", 262, 60);
     member("jared@demo.local", "Jared", "Guerra", "jared", "2017-06-22", "Me encanta el béisbol ⚾", "J", 205, 58);
@@ -392,7 +392,7 @@
              expelled: !!m.expelled,
              notifPrefs: JSON.parse(JSON.stringify(m.notifPrefs || { messages: true, calls: true, friendPosts: true, requests: true, likesComments: true, adminAnnouncements: true })),
              chatPrefs: JSON.parse(JSON.stringify(m.chatPrefs || { readReceipts: true, ringtone: true })),
-             privacy: JSON.parse(JSON.stringify(m.privacy || { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "friends", presenceVis: "friends" })),
+             privacy: JSON.parse(JSON.stringify(m.privacy || { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "nobody", presenceVis: "friends" })),
              /* v0.7: SOLO el dato de si hay contraseña fijada; el
               * hash y la sal jamás salen del registro interno. */
              hasPassword: !!m.pwHash };
@@ -616,7 +616,7 @@
     var m = { email: email, name: first + " " + last, lastName: last, username: username,
               birthdate: data.birthdate, phrase: "", photo: data.photo,
               since: Date.now(), expelled: false,
-              privacy: { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "friends", presenceVis: "friends" } };
+              privacy: { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "nobody", presenceVis: "friends" } };
     /* v0.7: contraseña de la red fijada al unirse (hash con sal,
      * nunca en claro — mismo contrato que el portero). */
     if (data.password) {
@@ -1624,6 +1624,17 @@
     this._echoComments = {};      // postId -> [comentarios míos en vuelo]
     this._callCache = {};         // callId -> documento de llamada
     this._myBlocked = null;       // [emails] bloqueados por mí (espejo)
+    /* Arreglo build 16: mi documento privado (memberPrivate) y la
+     * siembra REAL de la caché de amigos. _friendsSeeded solo es
+     * true cuando _friendsCache nació del documento real del
+     * directorio, de una escritura deliberada (aceptar solicitud,
+     * reconciliación, reparación) — nunca de una foto local ni de
+     * un arranque en frío. El espejo SOLO escribe «friends» desde
+     * una caché sembrada o desde el documento real: jamás desde
+     * una caché fría (la causa raíz del bug de la amistad). */
+    this._myPrivateRt = null;     // mi doc de memberPrivate (crudo) o null
+    this._privSeen = false;       // el listener privado ya entregó
+    this._friendsSeeded = false;  // _friendsCache viene de fuente real
     this.onActionError = null;    // la app pone aquí el aviso de fallos en 2º plano
   }
   /* Aviso a la app de que una acción en segundo plano falló (la UI
@@ -2051,7 +2062,7 @@
         var m = { email: email, name: first + " " + last, lastName: last, username: username,
                   birthdate: data.birthdate, phrase: "", photo: data.photo,
                   since: Date.now(), expelled: false,
-                  privacy: { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "friends" } };
+                  privacy: { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "nobody" } };
         if (data.password) {
           if (String(data.password).length < 6) throw new Error("PASSWORD_TOO_SHORT");
           m.pwSalt = saltHex();
@@ -2092,14 +2103,21 @@
    * real queda la vía del portero de la v0.4, intacta. */
   GoogleDriveAdapter.prototype._projFromDoc = function (doc) {
     if (!doc) return null;
+    /* Arreglo build 16 (P1 + nota d): la proyección pública ya NO
+     * trae fecha de nacimiento, bloqueados, votos, guardados,
+     * listas de chat, mejores amigos ni preferencias — viven en
+     * memberPrivate de cada dueño. Lo único de cumpleaños que el
+     * público ve es bdayMD («MM-DD», sin año ni día exacto… el día
+     * y el mes son lo que la función de cumpleaños necesita).
+     * Y emailVis nace en «nobody»: el correo solo se muestra si
+     * su dueño lo activa en Privacidad (regla del dueño). */
     return { email: doc.email, name: doc.name || "", lastName: doc.lastName || "",
              username: doc.username || "", phrase: doc.phrase || "", photo: doc.photo || "",
              cover: doc.cover || null, since: doc.since || 0, expelled: !!doc.expelled,
              isAdmin: doc.email === window.JS_CONFIG.ADMIN_EMAIL,
              hasPassword: !!doc.hasPassword,
-             notifPrefs: JSON.parse(JSON.stringify(doc.notifPrefs || { messages: true, calls: true, friendPosts: true, requests: true, likesComments: true, adminAnnouncements: true })),
-             chatPrefs: JSON.parse(JSON.stringify(doc.chatPrefs || { readReceipts: true, ringtone: true })),
-             privacy: JSON.parse(JSON.stringify(doc.privacy || { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "friends", presenceVis: "friends" })) };
+             bdayMD: doc.bdayMD || "",
+             privacy: JSON.parse(JSON.stringify(doc.privacy || { posts: "friends", albums: "friends", friendsList: "friends", requests: "all", emailVis: "nobody", presenceVis: "friends" })) };
   };
   GoogleDriveAdapter.prototype._myDocRt = function () {
     return (this._membersRt && this._me) ? (this._membersRt[this._me] || null) : null;
@@ -2109,10 +2127,35 @@
     if (doc && doc.friends) return doc.friends.slice();
     return (this._friendsCache || []).slice();
   };
+  /* Mis preferencias de avisos/chat: viven en MI documento
+   * privado (build 16); el registro del portero (mi caché de
+   * miembro) queda como respaldo de arranque. */
+  GoogleDriveAdapter.prototype._myNotifPrefs = function () {
+    if (this._myPrivateRt && this._myPrivateRt.notifPrefs) return this._myPrivateRt.notifPrefs;
+    var mine = this._me ? this._memberCache[this._me] : null;
+    return (mine && mine.notifPrefs) || null;
+  };
+  GoogleDriveAdapter.prototype._myChatPrefs = function () {
+    if (this._myPrivateRt && this._myPrivateRt.chatPrefs) return this._myPrivateRt.chatPrefs;
+    var mine = this._me ? this._memberCache[this._me] : null;
+    return (mine && mine.chatPrefs) || null;
+  };
+  /* Mi lista de bloqueados conocida en este aparato: el espejo
+   * _myBlocked (del portero) o mi documento privado. */
+  GoogleDriveAdapter.prototype._myBlockedList = function () {
+    if (this._myBlocked) return this._myBlocked;
+    if (this._myPrivateRt && Array.isArray(this._myPrivateRt.blocked)) return this._myPrivateRt.blocked;
+    return null;
+  };
   GoogleDriveAdapter.prototype._blockedEitherRt = function (a, b) {
-    if (!this._membersRt) return false;
-    var da = this._membersRt[a] || {}, db = this._membersRt[b] || {};
-    return (da.blocked || []).indexOf(b) >= 0 || (db.blocked || []).indexOf(a) >= 0;
+    /* Build 16: los bloqueos de OTROS ya no se pueden leer en su
+     * documento público (son privados); en el cliente solo se
+     * prueba MI lado — el contrario lo aplica el servidor (las
+     * reglas leen memberPrivate con get()). */
+    var mine = this._myBlockedList() || [];
+    if (a === this._me) return mine.indexOf(b) >= 0;
+    if (b === this._me) return mine.indexOf(a) >= 0;
+    return false;
   };
   /* Relación mía con otro, con la misma semántica que el portero:
    * friend / outgoing / incoming / none; las solicitudes con más de
@@ -2130,11 +2173,14 @@
   GoogleDriveAdapter.prototype.getDirectory = function (me) {
     var self = this;
     if (this._rt && this._membersRt) {
-      var myBlocked = (this._myDocRt() || {}).blocked || [];
+      /* Build 16: solo MI lista de bloqueados es consultable en
+       * el cliente (la ajena es privada; el servidor la aplica en
+       * mensajes/llamadas/solicitudes igualmente). */
+      var myBlocked = this._myBlockedList() || [];
       var list = Object.keys(this._membersRt).map(function (e) { return self._membersRt[e]; })
         .filter(function (d) {
           return d.email !== me && !d.expelled &&
-            myBlocked.indexOf(d.email) < 0 && (d.blocked || []).indexOf(me) < 0;
+            myBlocked.indexOf(d.email) < 0;
         })
         .map(function (d) {
           var pub = self._projFromDoc(d);
@@ -2159,6 +2205,7 @@
           return pub;
         });
       this._friendsCache = friends.map(function (m) { return m.email; });
+      this._friendsSeeded = true; /* nació de mi documento real */
       return Promise.resolve(friends);
     }
     /* v0.9.2: sin tiempo real, los amigos salen de la caché local
@@ -2262,6 +2309,7 @@
             var friends = self._friendsRt();
             if (friends.indexOf(req.from) < 0) friends.push(req.from);
             self._friendsCache = friends;
+            self._friendsSeeded = true; /* escritura deliberada */
             return self._rt.transport.updateMyMember({ friends: friends }).then(function () {
               self._rtNotify(req.from, { type: "request_accepted", from: me });
               self._ensureFeedListener();
@@ -2337,6 +2385,7 @@
                 location: post.location || null, ts: post.ts,
                 thumbs: thumbs, photoCount: photos.length,
                 media: media, videoPoster: poster, poll: post.poll || null,
+                pollCounts: post.poll ? post.poll.options.map(function () { return 0; }) : null,
                 likes: [], reactions: {}, comments: [],
                 edited: false, deleted: false
               });
@@ -3074,28 +3123,18 @@
   GoogleDriveAdapter.prototype._ensureStoriesListener = function () {
     if (!this._rt || !this._me) return;
     var authors = [this._me].concat(this._friendsCache || []);
-    /* build 15: autores AMIGOS en cuya lista de mejores amigos
-     * estoy yo (su documento del directorio lo dice). El
-     * transporte los necesita para suscribir SOLO las historias
-     * 'close' que la regla me deja leer: una consulta por autor a
-     * secas traería también las restringidas ajenas y Firestore
-     * denegaría el listener ENTERO (las reglas no son filtros —
-     * la lección de la v0.9.1). La clave del listener incluye
-     * ambas listas: si un amigo me añade o me quita de su lista,
-     * el directorio cambia y la suscripción se rehace sola. */
-    var docs = this._membersRt || {};
-    var me = this._me;
-    var closeAuthors = (this._friendsCache || []).filter(function (e) {
-      return ((docs[e] || {}).closeFriends || []).indexOf(me) >= 0;
-    });
-    var key = authors.slice().sort().join(",") + "|" + closeAuthors.slice().sort().join(",");
+    /* Build 16: la lista de mejores amigos de cada autor es
+     * PRIVADA (memberPrivate): ya no se puede calcular desde el
+     * directorio quién me tiene en la suya. El transporte pide
+     * las historias 'close' con UNA subconsulta por amigo: la
+     * regla deja pasar las de los autores que sí me tienen y
+     * deniega en silencio las demás (ver realtime.js). La clave
+     * del listener es solo la lista de autores. */
+    var key = authors.slice().sort().join(",");
     if (key === this._storiesKey && this._storiesDocs !== null) return;
     this._storiesKey = key;
     var self = this;
     try {
-      if (typeof this._rt.transport.setStoryCloseAuthors === "function") {
-        this._rt.transport.setStoryCloseAuthors(closeAuthors);
-      }
       this._rt.transport.onStories(authors, function (docs2) {
         self._storiesDocs = docs2 || [];
         self._emit({ kind: "feed" });
@@ -3160,8 +3199,7 @@
     reaction: "likesComments", comment: "likesComments", announcement: "adminAnnouncements",
     birthday: "birthdays" };
   GoogleDriveAdapter.prototype._filterNotifs = function (me, items) {
-    var mine = this._memberCache[me];
-    var prefs = (mine && mine.notifPrefs) || {};
+    var prefs = this._myNotifPrefs() || {};
     return (items || []).filter(function (n) {
       var key = NOTIF_TYPE_PREF[n.type];
       return !key || prefs[key] !== false;
@@ -3175,23 +3213,44 @@
     var self = this;
     return this._gatekeeper("updatePrefs", { prefs: prefs || {} }).then(function (res) {
       if (res.member) self._memberCache[me] = res.member;
+      /* Build 16: las preferencias también viven en MI documento
+       * privado (fuente de _filterNotifs/notifySelf sin exponerlas
+       * en el documento público). */
+      if (self._rt && typeof self._rt.transport.putMyPrivate === "function") {
+        var priv = {};
+        if (prefs && prefs.notifPrefs) priv.notifPrefs = prefs.notifPrefs;
+        if (prefs && prefs.chatPrefs) priv.chatPrefs = prefs.chatPrefs;
+        if (Object.keys(priv).length) {
+          if (!self._myPrivateRt) self._myPrivateRt = {};
+          Object.keys(priv).forEach(function (k) { self._myPrivateRt[k] = priv[k]; });
+          self._rt.transport.putMyPrivate(priv).catch(function () {});
+        }
+      }
       self._mirrorMember();
       return res.member;
     });
   };
   /* ================= v0.9.4: mis datos propios =================
-   * Viven en MI documento de miembro de Firestore (merge sobre mi
-   * propio doc: las reglas ya lo permiten, sin tocar el servidor) y
-   * se reflejan al instante en las copias locales (_myExtrasRt, el
-   * doc crudo del directorio y una caché localStorage de arranque)
-   * para que el espejo (_mirrorMember, que reescribe mi documento
-   * ENTERO con su lista fija de campos) jamás los pise con valores
-   * viejos: el espejo los lee de _extrasKnown y los lleva consigo. */
+   * Build 16 (P1): viven en MI documento PRIVADO memberPrivate
+   * (merge sobre mi propio doc privado: las reglas solo dejan
+   * leerlo a su dueño) y se reflejan al instante en las copias
+   * locales (_myExtrasRt, _myPrivateRt y una caché localStorage
+   * de arranque). El espejo público ya NO los lleva: su única
+   * huella pública es bdayMD («MM-DD») derivado de mi fecha.
+   * Migración: los documentos públicos anteriores al build 16
+   * aún pueden traer los campos; _extrasKnown los adopta de mi
+   * PROPIO documento público mientras existan (ventana de
+   * transición) y el primer espejo nuevo los retira de ahí. */
   GoogleDriveAdapter.prototype._extrasLsKey = function () {
     return "js_myextras_v1_" + (this._me || "");
   };
   GoogleDriveAdapter.prototype._extrasKnown = function () {
     if (this._myExtrasRt) return this._myExtrasRt;
+    if (this._myPrivateRt && (this._myPrivateRt.savedPosts || this._myPrivateRt.chatLists ||
+        this._myPrivateRt.pollVotes || this._myPrivateRt.birthdate || this._myPrivateRt.closeFriends)) {
+      this._myExtrasRt = extrasFrom(this._myPrivateRt);
+      return this._myExtrasRt;
+    }
     var raw = (this._membersRt || {})[this._me || ""];
     if (raw && (raw.savedPosts || raw.chatLists || raw.pollVotes || raw.birthdate || raw.closeFriends)) {
       this._myExtrasRt = extrasFrom(raw);
@@ -3206,12 +3265,10 @@
   GoogleDriveAdapter.prototype._stashExtras = function (ex) {
     this._myExtrasRt = ex;
     try { localStorage.setItem(this._extrasLsKey(), JSON.stringify(ex)); } catch (e) {}
-    var raw = (this._membersRt || {})[this._me || ""];
-    if (raw) {
-      raw.birthdate = ex.birthdate; raw.savedPosts = ex.savedPosts;
-      raw.chatLists = ex.chatLists; raw.pollVotes = ex.pollVotes;
-      raw.closeFriends = ex.closeFriends;
-    }
+    if (!this._myPrivateRt) this._myPrivateRt = {};
+    this._myPrivateRt.birthdate = ex.birthdate; this._myPrivateRt.savedPosts = ex.savedPosts;
+    this._myPrivateRt.chatLists = ex.chatLists; this._myPrivateRt.pollVotes = ex.pollVotes;
+    this._myPrivateRt.closeFriends = ex.closeFriends;
   };
   GoogleDriveAdapter.prototype.getMyExtras = function (me) {
     var ex = this._extrasKnown();
@@ -3229,38 +3286,86 @@
     keys.forEach(function (k) { if (patch[k] !== undefined) next[k] = patch[k]; });
     next = extrasFrom(next);
     this._stashExtras(next);
-    if (this._rt) {
+    if (this._rt && typeof this._rt.transport.putMyPrivate === "function") {
       var write = {};
       keys.forEach(function (k) { if (patch[k] !== undefined) write[k] = next[k]; });
       /* La copia local ya manda (optimismo); si la escritura falla,
        * el espejo posterior lleva igualmente los valores locales. */
-      return this._rt.transport.updateMyMember(write).then(function () { return next; },
+      return this._rt.transport.putMyPrivate(write).then(function () { return next; },
         function () { return next; });
     }
     return Promise.resolve(next);
   };
-  /* v0.9.4: resultados de una encuesta contados en vivo desde los
-   * documentos crudos del directorio (cada voto vive en el doc de
-   * su votante). Síncrono, desde la caché del listener. */
+  /* Build 16: resultados de una encuesta SIN leer los votos de
+   * nadie: el documento del post lleva los conteos agregados
+   * (pollCounts, que cada voto ajusta con mutatePost) y MI voto
+   * sale de mis extras privados. Los posts legados sin pollCounts
+   * se cuentan una última vez desde los documentos del directorio
+   * que aún traigan pollVotes (ventana de transición pre-build
+   * 16); en cuanto el post recibe un voto nuevo, nace su
+   * pollCounts y manda él. */
   GoogleDriveAdapter.prototype.getPollResults = function (postId) {
-    var counts = [], mine = null, total = 0, me = this._me;
+    var post = this._fsPost(postId);
+    var ex = this._extrasKnown();
+    var mine = (ex && typeof ex.pollVotes[postId] === "number") ? ex.pollVotes[postId] : null;
+    if (post && Array.isArray(post.pollCounts)) {
+      var counts = post.pollCounts.slice(), total = 0;
+      counts.forEach(function (n) { total += (n || 0); });
+      return { counts: counts, mine: mine, total: total };
+    }
+    var counts2 = [], total2 = 0, me = this._me;
     var docs = this._membersRt || {};
     Object.keys(docs).forEach(function (e) {
       var v = ((docs[e] || {}).pollVotes || {})[postId];
       if (typeof v === "number") {
-        counts[v] = (counts[v] || 0) + 1; total++;
-        if (e === me) mine = v;
+        counts2[v] = (counts2[v] || 0) + 1; total2++;
+        if (e === me && mine === null) mine = v;
       }
     });
-    return { counts: counts, mine: mine, total: total };
+    return { counts: counts2, mine: mine, total: total2 };
   };
   GoogleDriveAdapter.prototype.votePoll = function (me, postId, idx) {
     var cur = this._extrasKnown() || emptyExtras();
+    var prev = (typeof cur.pollVotes[postId] === "number") ? cur.pollVotes[postId] : null;
     var votes = {};
     Object.keys(cur.pollVotes).forEach(function (k) { votes[k] = cur.pollVotes[k]; });
     votes[postId] = idx;
     var self = this;
-    return this.updateMyExtras(me, { pollVotes: votes }).then(function () {
+    /* Build 16: mi voto queda en MIS extras privados y el CONTEO
+     * agregado vive en el post (pollCounts): ajusto el conteo con
+     * mutatePost (la regla admite a quien puede ver el post tocar
+     * SOLO ese campo) y solo entonces fijo mi voto. Si el conteo
+     * falla, mi voto no se mueve y la app avisa — antes el voto se
+     * escribía en mi documento público y cualquiera podía contar
+     * los votos de todos, voto a voto. Los posts legados sin
+     * pollCounts nacen su conteo con el primer voto nuevo: se
+     * siembra desde el conteo de transición y se ajusta. */
+    var post = this._fsPost(postId);
+    var countsJob = Promise.resolve(null);
+    if (this._rt && post && post.poll) {
+      var base = Array.isArray(post.pollCounts) ? post.pollCounts.slice()
+        : (function () {
+            var r = self.getPollResults(postId);
+            var arr = [];
+            (post.poll.options || []).forEach(function (_, i) { arr[i] = r.counts[i] || 0; });
+            return arr;
+          })();
+      countsJob = this._rt.transport.mutatePost(postId, function (doc, by) {
+        if (!doc.poll) return null;
+        var c = Array.isArray(doc.pollCounts) ? doc.pollCounts.slice() : base.slice();
+        (doc.poll.options || []).forEach(function (_, i) { if (typeof c[i] !== "number") c[i] = 0; });
+        if (prev !== null && prev !== idx && c[prev] > 0) c[prev] = c[prev] - 1;
+        if (prev !== idx) c[idx] = (c[idx] || 0) + 1;
+        doc.pollCounts = c;
+        return doc;
+      }).then(function (doc) {
+        if (doc) post.pollCounts = doc.pollCounts;
+        return doc;
+      });
+    }
+    return countsJob.then(function () {
+      return self.updateMyExtras(me, { pollVotes: votes });
+    }).then(function () {
       return self.getPollResults(postId);
     });
   };
@@ -3318,10 +3423,13 @@
     });
     return Promise.resolve(out);
   };
-  /* v0.9.4: cumpleaños de MIS amigos (la fecha vive en el documento
-   * de cada miembro desde el alta de la v0.9.4; los documentos
-   * anteriores no la traen y esos amigos no aparecen hasta que la
-   * fijen en sus Ajustes). */
+  /* v0.9.4: cumpleaños de MIS amigos. Build 16: la fecha COMPLETA
+   * es privada (memberPrivate de cada uno); el documento público
+   * solo lleva bdayMD («MM-DD») — día y mes bastan para felicitar
+   * sin exponer la fecha entera. La forma devuelta conserva
+   * «birthdate» con un año neutro (2000) para la capa de app.
+   * Los documentos de transición que aún traigan la fecha entera
+   * se aceptan tal cual. */
   GoogleDriveAdapter.prototype.getFriendBirthdays = function (me) {
     var docs = this._membersRt || {};
     var mine = docs[me] || {};
@@ -3329,7 +3437,9 @@
     var out = [];
     (friends || []).forEach(function (e) {
       var d = docs[e];
-      if (d && d.birthdate) out.push({ email: e, birthdate: d.birthdate });
+      if (!d) return;
+      if (d.bdayMD) out.push({ email: e, birthdate: "2000-" + d.bdayMD });
+      else if (d.birthdate) out.push({ email: e, birthdate: d.birthdate });
     });
     return Promise.resolve(out);
   };
@@ -3337,8 +3447,8 @@
    * (bday_<amigo>_<año>): una vez por amigo y año aunque lo pidan
    * dos aparatos, y respetando mi preferencia «birthdays». */
   GoogleDriveAdapter.prototype.notifyBirthday = function (me, friendEmail) {
-    var mine = this._memberCache[me];
-    if (mine && mine.notifPrefs && mine.notifPrefs.birthdays === false) return Promise.resolve(false);
+    var prefs = this._myNotifPrefs();
+    if (prefs && prefs.birthdays === false) return Promise.resolve(false);
     if (!this._rt) return Promise.resolve(false);
     var id = "bday_" + String(friendEmail).replace(/[^a-z0-9]/gi, "_") + "_" + new Date().getFullYear();
     var items = (this._notifCache && this._notifCache.items) || [];
@@ -3430,11 +3540,21 @@
            * escribir sin miedo a pisar datos propios desconocidos) y
            * mis datos propios se adoptan del documento real si aún
            * no los conocía este aparato. */
+          var firstDelivery = !self._membersRtSeen;
           self._membersRtSeen = true;
           var myRawDoc = map[email];
           if (myRawDoc && !self._myExtrasRt &&
               (myRawDoc.savedPosts || myRawDoc.chatLists || myRawDoc.pollVotes || myRawDoc.birthdate || myRawDoc.closeFriends)) {
             self._stashExtras(extrasFrom(myRawDoc));
+          }
+          /* Build 16: la PRIMERA entrega siembra la caché de
+           * amigos desde mi documento REAL y la marca sembrada:
+           * es la fuente que el espejo tiene permitida. Las
+           * entregas siguientes no la pisan (las escrituras
+           * deliberadas la mantienen; el eco llega por el doc). */
+          if (firstDelivery && myRawDoc && Array.isArray(myRawDoc.friends)) {
+            self._friendsCache = myRawDoc.friends.slice();
+            self._friendsSeeded = true;
           }
           var changed = JSON.stringify(Object.keys(map).sort()) !==
                         JSON.stringify(Object.keys(self._membersRt || {}).sort()) ||
@@ -3443,6 +3563,12 @@
           /* v0.9.2 (Frente 5): con el directorio ya en mano, se
            * enganchan de una vez TODOS los listeners vivos. */
           self._ensureLiveListeners();
+          if (firstDelivery) {
+            /* Recién ahora el espejo puede escribir (regla dura
+             * nº 1) y corre la restauración de amistades. */
+            self._mirrorMember();
+            self._repairFriendsFromMaster();
+          }
           if (changed) {
             self._emit({ kind: "directory" });
             /* v0.8: si el directorio cambió (altas/bajas/expulsiones),
@@ -3455,11 +3581,22 @@
         tr.onRequests(email, function (list) {
           self._requestsRt = list || [];
           (self._requestsRt || []).forEach(function (r) {
-            if (r.from === email && r.status === "accepted") {
+            /* Reconciliación en AMBOS sentidos (build 16): una
+             * solicitud aceptada — la haya enviado yo o me la
+             * hayan enviado — garantiza la amistad en MI
+             * documento; si el espejo la borró, aquí se sana sola
+             * en cuanto el listener habla. */
+            var other = null;
+            if (r.status === "accepted") {
+              if (r.from === email) other = r.to;
+              else if (r.to === email) other = r.from;
+            }
+            if (other) {
               var mine = self._friendsRt();
-              if (mine.indexOf(r.to) < 0) {
-                mine.push(r.to);
+              if (mine.indexOf(other) < 0) {
+                mine.push(other);
                 self._friendsCache = mine;
+                self._friendsSeeded = true;
                 tr.updateMyMember({ friends: mine }).catch(function () {});
                 self._ensureFeedListener();
                 self._mirrorMember();
@@ -3467,6 +3604,22 @@
             }
           });
           self._emit({ kind: "directory" });
+        });
+      } catch (e) {}
+      /* Build 16: MI documento privado — mis extras, mis
+       * bloqueados y mis preferencias viven aquí y solo yo los
+       * leo. Al llegar, se adoptan como fuente local (sin pisar
+       * lo que este aparato ya hubiera cambiado en caliente). */
+      try {
+        tr.onMyPrivate(function (doc) {
+          self._privSeen = true;
+          if (!doc) { self._myPrivateRt = self._myPrivateRt || {}; return; }
+          var hadExtras = !!self._myExtrasRt;
+          self._myPrivateRt = doc;
+          if (!hadExtras && (doc.savedPosts || doc.chatLists || doc.pollVotes || doc.birthdate || doc.closeFriends)) {
+            self._stashExtras(extrasFrom(doc));
+          }
+          if (!self._myBlocked && Array.isArray(doc.blocked)) self._myBlocked = doc.blocked.slice();
         });
       } catch (e) {}
       self._mirrorMember();
@@ -3495,7 +3648,11 @@
       /* v0.6: mis llamadas (timbre entrante) y mi lista de
        * bloqueados (el espejo la necesita para las reglas). */
       try { self.watchMyCalls(function () {}); } catch (e) {}
-      self.getBlocked(email).catch(function () {});
+      self.getBlocked(email).then(function () {
+        /* Con los bloqueados ya conocidos, el espejo los lleva a
+         * mi documento privado (build 16). */
+        self._mirrorMember();
+      }).catch(function () {});
       return true;
     }).catch(function () { self._rtStarting = null; return false; });
     this._rtStarting = p;
@@ -3507,6 +3664,9 @@
     this._rt = null;
     /* v0.9.4: los datos propios son de ESTA sesión y cuenta. */
     this._myExtrasRt = null; this._membersRtSeen = false;
+    /* Build 16: el documento privado y la siembra de amigos
+     * también son de esta sesión y cuenta. */
+    this._myPrivateRt = null; this._privSeen = false; this._friendsSeeded = false;
     this._msgCache = {}; this._msgListeners = {}; this._openConv = null;
     this._convCache = null; this._notifCache = null; this._feedCache = null;
     this._wallCache = {}; this._wallListeners = {}; this._allPostsCache = null;
@@ -3667,33 +3827,42 @@
    * lectura rápida para reglas y presencia). */
   GoogleDriveAdapter.prototype._mirrorMember = function () {
     if (!this._rt || !this._me) return;
+    /* ARREGLO build 16 (bug de la amistad + P1) — dos reglas duras:
+     *  1. NUNCA se espeja antes de la primera entrega del
+     *     directorio: sin el documento real delante, cualquier
+     *     lista que se escriba es una invención de la caché fría.
+     *  2. «friends» SOLO sale de una caché sembrada desde fuente
+     *     real (_friendsSeeded) o del documento real del
+     *     directorio — jamás de «(_friendsCache || [])» a secas:
+     *     esa expresión, con la caché fría, escribió friends: []
+     *     sobre la amistad real de Erislandy con Jared.
+     * Y el documento PÚBLICO ya no lleva ningún dato privado: los
+     * privados viajan a memberPrivate con merge (putMyPrivate) y
+     * solo con los campos conocidos en ese momento. */
+    if (!this._membersRtSeen) return;
     var self = this;
     var me = this._me;
     var known = this._memberCache[me];
     var build = function (m) {
       if (!m) return;
-      /* v0.9.4: el espejo reescribe mi documento ENTERO con su lista
-       * de campos; si aún no conozco mis datos propios (birthdate,
-       * savedPosts, chatLists, pollVotes) y el directorio no ha
-       * hablado ni una primera vez, escribir ahora los pisaría con
-       * valores por defecto. Se espera: el espejo corre de nuevo
-       * con cada cambio del directorio y tras cada acción. */
+      var rawDoc = (self._membersRt || {})[me] || {};
       var ex = self._extrasKnown();
-      if (!ex && !self._membersRtSeen) return;
-      ex = ex || emptyExtras();
+      var friendsVal;
+      if (self._friendsSeeded && self._friendsCache) friendsVal = self._friendsCache.slice();
+      else if (Array.isArray(rawDoc.friends)) friendsVal = rawDoc.friends.slice();
+      else if (self._friendsCache) friendsVal = self._friendsCache.slice();
+      else friendsVal = [];
+      /* Cumpleaños público: solo «MM-DD», derivado de mi fecha
+       * privada si la conozco; si no, se conserva el del doc. */
+      var bday = (ex && ex.birthdate) || (self._myPrivateRt && self._myPrivateRt.birthdate) || null;
+      var bdayMD = bday ? String(bday).slice(5) : (rawDoc.bdayMD || "");
       self._rt.transport.putMember({
         email: m.email, name: m.name, lastName: m.lastName || "",
         username: m.username || "", phrase: m.phrase || "", photo: m.photo,
         cover: m.cover || null,
         since: m.since, expelled: !!m.expelled, isAdmin: m.email === window.JS_CONFIG.ADMIN_EMAIL,
-        privacy: m.privacy || {}, friends: (self._friendsCache || []).slice(),
-        /* v0.9.4: mis datos propios viajan con el espejo para que la
-         * reescritura completa no los borre (ver _extrasKnown). */
-        birthdate: ex.birthdate || m.birthdate || null,
-        savedPosts: ex.savedPosts, chatLists: ex.chatLists, pollVotes: ex.pollVotes,
-        /* build 15: mi lista de mejores amigos viaja igual — la
-         * regla de historias la lee de este documento. */
-        closeFriends: ex.closeFriends,
+        privacy: m.privacy || {}, friends: friendsVal,
+        bdayMD: bdayMD,
         /* v0.7: el directorio de Firestore enseña si el miembro ya
          * fijó su contraseña (para la migración), jamás el hash. */
         hasPassword: !!m.hasPassword,
@@ -3703,23 +3872,71 @@
         migratedV8: !!m.migratedV8,
         /* v0.8: mapa de originales legados (postId → [fileId…] en
          * MI Publicado/legado/posts/<id>/), tras la migración. */
-        legacyMedia: m.legacyMedia || {},
-        blocked: (self._myBlocked || []).slice(),
-        notifPrefs: m.notifPrefs || {}, chatPrefs: m.chatPrefs || {}
+        legacyMedia: m.legacyMedia || {}
       }).catch(function () {});
+      /* Mi documento PRIVADO (merge: solo campos conocidos; un
+       * campo aún desconocido no borra el guardado). */
+      var priv = {};
+      if (ex) {
+        priv.birthdate = ex.birthdate || null;
+        priv.savedPosts = ex.savedPosts; priv.chatLists = ex.chatLists;
+        priv.pollVotes = ex.pollVotes; priv.closeFriends = ex.closeFriends;
+      }
+      var blocked = self._myBlockedList();
+      if (blocked) priv.blocked = blocked.slice();
+      var np = self._myNotifPrefs(); if (np) priv.notifPrefs = np;
+      var cp = self._myChatPrefs(); if (cp) priv.chatPrefs = cp;
+      if (Object.keys(priv).length &&
+          typeof self._rt.transport.putMyPrivate === "function") {
+        self._rt.transport.putMyPrivate(priv).catch(function () {});
+      }
     };
     if (known) build(known);
     else this.getMember(me).then(build).catch(function () {});
   };
+  /* ARREGLO build 16: restauración de amistades desde el registro
+   * maestro del portero. Si mi documento de Firestore perdió
+   * amigos que el maestro SÍ tiene (el daño del espejo con caché
+   * fría), se reunifican UNA vez: la marca persistente solo se
+   * fija cuando la comprobación tuvo éxito (si la red falla, se
+   * reintenta en el siguiente arranque en frío). Es la excepción
+   * declarada de «registro maestro» de la espec de rendimiento:
+   * una lectura por aparato hasta quedar sanado, nunca sondeo.
+   * La sanación es SOLO de mi propio documento — el espejo jamás
+   * pudo tocar el de otro (putMember exige doc.email === el mío),
+   * y el mismo arreglo corre en el teléfono de cada miembro. */
+  GoogleDriveAdapter.prototype._repairFriendsFromMaster = function () {
+    if (!this._rt || !this._me || !this._membersRtSeen) return;
+    var self = this, me = this._me;
+    var flagKey = "js_friends_repair_v1_" + me;
+    try { if (localStorage.getItem(flagKey) === "1") return; } catch (e) {}
+    this._gatekeeper("friends", {}).then(function (res) {
+      var master = (res.friends || []).map(function (f) { return f.email; })
+        .filter(function (e) { return e && e !== me; });
+      var mine = self._friendsRt();
+      var missing = master.filter(function (e) { return mine.indexOf(e) < 0; });
+      var done = function () {
+        try { localStorage.setItem(flagKey, "1"); } catch (e) {}
+      };
+      if (!missing.length) { done(); return; }
+      var union = mine.concat(missing);
+      self._friendsCache = union; self._friendsSeeded = true;
+      return self._rt.transport.updateMyMember({ friends: union }).then(function () {
+        done();
+        self._ensureFeedListener();
+        self._mirrorMember();
+      });
+    }).catch(function () { /* sin red: se reintenta al próximo arranque */ });
+  };
   /* Aviso espejo en Firestore (el portero guarda el suyo en Drive;
-   * con tiempo real activo la app lee los de Firestore). Si el
-   * destinatario apagó ese tipo en sus Ajustes y su preferencia me
-   * es conocida, ni siquiera se crea. */
+   * con tiempo real activo la app lee los de Firestore). Build
+   * 16: las preferencias del destinatario son PRIVADAS (ya no se
+   * pueden consultar desde su documento público): el aviso se
+   * crea y es el cliente del destinatario quien lo filtra al
+   * listar con SUS preferencias (_filterNotifs) — ni se enseña
+   * ni cuenta en su campana. */
   GoogleDriveAdapter.prototype._rtNotify = function (email, evt) {
     if (!this._rt) return;
-    var target = this._memberCache[email];
-    var key = NOTIF_TYPE_PREF[evt.type];
-    if (target && key && target.notifPrefs && target.notifPrefs[key] === false) return;
     this._rt.transport.addNotification(email, {
       id: uid("n"), type: evt.type, from: evt.from, postId: evt.postId || null,
       text: evt.text || "", ts: Date.now(), read: false
@@ -3728,9 +3945,9 @@
   /* Aviso para MÍ (p. ej. llamada perdida): lo crea mi propio
    * cliente, que conoce mis preferencias de primera mano. */
   GoogleDriveAdapter.prototype.notifySelf = function (me, evt) {
-    var mine = this._memberCache[me];
+    var prefs = this._myNotifPrefs();
     var key = NOTIF_TYPE_PREF[evt.type];
-    if (mine && key && mine.notifPrefs && mine.notifPrefs[key] === false) {
+    if (prefs && key && prefs[key] === false) {
       return Promise.resolve(false);
     }
     if (this._rt) {
@@ -3817,7 +4034,7 @@
              location: doc.location || null, ts: doc.ts,
              photos: (doc.thumbs || []).slice(), photoCount: doc.photoCount || (doc.thumbs || []).length,
              media: doc.media || null, videoPoster: doc.videoPoster || null,
-             poll: doc.poll || null,
+             poll: doc.poll || null, pollCounts: doc.pollCounts || null,
              likes: doc.likes || [], reactions: doc.reactions || {},
              comments: doc.comments || [], edited: !!doc.edited, deleted: !!doc.deleted,
              _thumbs: true };
@@ -4446,7 +4663,10 @@
   GoogleDriveAdapter.prototype._ensureLiveListeners = function () {
     if (!this._rt) return;
     if (this._membersRt && !this._friendsCache) {
-      try { this._friendsCache = this._friendsRt(); } catch (e) {}
+      try {
+        this._friendsCache = this._friendsRt();
+        this._friendsSeeded = true; /* nació de mi documento real */
+      } catch (e) {}
     }
     this._ensureFeedListener();
     this._ensureStoriesListener();
@@ -4715,7 +4935,22 @@
     var self = this;
     return this._gatekeeper("blockUser", { email: email }).then(function (res) {
       self._myBlocked = res.blocked || [];
-      self._friendsCache = null;
+      /* Build 16: bloquear quita la amistad EN EL SITIO sobre la
+       * caché (sin anularla): el viejo «_friendsCache = null» era
+       * el segundo agujero de la misma forma que el bug de la
+       * amistad — el espejo siguiente escribía desde una caché
+       * fría. El documento real también pierde la amistad: el
+       * espejo escribe la lista ya filtrada (o la del documento
+       * si la caché no estaba sembrada). */
+      if (self._friendsCache) {
+        self._friendsCache = self._friendsCache.filter(function (e) { return e !== email; });
+      }
+      if (self._rt && self._membersRtSeen) {
+        var mine = self._friendsRt().filter(function (e) { return e !== email; });
+        self._friendsCache = mine;
+        self._friendsSeeded = true;
+        self._rt.transport.updateMyMember({ friends: mine }).catch(function () {});
+      }
       self._mirrorMember();
       return self._myBlocked;
     });

@@ -1,10 +1,20 @@
-// Jared's Scrolling — reglas de seguridad de Firestore (v0.8).
+// Jared's Scrolling — reglas de seguridad de Firestore (v0.8;
+// arreglo build 16: documento privado memberPrivate, P1).
 //
 // Modelo: el registro de miembros MANDA en el portero/Drive
 // (directory/members.json). Firestore guarda la copia viva: la
 // proyección pública de cada miembro (members/{email}, con su lista
 // de amigos), los posts con miniaturas, las conversaciones con sus
 // mensajes, los avisos internos y la presencia.
+//
+// Build 16 (P1 de la auditoría): los datos privados de cada
+// miembro (fecha de nacimiento completa, bloqueados, votos,
+// guardados, listas de chat, mejores amigos y preferencias)
+// SALEN del documento público y viven en memberPrivate/{email},
+// legible SOLO por su dueño. El público conserva bdayMD
+// («MM-DD») para los cumpleaños. Las funciones que necesitan un
+// dato privado ajeno (blockedEither, canSeeStory) lo leen con
+// get() del lado del servidor: ningún cliente lo ve.
 //
 // Principios que fijó el dueño:
 //  - Solo miembros registrados: sin documento en members/, no hay
@@ -36,17 +46,25 @@ service cloud.firestore {
     function friendsDoc(email) {
       return get(/databases/$(database)/documents/members/$(email)).data;
     }
+    function privExists(email) {
+      return exists(/databases/$(database)/documents/memberPrivate/$(email));
+    }
+    function privateDoc(email) {
+      return get(/databases/$(database)/documents/memberPrivate/$(email)).data;
+    }
     // La amistad es simétrica: basta que conste en uno de los dos lados.
     function areFriends(a, b) {
       return (memberExists(a) && friendsDoc(a).friends.hasAny([b])) ||
              (memberExists(b) && friendsDoc(b).friends.hasAny([a]));
     }
     // Bloqueo total (Batería 2): si uno de los dos bloqueó al otro,
-    // no hay mensajes ni llamadas entre ellos. La lista vive en la
-    // proyección del propio miembro (members/{email}.blocked).
+    // no hay mensajes ni llamadas entre ellos. Build 16: la lista
+    // vive en el documento PRIVADO del que bloquea
+    // (memberPrivate/{email}.blocked) y la regla la lee con get():
+    // se aplica sin que ningún cliente pueda verla.
     function blockedEither(a, b) {
-      return (memberExists(a) && friendsDoc(a).get('blocked', []).hasAny([b])) ||
-             (memberExists(b) && friendsDoc(b).get('blocked', []).hasAny([a]));
+      return (privExists(a) && privateDoc(a).get('blocked', []).hasAny([b])) ||
+             (privExists(b) && privateDoc(b).get('blocked', []).hasAny([a]));
     }
     function canSeePost(post) {
       return post.author == myEmail() || isAdmin() ||
@@ -65,6 +83,19 @@ service cloud.firestore {
       allow delete: if isAdmin() || (signedIn() && myEmail() == email);
     }
 
+    // ---------- datos privados de cada miembro (build 16, P1) ----------
+    // memberPrivate/{email}: fecha de nacimiento completa,
+    // bloqueados, votos de encuestas, posts guardados, listas de
+    // chat (fijados/archivados), mejores amigos y preferencias de
+    // avisos/chat. SOLO su dueño lo lee y lo escribe — ni el
+    // admin. Lo que las reglas necesitan de un privado ajeno
+    // (bloqueo, mejores amigos) se lee con get() en el servidor.
+    match /memberPrivate/{email} {
+      allow read: if signedIn() && myEmail() == email;
+      allow create, update: if signedIn() && myEmail() == email;
+      allow delete: if isAdmin() || (signedIn() && myEmail() == email);
+    }
+
     // ---------- publicaciones (documento con miniaturas) ----------
     match /posts/{postId} {
       allow read: if isMember() && resource.data.deleted == false && canSeePost(resource.data);
@@ -80,6 +111,15 @@ service cloud.firestore {
         // Likes y reacciones: cualquier miembro que pueda ver el post.
         (request.resource.data.diff(resource.data).affectedKeys()
                .hasOnly(['likes', 'reactions']))
+        ||
+        // Conteo de encuesta (build 16): cualquier miembro que
+        // pueda ver el post ajusta SOLO pollCounts — su voto vive
+        // en SU documento privado y el post solo lleva el agregado
+        // (una cifra por opción, ni un voto más de los que hay
+        // opciones). Nadie puede leer ya el voto de otro.
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pollCounts'])
+          && 'poll' in resource.data
+          && request.resource.data.pollCounts.size() == resource.data.poll.options.size())
         ||
         // Comentario nuevo: solo autor o amigo del autor, y el
         // comentario añadido al final es del que llama.
@@ -159,15 +199,16 @@ service cloud.firestore {
     // Audiencia (v0.9.4 build 15, cambio aprobado por el dueño):
     // el documento lleva audience:'friends'|'close' (sin campo =
     // 'friends', las historias anteriores). Con 'close', SOLO lee
-    // quien esté en la lista de mejores amigos del AUTOR, guardada
-    // en SU documento de miembro (closeFriends) — la privacidad la
-    // aplica el servidor al leer, igual que la de álbumes: ningún
-    // cliente puede forzar la lectura de una historia restringida.
+    // quien esté en la lista de mejores amigos del AUTOR. Build
+    // 16: esa lista vive en el documento PRIVADO del autor
+    // (memberPrivate.closeFriends) y la regla la lee con get() —
+    // la privacidad la aplica el servidor al leer y la lista ya
+    // no la puede ver ningún otro miembro.
     function canSeeStory(story) {
       return story.author == myEmail() || isAdmin() ||
         (story.get('audience', 'friends') == 'close'
-          ? (memberExists(story.author)
-             && friendsDoc(story.author).get('closeFriends', []).hasAny([myEmail()]))
+          ? (privExists(story.author)
+             && privateDoc(story.author).get('closeFriends', []).hasAny([myEmail()]))
           : areFriends(myEmail(), story.author));
     }
     match /stories/{storyId} {

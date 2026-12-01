@@ -648,6 +648,15 @@
       esc(t("createDemoAccount")) + "</span></span></button>";
     });
   }
+  /* Arreglo build 16 (nota c): la bolita violeta girando es EL
+   * indicador de carga del acceso: se enciende al empezar
+   * cualquier camino de entrada (Google, contraseña, recordado,
+   * restauración de sesión del arranque) y se apaga al entrar,
+   * al fallar o al llegar a otra pantalla (registro/bloqueo). */
+  function loginBusy(on) {
+    var o = $("#login-orb");
+    if (o) o.hidden = !on;
+  }
   /* ---------------- puerta real: Entrar con Google ----------------
    * Un solo botón (Batería 1): la carcasa abre la página oficial de
    * Google y devuelve el perfil verificado. Si ese correo ya es
@@ -657,12 +666,14 @@
     var btn = $("#btn-signin");
     if (btn.disabled) return;
     btn.disabled = true;
+    loginBusy(true);
     toast(t("signingIn"));
     Drive.googleSignIn().then(function (profile) {
       btn.disabled = false;
       afterGoogleAuth(profile);
     }).catch(function (err) {
       btn.disabled = false;
+      loginBusy(false);
       var code = String(err && err.message || "");
       toast(code.indexOf("CANCEL") >= 0 ? t("signInCancelled") : t("signInError"));
     });
@@ -670,7 +681,7 @@
   function afterGoogleAuth(profile) {
     Drive.getMember(profile.email).then(function (m) {
       if (m && !m.expelled) { ME = m; enterApp(); maybeOfferAccessSetup(); return; }
-      if (m && m.expelled) { toast(t("genericError")); return; }
+      if (m && m.expelled) { loginBusy(false); toast(t("genericError")); return; }
       openRegistration(profile);
     }).catch(function () { openRegistration(profile); });
   }
@@ -763,6 +774,7 @@
   }
   /* ---------- entrada con usuario + contraseña ---------- */
   function loginError(msg) {
+    loginBusy(false);
     var e = $("#login-error");
     if (!e) return;
     e.textContent = msg || "";
@@ -805,6 +817,7 @@
     if (!user || !pw) { loginError(t("invalidCredentials")); return; }
     var remember = $("[data-testid='login-remember']").checked;
     var auto = $("[data-testid='login-auto']").checked;
+    loginBusy(true);
     Drive.loginWithPassword(user, pw).then(function (m) {
       if (!m) { loginError(t("invalidCredentials")); return; }
       ME = m;
@@ -818,6 +831,7 @@
     });
   }
   function loginWithRemembered() {
+    loginBusy(true);
     Drive.vaultGetRemembered().then(function (r) {
       if (!r || !r.ok) { loginError(t("invalidCredentials")); return; }
       Drive.loginWithPassword(r.username, r.password).then(function (m) {
@@ -898,6 +912,7 @@
    * cruzado: PIN agotado (5 fallos) → contraseña; Face ID cancelado
    * → quedan PIN y contraseña a la vista. */
   function renderLock(member, vault) {
+    loginBusy(false);
     LOCK = { member: member || null, vault: vault || {}, pin: "", mode: vault && vault.hasPin ? "pin" : "password" };
     $("#identity-box").style.display = "none";
     $("#login-box").style.display = "none";
@@ -979,9 +994,11 @@
       /* El teclado se bloquea mientras la bóveda verifica: si no, la
        * respuesta tardía pisaría los dígitos del intento siguiente. */
       LOCK.verifying = true;
+      loginBusy(true);
       Drive.vaultVerifyPin(pin).then(function (r) {
         if (!LOCK) return;
         LOCK.verifying = false;
+        loginBusy(false);
         if (r && r.ok) { finishUnlock(); return; }
         LOCK.pin = "";
         if (r && r.locked) { LOCK.mode = "password"; paintLock(t("pinLocked")); return; }
@@ -993,15 +1010,19 @@
     var user = ($("[data-testid='lock-user']").value || "").trim();
     var pw = $("[data-testid='lock-pass']").value || "";
     if (!user || !pw) { paintLock(t("invalidCredentials")); return; }
+    loginBusy(true);
     Drive.loginWithPassword(user, pw).then(function (m) {
+      loginBusy(false);
       if (!m) { if (LOCK) paintLock(t("invalidCredentials")); return; }
       if (LOCK) LOCK.member = m;
       finishUnlock();
     }).catch(function (err) {
+      loginBusy(false);
       if (LOCK) paintLock(loginErrorFor(String(err && err.message || "")));
     });
   }
   function openRegistration(profile) {
+    loginBusy(false);
     var first = profile.givenName || "", last = profile.familyName || "";
     if (!first && profile.name) {
       var parts = String(profile.name).split(" ");
@@ -1134,6 +1155,7 @@
     });
   }
   function enterApp() {
+    loginBusy(false);
     $("#screen-access").style.display = "none";
     $("#screen-app").style.display = "flex";
     /* v0.9.2 (puerta de diagnóstico): las firmas de repintado y el
@@ -2689,8 +2711,17 @@
     CHAT_QUOTE = null;
     if (freshNav !== false) NAV.push(function () { showTab("messages"); });
     var m = memberOf(other);
-    $("#content").innerHTML = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
-      '<div class="person" style="margin-bottom:14px"><img src="' + m.photo + '" alt=""><div class="sp"><div class="nm">' + esc(m.name) + "</div>" +
+    /* Arreglo build 16 (nota a del dueño): la cabecera del chat —
+     * con los botones de llamada y videollamada — queda FIJA
+     * bajo la barra de la app mientras los mensajes se desplazan:
+     * antes vivía en la tarjeta .person dentro del flujo y los
+     * botones se perdían al hacer scroll. La cabecera es sticky
+     * dentro del mismo scroll de la ventana (como la appbar) y
+     * conserva los mismos data-action/data-testid de siempre. */
+    $("#content").innerHTML =
+      '<div class="chat-topbar" data-testid="chat-topbar">' +
+      '<button class="icon-btn chat-back" data-action="back" title="' + esc(t("back")) + '">' + icon("chevronLeft") + "</button>" +
+      '<img src="' + m.photo + '" alt=""><div class="sp"><div class="nm">' + esc(m.name) + "</div>" +
       '<div class="ph" id="chat-presence"></div></div>' +
       '<div class="chat-call-btns">' +
       '<button class="icon-btn" data-action="call-voice" data-email="' + esc(other) + '" data-testid="call-voice-btn" title="' + esc(t("callVoice")) + '">' + icon("phone") + "</button>" +
@@ -2860,6 +2891,19 @@
     renderCallOverlay();
     if (myChatPrefs().ringtone !== false) toneStart(520);
     Drive.watchCall(incoming.id, onCallDoc);
+    /* Arreglo build 16 (P2 de la auditoría — «hot call on ring»):
+     * el token de LiveKit y la conexión de la sala se preparan AL
+     * TIMBRAR, en paralelo al timbre — no después de contestar.
+     * Al aceptar, solo queda publicar mi micrófono/cámara sobre
+     * la sala ya conectada: la llamada empieza sin la espera de
+     * token + conexión que antes se pagaba tras pulsar Aceptar.
+     * Nada se publica (ni mic ni cámara) hasta aceptar, y las
+     * pistas remotas que lleguen se guardan sin adjuntar: el
+     * overlay «en llamada» no existe aún y renderCallOverlay las
+     * adjunta al pintar, como siempre. Si la preconnexión falla,
+     * se traga en silencio (el timbre no es sitio de errores) y
+     * acceptCall reintenta la conexión completa. */
+    preconnectCallMedia(incoming.id, incoming.from);
   }
   function onCallDoc(doc) {
     if (!doc) return;
@@ -2902,15 +2946,20 @@
       toast(t("missedCall"));
     }
   }
-  function connectCallMedia(callId, other) {
-    if (!CALL) return;
+  /* Build 16 (P2): traer la sala CONECTADA (config + token +
+   * sala + connect), SIN publicar micrófono ni cámara. Lo usan la
+   * preconnexión al timbrar (entrantes) y la conexión completa al
+   * aceptar/llamar. Los manejadores de pistas son los de siempre:
+   * guardan la pista en CALL y piden adjuntarla; sin overlay «en
+   * llamada» presente, adjuntar es un no-op. */
+  function fetchCallRoom(callId, other) {
     var cfgP = window.JS_IS_DEMO ? Promise.resolve({ wsUrl: "demo://local" })
                                  : JSCalls.resolveConfig();
-    cfgP.then(function (cfg) {
+    return cfgP.then(function (cfg) {
       if (!cfg || !cfg.wsUrl) throw new Error("LIVEKIT_NOT_CONFIGURED");
       return Drive.getLiveKitToken(ME.email, other, callId).then(function (tk) {
         return JSCalls.createRoomFor(tk.wsUrl || cfg.wsUrl).then(function (room) {
-          if (!CALL || CALL.id !== callId) { room.disconnect(); return; }
+          if (!CALL || CALL.id !== callId) { room.disconnect(); throw new Error("CALL_GONE"); }
           CALL.room = room;
           room.onRemoteTrack(function (kind, track) {
             if (kind === "video") {
@@ -2935,17 +2984,58 @@
             if (CALL && CALL.state === "incall") endCall();
           });
           room.onDisconnected(function () {});
-          return room.connect(tk.wsUrl || cfg.wsUrl, tk.token).then(function () {
-            nativeCall("callAudioStart");
-            return room.setMic(true);
-          }).then(function () {
-            if (CALL && CALL.type === "video") {
-              return room.setCam(true).then(function () { attachLocalPreview(); });
-            }
-          });
+          return room.connect(tk.wsUrl || cfg.wsUrl, tk.token).then(function () { return room; });
         });
       });
+    });
+  }
+  /* Build 16 (P2): preconnexión al timbrar — la sala queda
+   * conectada y en espera; publicar queda para connectCallMedia. */
+  function preconnectCallMedia(callId, other) {
+    if (!CALL || CALL.id !== callId || CALL.room || CALL._mediaPromise) return;
+    CALL._mediaPromise = fetchCallRoom(callId, other).then(function (room) {
+      if (CALL && CALL.id === callId) CALL._mediaReady = true;
+      return room;
     }).catch(function () {
+      /* En silencio: si la llamada sigue viva, aceptar reintenta
+       * la conexión completa; si ya colgaron, no hay nada que
+       * anunciar. */
+      if (CALL && CALL.id === callId) CALL._mediaPromise = null;
+      return null;
+    });
+  }
+  function connectCallMedia(callId, other) {
+    if (!CALL || CALL.id !== callId) return;
+    var publish = function (room) {
+      if (!room || !CALL || CALL.id !== callId) return;
+      nativeCall("callAudioStart");
+      return Promise.resolve(room.setMic(true)).then(function () {
+        if (CALL && CALL.id === callId && CALL.type === "video") {
+          return room.setCam(true).then(function () { attachLocalPreview(); });
+        }
+      }).catch(function () {});
+    };
+    /* Sala ya conectada al timbrar (P2): solo publicar. */
+    if (CALL.room && CALL._mediaReady) { publish(CALL.room); return; }
+    /* Preconnexión aún en vuelo: publicar cuando aterrice. */
+    if (CALL._mediaPromise) {
+      CALL._mediaPromise.then(function (room) {
+        if (room) { publish(room); return; }
+        /* La preconnexión falló: un intento completo ahora. */
+        if (CALL && CALL.id === callId && !CALL.room) {
+          CALL._mediaPromise = null;
+          connectCallMedia(callId, other);
+        }
+      });
+      return;
+    }
+    /* Camino completo (salientes, o entrante sin preconnexión). */
+    CALL._mediaPromise = fetchCallRoom(callId, other);
+    CALL._mediaPromise.then(function (room) {
+      if (CALL && CALL.id === callId) CALL._mediaReady = true;
+      publish(room);
+    }).catch(function () {
+      if (CALL && CALL.id === callId) CALL._mediaPromise = null;
       if (CALL && CALL.id === callId && CALL.state !== "incall") {
         toast(t("callsNotSetup"));
       }
@@ -3096,9 +3186,12 @@
     }).join("") + "</div>";
   }
   function emailVisible(m, relation) {
-    /* Visibilidad del correo (nº 36): la decide cada usuario. */
+    /* Visibilidad del correo (nº 36): la decide cada usuario.
+     * Arreglo build 16 (nota d del dueño): SIN ajuste expreso NO
+     * se muestra — el correo solo aparece si su dueño lo activa
+     * en Privacidad («friends» o «network»). */
     if (ME.email === ADMIN) return true;
-    var setting = (m.privacy && m.privacy.emailVis) || "friends";
+    var setting = (m.privacy && m.privacy.emailVis) || "nobody";
     if (setting === "network") return true;
     if (setting === "nobody") return false;
     return relation === "friend";
@@ -3189,6 +3282,10 @@
   }
   function privacyRow(key, labelKey, options) {
     var cur = (ME.privacy || {})[key];
+    /* Build 16 (nota d): sin ajuste guardado, el valor EFECTIVO
+     * de emailVis es «nobody» — la fila lo enseña marcado para
+     * que el dueño vea el estado real y lo active si quiere. */
+    if (cur === undefined && key === "emailVis") cur = "nobody";
     return '<div class="set-row" data-testid="privacy-' + key + '"><div class="lbl">' + esc(t(labelKey)) + '</div><div class="seg">' +
       options.map(function (o) {
         return '<button data-action="privacy-set" data-key="' + key + '" data-value="' + o[0] + '" class="' +
@@ -4626,6 +4723,9 @@
   applyTheme(currentTheme());
   applyStatic();
   renderLoginBox();
+  /* Build 16 (nota c): mientras el arranque restaura la sesión,
+   * la bolita violeta gira en la pantalla de acceso. */
+  loginBusy(true);
   var sessionP = Drive.getSession().then(function (m) {
     if (m) return m;
     return Drive.restoreGoogleSession().then(function () {
@@ -4650,15 +4750,18 @@
       if (gated) { renderLock(null, vault); return; }
       if (vault.autoEnter) {
         Drive.vaultGetRemembered().then(function (r) {
-          if (!r || !r.ok) return;
+          if (!r || !r.ok) { loginBusy(false); return; }
           return Drive.loginWithPassword(r.username, r.password).then(function (m) {
-            if (m) { ME = m; enterApp(); }
+            if (m) { ME = m; enterApp(); } else loginBusy(false);
           });
-        }).catch(function () {});
+        }).catch(function () { loginBusy(false); });
         return;
       }
     }
     var prof = Drive.getGoogleProfile ? Drive.getGoogleProfile() : null;
-    if (prof && !ACCESS_TOUCHED && !ME) openRegistration(prof);
-  }).catch(function () {});
+    if (prof && !ACCESS_TOUCHED && !ME) { openRegistration(prof); return; }
+    /* Sin sesión que restaurar: la pantalla de acceso queda
+     * quieta y la bolita se apaga. */
+    loginBusy(false);
+  }).catch(function () { loginBusy(false); });
 })();

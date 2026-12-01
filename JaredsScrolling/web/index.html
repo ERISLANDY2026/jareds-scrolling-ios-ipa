@@ -182,7 +182,23 @@ try{document.documentElement.setAttribute("data-theme",localStorage.getItem("js_
   .bubble{max-width:78%;padding:9px 13px;border-radius:16px;font-size:14.5px;line-height:1.4;margin-bottom:8px;word-break:break-word;}
   .bubble.me{margin-left:auto;background:var(--accent);color:var(--accent-ink);border-bottom-right-radius:5px;}
   .bubble.them{margin-right:auto;background:var(--surface2);border:1px solid var(--border);border-bottom-left-radius:5px;}
-  .chat-bar{display:flex;gap:8px;position:sticky;bottom:0;background:var(--bg);padding:10px 0 2px;}
+  /* Arreglo build 16 (nota a): cabecera del chat FIJA bajo la
+   * appbar (55px + inset seguro) con los botones de llamada
+   * siempre visibles al desplazar los mensajes. */
+  .chat-topbar{display:flex;align-items:center;gap:10px;position:sticky;top:calc(55px + env(safe-area-inset-top));
+    z-index:15;background:var(--bar-bg);backdrop-filter:blur(10px);border:1px solid var(--border);
+    border-radius:var(--radius);padding:8px 10px;margin-bottom:12px;box-shadow:var(--shadow-sm);}
+  .chat-topbar img{width:40px;height:40px;border-radius:50%;object-fit:cover;}
+  .chat-topbar .nm{font-weight:700;font-size:15px;}
+  .chat-topbar .ph{color:var(--muted);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:170px;}
+  .chat-topbar .sp{flex:1;min-width:0;}
+  .chat-topbar .chat-back{flex:none;}
+  /* Arreglo build 16 (nota b): la barra de escritura se separa
+   * del panel inferior con aire real y un borde superior que la
+   * despega visualmente de los mensajes y de la barra de
+   * pestañas: antes quedaba pegada (10px arriba, 2px abajo). */
+  .chat-bar{display:flex;gap:8px;position:sticky;bottom:0;background:var(--bg);
+    padding:14px 2px 18px;border-top:1px solid var(--border);margin-top:6px;}
   .chat-bar input{flex:1;background:var(--surface2);border:1px solid var(--border);color:var(--text);
     border-radius:999px;padding:11px 15px;font-size:14.5px;}
   .back-btn{background:none;border:none;color:var(--accent);font-size:15px;font-weight:700;padding:4px 0 12px;display:block;}
@@ -664,6 +680,20 @@ try{document.documentElement.setAttribute("data-theme",localStorage.getItem("js_
   .archived-head .ic-svg{width:17px;height:17px;color:var(--accent);}
   .archived-arrow{margin-left:auto;display:flex;}
   #feed-more,#msgs-more{display:flex;justify-content:center;padding:8px 0 4px;}
+  /* Arreglo build 16 (nota c): bolita violeta girando del acceso.
+   * Esfera con el degradado de la casa y un brillo cónico que
+   * rota; con «Reducir movimiento» el bloque global la deja
+   * estática (sigue siendo la bolita violeta, sin giro). */
+  #login-orb{display:flex;flex-direction:column;align-items:center;gap:10px;margin-top:20px;}
+  #login-orb[hidden]{display:none;}
+  .orb-ball{width:46px;height:46px;border-radius:50%;position:relative;overflow:hidden;flex:none;
+    background:radial-gradient(circle at 32% 30%, #e3c8ff 0%, #a259ff 38%, #7b2ff7 68%, #4c1d95 100%);
+    box-shadow:0 0 24px rgba(162,89,255,.55), inset 0 -6px 12px rgba(0,0,0,.35);}
+  .orb-ball::after{content:"";position:absolute;inset:0;border-radius:50%;
+    background:conic-gradient(from 0deg, transparent 0 38%, rgba(255,255,255,.55) 50%, transparent 62% 100%);
+    animation:orb-spin 1.1s linear infinite;}
+  @keyframes orb-spin{to{transform:rotate(360deg);}}
+  .orb-label{color:var(--muted);font-size:13px;font-weight:600;}
   /* REDUCIR MOVIMIENTO: todo estático y elegante, sin partículas */
   @media (prefers-reduced-motion: reduce){
     *,*::before,*::after{animation-duration:.001s !important;animation-iteration-count:1 !important;transition-duration:.001s !important;}
@@ -685,6 +715,9 @@ try{document.documentElement.setAttribute("data-theme",localStorage.getItem("js_
   <button class="btn-google" id="btn-signin" data-testid="signin-btn">
     <span class="g">G</span><span data-i18n="signInGoogle"></span>
   </button>
+  <!-- Arreglo build 16 (nota c): indicador de carga del acceso =
+       la bolita VIOLETA de la casa, girando mientras se entra. -->
+  <div id="login-orb" data-testid="login-orb" hidden><div class="orb-ball"></div><div class="orb-label" data-i18n="signingIn"></div></div>
   <div id="identity-box" style="display:none"></div>
   <div id="login-box" style="display:none"></div>
   <div id="lock-box" style="display:none"></div>

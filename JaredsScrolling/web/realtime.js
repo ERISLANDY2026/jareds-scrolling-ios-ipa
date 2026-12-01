@@ -466,9 +466,19 @@
     }, function () {});
     return this._track(un);
   };
+  /* Arreglo build 16 (P1): el documento PÚBLICO jamás lleva los
+   * campos privados — viven en memberPrivate/{email}, legible
+   * solo por su dueño. La poda aquí es defensa en profundidad: ni
+   * un espejo futuro mal construido puede volver a exponerlos. */
+  var MEMBER_PRIVATE_KEYS = ["birthdate", "blocked", "pollVotes", "savedPosts",
+                             "chatLists", "closeFriends", "notifPrefs", "chatPrefs"];
   FirestoreTransport.prototype.putMember = function (doc) {
     if (doc.email !== this.email) return Promise.reject(new Error("PERMISSION_DENIED"));
-    return this.db.collection("members").doc(doc.email).set(doc);
+    var clean = {};
+    Object.keys(doc || {}).forEach(function (k) {
+      if (MEMBER_PRIVATE_KEYS.indexOf(k) < 0) clean[k] = doc[k];
+    });
+    return this.db.collection("members").doc(doc.email).set(clean);
   };
   /* ================= v0.7: directorio, amigos y solicitudes =================
    * El directorio entero vive en la colección members (las reglas ya
@@ -511,6 +521,24 @@
     return this.db.collection("members").doc(this.email).set(patch, { merge: true })
       .then(function () { return true; });
   };
+  /* ================= arreglo build 16: documento PRIVADO =================
+   * memberPrivate/{mi correo}: mis datos que ningún otro miembro
+   * puede leer (las reglas lo limitan al dueño): fecha de
+   * nacimiento completa, bloqueados, votos, guardados, listas de
+   * chat, mejores amigos y preferencias. El documento público
+   * members/{email} ya NO los lleva (P1 de la auditoría).
+   * putMyPrivate fusiona (merge): un campo desconocido en el
+   * momento de escribir jamás borra otro ya guardado — la misma
+   * clase de guarda que protege «friends» en el espejo. */
+  FirestoreTransport.prototype.onMyPrivate = function (cb) {
+    var un = this.db.collection("memberPrivate").doc(this.email)
+      .onSnapshot(function (snap) { cb(snap.exists ? snap.data() : null); }, function () {});
+    return this._track(un);
+  };
+  FirestoreTransport.prototype.putMyPrivate = function (patch) {
+    return this.db.collection("memberPrivate").doc(this.email).set(patch, { merge: true })
+      .then(function () { return true; });
+  };
   FirestoreTransport.prototype.deleteMemberDeep = function (email) {
     var self = this;
     if (this.email !== (window.JS_CONFIG && window.JS_CONFIG.ADMIN_EMAIL)) {
@@ -518,6 +546,7 @@
     }
     var batch = this.db.batch();
     batch.delete(this.db.collection("members").doc(email));
+    batch.delete(this.db.collection("memberPrivate").doc(email));
     batch.delete(this.db.collection("presence").doc(email));
     batch.delete(this.db.collection("notifications").doc(email));
     return this.db.collection("posts").where("author", "==", email).get().then(function (snap) {
@@ -535,25 +564,31 @@
   FirestoreTransport.prototype.putStory = function (doc) {
     return this.db.collection("stories").doc(doc.id).set(doc).then(function () { return doc; });
   };
-  /* v0.9.4 (build 15): autores en cuya lista de mejores amigos
-   * estoy (lo calcula el adaptador desde el directorio y lo fija
-   * ANTES de suscribir). onStories los necesita para pedir SOLO
-   * las historias 'close' que la regla me deja leer. */
+  /* v0.9.4 (build 15): compatibilidad — el adaptador ya no
+   * necesita declarar autores 'close' (build 16: la lista de
+   * mejores amigos es PRIVADA y vive en memberPrivate del autor;
+   * el cliente no puede saber quién me tiene en la suya). Se
+   * mantiene como no-op por si un doble antiguo lo invoca. */
   FirestoreTransport.prototype.setStoryCloseAuthors = function (list) {
     this._storyCloseAuthors = (list || []).slice();
   };
-  /* Historias por TRES subconsultas fusionadas en el cliente.
+  /* Historias por subconsultas fusionadas en el cliente.
    * ¿Por qué no una sola por autor, como antes? Porque la regla
-   * nueva deniega una historia 'close' a quien no esté en la
-   * lista del autor, y en Firestore las reglas NO son filtros
-   * (la lección de la v0.9.1): una consulta que pudiera devolver
-   * UN documento denegado se deniega ENTERA y el listener muere
-   * en silencio. Cada subconsulta pide solo documentos que la
-   * regla puede probar como legibles para mí:
+   * deniega una historia 'close' a quien no esté en la lista del
+   * autor, y en Firestore las reglas NO son filtros (la lección
+   * de la v0.9.1): una consulta que pudiera devolver UN documento
+   * denegado se deniega ENTERA y el listener muere en silencio.
+   * Cada subconsulta pide solo documentos que la regla puede
+   * probar como legibles para mí:
    *   1. mis historias (author == yo, cualquier audiencia);
    *   2. historias de amigos con audience == 'friends';
-   *   3. historias con audience == 'close' de los autores que me
-   *      tienen en su lista (setStoryCloseAuthors).
+   *   3. build 16: UNA subconsulta 'close' POR AMIGO
+   *      (author == ese amigo && audience == 'close'): si estoy
+   *      en su lista privada, la regla deja pasar TODOS sus
+   *      documentos 'close' y la subconsulta vive; si no estoy,
+   *      Firestore la deniega y su error se traga en silencio
+   *      (bucket vacío). Así la lista de mejores amigos puede ser
+   *      privada sin romper la suscripción.
    * Las historias anteriores al build 15 no llevan audience: las
    * de mis amigos no casan con la subconsulta 2 y dejan de
    * servirse por esta vía hasta que caducan (24 h máximo; las
@@ -561,40 +596,47 @@
   FirestoreTransport.prototype.onStories = function (authors, cb) {
     if (!authors || !authors.length) { cb([]); return function () {}; }
     var self = this;
-    var buckets = { mine: [], friends: [], close: [] };
+    var buckets = { mine: [], friends: [] };
+    var closeBuckets = {};
     var unsubs = [];
     function emit() {
       var cutoff = Date.now() - 24 * 3600e3;
       var byId = {};
-      ["mine", "friends", "close"].forEach(function (k) {
+      ["mine", "friends"].forEach(function (k) {
         buckets[k].forEach(function (v) { if (v && v.ts > cutoff) byId[v.id] = v; });
+      });
+      Object.keys(closeBuckets).forEach(function (a) {
+        closeBuckets[a].forEach(function (v) { if (v && v.ts > cutoff) byId[v.id] = v; });
       });
       var out = Object.keys(byId).map(function (id) { return byId[id]; });
       out.sort(function (a, b) { return b.ts - a.ts; });
       cb(out);
     }
-    function sub(query, bucket) {
+    function sub(query, set) {
       var un = query.onSnapshot(function (snap) {
         var arr = [];
         snap.forEach(function (d) { arr.push(d.data()); });
-        buckets[bucket] = arr;
+        set(arr);
         emit();
       }, function () {});
       unsubs.push(un);
       return un;
     }
-    sub(this.db.collection("stories").where("author", "==", this.email), "mine");
+    sub(this.db.collection("stories").where("author", "==", this.email),
+        function (arr) { buckets.mine = arr; });
     var friends = authors.filter(function (a) { return a !== self.email; });
     if (friends.length) {
       sub(this.db.collection("stories")
         .where("author", "in", friends.slice(0, 30))
-        .where("audience", "==", "friends"), "friends");
-    }
-    var closeAuthors = (this._storyCloseAuthors || []).filter(function (a) { return a !== self.email; });
-    if (closeAuthors.length) {
-      sub(this.db.collection("stories")
-        .where("author", "in", closeAuthors.slice(0, 30))
-        .where("audience", "==", "close"), "close");
+        .where("audience", "==", "friends"),
+        function (arr) { buckets.friends = arr; });
+      friends.slice(0, 30).forEach(function (a) {
+        closeBuckets[a] = [];
+        sub(self.db.collection("stories")
+          .where("author", "==", a)
+          .where("audience", "==", "close"),
+          function (arr) { closeBuckets[a] = arr; });
+      });
     }
     var combined = function () { unsubs.forEach(function (u) { try { u(); } catch (e) {} }); };
     return this._track(combined);
@@ -648,6 +690,7 @@
     if (email !== this.email) return Promise.reject(new Error("PERMISSION_DENIED"));
     var batch = this.db.batch();
     batch.delete(this.db.collection("members").doc(email));
+    batch.delete(this.db.collection("memberPrivate").doc(email));
     batch.delete(this.db.collection("presence").doc(email));
     batch.delete(this.db.collection("notifications").doc(email));
     return this.db.collection("posts").where("author", "==", email).get()
