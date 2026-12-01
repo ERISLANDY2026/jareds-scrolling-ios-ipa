@@ -239,6 +239,56 @@ final class ReelEditorViewController: UIViewController,
     private var subtitles: [ReelSubtitle] = []
     private var appliedTemplateId: String?
 
+    // v0.9.2 (Frente 4): topes del reel — los mismos de la web
+    // (VIDEO_CAPS.reel en app.js). El preset de exportación los
+    // garantiza por construcción: video a exportVideoBitrate +
+    // audio a exportAudioBitrate ⇒ en el peor caso (90 s) el
+    // archivo pesa (4_000_000 + 128_000) × 90 / 8 = 46_440_000 B
+    // < 50 MB, con margen para la cabecera del contenedor.
+    static let maxReelSec: Double = 90
+    static let maxReelBytes: Int = 50 * 1024 * 1024
+    static let exportVideoBitrate: Int = 4_000_000
+    static let exportAudioBitrate: Int = 128_000
+
+    // v0.9.2 (Frente 4): DESHACER de un nivel. Todo el estado de
+    // edición son tipos VALOR (structs): entrar en una de las
+    // herramientas nombradas por el dueño (recorte, velocidad,
+    // filtros/ajustes, texto) guarda una foto del estado y el
+    // botón «Deshacer» la restaura tal cual. Un nivel, sin
+    // reescribir el editor.
+    private struct EditSnapshot {
+        var clips: [ReelClip]
+        var filterName: String
+        var filterIntensity: Float
+        var adjustments: ReelAdjustments
+        var overlays: [ReelTextOverlay]
+        var subtitles: [ReelSubtitle]
+    }
+    private var undoSnapshot: EditSnapshot?
+    private func pushUndoSnapshot() {
+        undoSnapshot = EditSnapshot(clips: clips, filterName: filterName,
+                                    filterIntensity: filterIntensity,
+                                    adjustments: adjustments,
+                                    overlays: overlays, subtitles: subtitles)
+    }
+    @objc private func undoLastEdit() {
+        guard let snap = undoSnapshot else {
+            setStatus(t("Nada que deshacer.", "Nothing to undo."))
+            return
+        }
+        undoSnapshot = nil
+        clips = snap.clips
+        filterName = snap.filterName
+        filterIntensity = snap.filterIntensity
+        adjustments = snap.adjustments
+        overlays = snap.overlays
+        subtitles = snap.subtitles
+        if selectedClip >= clips.count { selectedClip = max(0, clips.count - 1) }
+        refreshTimeline()
+        rebuildPreview()
+        setStatus(t("Última edición deshecha.", "Last edit undone."))
+    }
+
     // Audio.
     private var originalVolume: Float = 1
     private var musicURL: URL?
@@ -488,6 +538,7 @@ final class ReelEditorViewController: UIViewController,
             (t("Texto", "Text"), #selector(addTextTapped)),
             (t("Sticker", "Sticker"), #selector(showStickers)),
             (t("Dibujo", "Draw"), #selector(toggleDraw)),
+            (t("Deshacer", "Undo"), #selector(undoLastEdit)),
             (t("Deshacer trazo", "Undo stroke"), #selector(undoStroke)),
             (t("Portada", "Cover"), #selector(showCoverPanel)),
             (t("Sonido", "Sound"), #selector(showSoundPanel)),
@@ -717,6 +768,10 @@ final class ReelEditorViewController: UIViewController,
                             self.selectedClip = self.clips.count - 1
                             self.refreshTimeline()
                             self.rebuildPreview()
+                            /* v0.9.2: si el proyecto pasa de 90 s, se
+                             * ofrece el recorte en un toque (no se
+                             * rechaza la importación). */
+                            self.offerTrimToCapIfNeeded()
                         }
                     } catch {
                         self.setStatus(self.t("No se pudo importar un video.", "A video could not be imported."))
@@ -882,6 +937,18 @@ final class ReelEditorViewController: UIViewController,
     private var trimEndSlider: UISlider?
     @objc private func showTrimPanel() {
         clearPanel()
+        pushUndoSnapshot()
+        /* v0.9.2 (Frente 4): aviso claro del tope dentro del propio
+         * panel de recorte, con el recorte a 90 s en un toque. */
+        if totalDuration > Self.maxReelSec {
+            panelStack.addArrangedSubview(panelLabel(
+                t("El proyecto dura \(Int(totalDuration.rounded())) s: el máximo de un reel es 90 s.",
+                  "The project runs \(Int(totalDuration.rounded())) s: a reel is at most 90 s.")))
+            let trimBtn = makeButton(t("Recortar a 90 s", "Trim to 90 s"), action: #selector(trimToCapTapped))
+            trimBtn.backgroundColor = UIColor(white: 1, alpha: 0.12)
+            trimBtn.layer.cornerRadius = 8
+            panelStack.addArrangedSubview(trimBtn)
+        }
         guard let clip = selectedClipRef(), !clip.isImage else {
             panelStack.addArrangedSubview(panelLabel(t("Elige un clip de video para recortar.",
                                                        "Pick a video clip to trim.")))
@@ -916,9 +983,59 @@ final class ReelEditorViewController: UIViewController,
         rebuildPreview()
     }
 
+    // v0.9.2 (Frente 4): importar un video más largo que el tope NO
+    // se rechaza en seco: se avisa con el tope claro y se ofrece
+    // «Recortar a 90 s» en un toque; el tramo queda ajustable con
+    // los deslizadores de recorte de siempre.
+    private func offerTrimToCapIfNeeded() {
+        let total = totalDuration
+        guard total > Self.maxReelSec else { return }
+        let alert = UIAlertController(
+            title: t("Más largo que un reel", "Longer than a reel"),
+            message: t("El máximo de un reel es 90 segundos y tu proyecto dura \(Int(total.rounded())) s. Puedes recortarlo a 90 s ahora y ajustar el tramo cuando quieras.",
+                       "A reel is at most 90 seconds and your project runs \(Int(total.rounded())) s. You can trim it to 90 s now and adjust the range anytime."),
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: t("Recortar a 90 s", "Trim to 90 s"), style: .default) { [weak self] _ in
+            self?.trimTotalToCap()
+        })
+        alert.addAction(UIAlertAction(title: t("Ahora no", "Not now"), style: .cancel) { [weak self] _ in
+            self?.setStatus(self?.t("Proyecto sobre el tope: recórtalo a 90 s para exportar.",
+                                    "Project over the cap: trim it to 90 s to export.") ?? "")
+        })
+        present(alert, animated: true)
+    }
+    @objc private func trimToCapTapped() { trimTotalToCap() }
+    private func trimTotalToCap() {
+        pushUndoSnapshot()
+        var excess = totalDuration - Self.maxReelSec
+        var i = clips.count - 1
+        while excess > 0.001 && i >= 0 {
+            if !clips[i].isImage {
+                let clip = clips[i]
+                let cut = min(excess * clip.speed, (clip.endSec - clip.startSec) - 0.1)
+                if cut > 0 {
+                    clips[i].endSec -= cut
+                    excess -= cut / max(0.05, clip.speed)
+                }
+            }
+            i -= 1
+        }
+        if selectedClip >= clips.count { selectedClip = max(0, clips.count - 1) }
+        refreshTimeline()
+        rebuildPreview()
+        if totalDuration > Self.maxReelSec {
+            setStatus(t("Aún supera los 90 s: acorta más clips en Recorte.",
+                        "Still over 90 s: shorten more clips in Trim."))
+        } else {
+            setStatus(t("Recortado a 90 s. Ajusta el tramo en Recorte.",
+                        "Trimmed to 90 s. Adjust the range in Trim."))
+        }
+    }
+
     // Panel VELOCIDAD.
     @objc private func showSpeedPanel() {
         clearPanel()
+        pushUndoSnapshot()
         panelStack.addArrangedSubview(panelLabel(t("Velocidad del clip", "Clip speed")))
         let row = UIStackView()
         row.axis = .horizontal
@@ -960,6 +1077,7 @@ final class ReelEditorViewController: UIViewController,
 
     @objc private func showFilterPanel() {
         clearPanel()
+        pushUndoSnapshot()
         panelStack.addArrangedSubview(panelLabel(t("Filtros", "Filters")))
         let scroll = UIScrollView()
         scroll.heightAnchor.constraint(equalToConstant: 40).isActive = true
@@ -1000,6 +1118,7 @@ final class ReelEditorViewController: UIViewController,
 
     @objc private func showAdjustPanel() {
         clearPanel()
+        pushUndoSnapshot()
         panelStack.addArrangedSubview(panelLabel(t("Ajustes", "Adjustments")))
         let defs: [(String, Float, Float, Float, Selector)] = [
             (t("Brillo", "Brightness"), adjustments.brightness, -1, 1, #selector(adjBrightness)),
@@ -1290,6 +1409,7 @@ final class ReelEditorViewController: UIViewController,
         alert.addTextField { tf in tf.placeholder = "…" }
         alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self] _ in
             guard let self = self else { return }
+            self.pushUndoSnapshot()
             let text = alert.textFields?.first?.text ?? ""
             guard !text.isEmpty else { return }
             let now = CMTimeGetSeconds(self.player.currentTime())
@@ -1363,6 +1483,9 @@ final class ReelEditorViewController: UIViewController,
 
     // MARK: - Portada
 
+    // v0.9.2 (Frente 4): tiempos (en la línea de la COMPOSICIÓN,
+    // ya recortada) de los fotogramas ofrecidos como portada.
+    private var coverFrameTimes: [Double] = []
     @objc private func showCoverPanel() {
         clearPanel()
         panelStack.addArrangedSubview(panelLabel(t("Portada del reel", "Reel cover")))
@@ -1377,6 +1500,59 @@ final class ReelEditorViewController: UIViewController,
             row.addArrangedSubview(b)
         }
         panelStack.addArrangedSubview(row)
+        /* Tira de fotogramas del TRAMO FINAL: las miniaturas se
+         * generan sobre la composición construida (que solo
+         * contiene los tramos recortados de cada clip), así que
+         * ningún fotograma ofrecido puede caer fuera del tramo. */
+        guard let built = buildComposition() else { return }
+        panelStack.addArrangedSubview(panelLabel(t("Elige un fotograma del tramo final",
+                                                   "Pick a frame from the final range")))
+        let strip = UIStackView()
+        strip.axis = .horizontal
+        strip.spacing = 6
+        strip.distribution = .fillEqually
+        panelStack.addArrangedSubview(strip)
+        let total = max(0.1, built.duration)
+        coverFrameTimes = (0..<6).map { total * (Double($0) + 0.5) / 6.0 }
+        let gen = AVAssetImageGenerator(asset: built.composition)
+        gen.videoComposition = built.videoComposition
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 160, height: 284)
+        for (idx, tsec) in coverFrameTimes.enumerated() {
+            let vt = CMTime(seconds: tsec, preferredTimescale: 600)
+            gen.generateCGImagesAsynchronously(forTimes: [NSValue(time: vt)]) { [weak self] _, cg, _, _, _ in
+                guard let self = self, let cg = cg else { return }
+                DispatchQueue.main.async {
+                    guard strip.superview != nil else { return }
+                    let b = UIButton(type: .custom)
+                    b.setImage(UIImage(cgImage: cg), for: .normal)
+                    b.imageView?.contentMode = .scaleAspectFill
+                    b.clipsToBounds = true
+                    b.layer.cornerRadius = 6
+                    b.heightAnchor.constraint(equalToConstant: 84).isActive = true
+                    b.tag = idx
+                    b.addTarget(self, action: #selector(self.coverFrameChosen(_:)), for: .touchUpInside)
+                    strip.addArrangedSubview(b)
+                }
+            }
+        }
+    }
+    @objc private func coverFrameChosen(_ sender: UIButton) {
+        guard coverFrameTimes.indices.contains(sender.tag),
+              let built = buildComposition() else { return }
+        let gen = AVAssetImageGenerator(asset: built.composition)
+        gen.videoComposition = built.videoComposition
+        gen.appliesPreferredTrackTransform = true
+        let time = CMTime(seconds: coverFrameTimes[sender.tag], preferredTimescale: 600)
+        gen.generateCGImagesAsynchronously(forTimes: [NSValue(time: time)]) { [weak self] _, cg, _, _, _ in
+            if let cg = cg {
+                DispatchQueue.main.async {
+                    self?.coverImage = UIImage(cgImage: cg)
+                    self?.setStatus(self?.t("Portada fijada desde el fotograma elegido.",
+                                            "Cover set from the picked frame.") ?? "")
+                }
+            }
+        }
     }
     @objc private func coverFromPicker() { pickCoverImage() }
     @objc private func coverFromFrame() {
@@ -2877,7 +3053,7 @@ final class ReelEditorViewController: UIViewController,
             setStatus(t("Añade al menos un clip.", "Add at least one clip."))
             return
         }
-        guard totalDuration <= 60 else {
+        guard totalDuration <= Self.maxReelSec else {
             finish(["ok": false, "error": "REEL_TOO_LONG"])
             return
         }
@@ -2889,50 +3065,162 @@ final class ReelEditorViewController: UIViewController,
         player.pause()
         let outURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("reel-\(UUID().uuidString).mp4")
-        guard let session = AVAssetExportSession(asset: built.composition,
-                                                 presetName: AVAssetExportPresetHighestQuality) else {
-            finish(["ok": false, "error": "EXPORT_FAILED"])
-            return
-        }
-        session.outputURL = outURL
-        session.outputFileType = .mp4
-        session.videoComposition = built.videoComposition
-        session.audioMix = built.audioMix
-        session.shouldOptimizeForNetworkUse = true
-        session.exportAsynchronously { [weak self] in
+        let finishExport: (Bool) -> Void = { [weak self] ok in
             guard let self = self else { return }
-            DispatchQueue.main.async {
-                guard session.status == .completed else {
-                    self.finish(["ok": false, "error": "EXPORT_FAILED"])
-                    return
+            guard ok else {
+                self.finish(["ok": false, "error": "EXPORT_FAILED"])
+                return
+            }
+            let attrs = try? FileManager.default.attributesOfItem(atPath: outURL.path)
+            let sizeBytes = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+            guard sizeBytes <= Self.maxReelBytes else {
+                try? FileManager.default.removeItem(at: outURL)
+                self.finish(["ok": false, "error": "REEL_TOO_BIG"])
+                return
+            }
+            self.writeCover(built: built) { coverPath in
+                let sound = self.soundSummary()
+                let subs: [[String: Any]] = self.subtitles.map {
+                    ["start": $0.start, "end": $0.end, "text": $0.text]
                 }
-                let attrs = try? FileManager.default.attributesOfItem(atPath: outURL.path)
-                let sizeBytes = (attrs?[.size] as? NSNumber)?.intValue ?? 0
-                guard sizeBytes <= 25 * 1024 * 1024 else {
-                    try? FileManager.default.removeItem(at: outURL)
-                    self.finish(["ok": false, "error": "REEL_TOO_BIG"])
-                    return
-                }
-                self.writeCover(built: built) { coverPath in
-                    let sound = self.soundSummary()
-                    let subs: [[String: Any]] = self.subtitles.map {
-                        ["start": $0.start, "end": $0.end, "text": $0.text]
+                self.finish([
+                    "ok": true,
+                    "videoPath": outURL.path,
+                    "coverPath": coverPath ?? "",
+                    "durationSec": built.duration,
+                    "sizeBytes": sizeBytes,
+                    "width": Int(self.renderSize.width),
+                    "height": Int(self.renderSize.height),
+                    "aspect": self.aspect,
+                    "templateId": self.appliedTemplateId ?? NSNull(),
+                    "sound": ["kind": sound.0, "title": sound.1],
+                    "subtitles": subs,
+                ])
+            }
+        }
+        /* v0.9.2 (Frente 4): el motor principal es el escritor con
+         * bitrate ACOTADO (el preset HighestQuality de la v0.8 no
+         * acotaba nada y un reel largo moría en el chequeo de
+         * tamaño). Si el escritor no puede montarse, se cae a la
+         * sesión de exportación de siempre y el chequeo de 50 MB
+         * sigue mandando. */
+        exportWithWriter(built: built, outURL: outURL) { ok in
+            if ok { finishExport(true); return }
+            try? FileManager.default.removeItem(at: outURL)
+            guard let session = AVAssetExportSession(asset: built.composition,
+                                                     presetName: AVAssetExportPresetHighestQuality) else {
+                finishExport(false)
+                return
+            }
+            session.outputURL = outURL
+            session.outputFileType = .mp4
+            session.videoComposition = built.videoComposition
+            session.audioMix = built.audioMix
+            session.shouldOptimizeForNetworkUse = true
+            session.exportAsynchronously {
+                DispatchQueue.main.async { finishExport(session.status == .completed) }
+            }
+        }
+    }
+
+    // v0.9.2 (Frente 4): exportación con TASA ACOTADA vía
+    // AVAssetReader (respetando la videoComposition y el audioMix
+    // construidos) + AVAssetWriter H.264/AAC con los bitrates
+    // declarados en las constantes: un reel de 90 s queda por
+    // debajo de 50 MB POR CONSTRUCCIÓN, no por suerte del códec.
+    private func exportWithWriter(built: BuiltReel, outURL: URL, completion: @escaping (Bool) -> Void) {
+        do {
+            let reader = try AVAssetReader(asset: built.composition)
+            let videoOutput = AVAssetReaderVideoCompositionOutput(
+                videoTracks: built.composition.tracks(withMediaType: .video),
+                videoSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+            videoOutput.videoComposition = built.videoComposition
+            guard reader.canAdd(videoOutput) else { completion(false); return }
+            reader.add(videoOutput)
+            var audioOutput: AVAssetReaderAudioMixOutput?
+            let audioTracks = built.composition.tracks(withMediaType: .audio)
+            if !audioTracks.isEmpty {
+                let ao = AVAssetReaderAudioMixOutput(audioTracks: audioTracks, audioSettings: nil)
+                ao.audioMix = built.audioMix
+                if reader.canAdd(ao) { reader.add(ao); audioOutput = ao }
+            }
+            let writer = try AVAssetWriter(outputURL: outURL, fileType: .mp4)
+            let videoSettings: [String: Any] = [
+                AVVideoCodecKey: AVVideoCodecType.h264,
+                AVVideoWidthKey: Int(renderSize.width),
+                AVVideoHeightKey: Int(renderSize.height),
+                AVVideoCompressionPropertiesKey: [
+                    AVVideoAverageBitRateKey: Self.exportVideoBitrate,
+                    AVVideoMaxKeyFrameIntervalKey: 30,
+                    AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel
+                ]
+            ]
+            let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+            videoInput.expectsMediaDataInRealTime = false
+            guard writer.canAdd(videoInput) else { completion(false); return }
+            writer.add(videoInput)
+            var audioInput: AVAssetWriterInput?
+            if audioOutput != nil {
+                let audioSettings: [String: Any] = [
+                    AVFormatIDKey: kAudioFormatMPEG4AAC,
+                    AVNumberOfChannelsKey: 2,
+                    AVSampleRateKey: 44100,
+                    AVEncoderBitRateKey: Self.exportAudioBitrate
+                ]
+                let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+                ai.expectsMediaDataInRealTime = false
+                if writer.canAdd(ai) { writer.add(ai); audioInput = ai }
+            }
+            guard reader.startReading() else { completion(false); return }
+            guard writer.startWriting() else { completion(false); return }
+            writer.startSession(atSourceTime: .zero)
+            let group = DispatchGroup()
+            var videoDone = false
+            group.enter()
+            videoInput.requestMediaDataWhenReady(on: DispatchQueue(label: "reel.export.video")) {
+                while !videoDone && videoInput.isReadyForMoreMediaData {
+                    if let sb = videoOutput.copyNextSampleBuffer() {
+                        if !videoInput.append(sb) {
+                            videoInput.markAsFinished()
+                            videoDone = true
+                            group.leave()
+                        }
+                    } else {
+                        videoInput.markAsFinished()
+                        videoDone = true
+                        group.leave()
                     }
-                    self.finish([
-                        "ok": true,
-                        "videoPath": outURL.path,
-                        "coverPath": coverPath ?? "",
-                        "durationSec": built.duration,
-                        "sizeBytes": sizeBytes,
-                        "width": Int(self.renderSize.width),
-                        "height": Int(self.renderSize.height),
-                        "aspect": self.aspect,
-                        "templateId": self.appliedTemplateId ?? NSNull(),
-                        "sound": ["kind": sound.0, "title": sound.1],
-                        "subtitles": subs,
-                    ])
                 }
             }
+            if let ai = audioInput, let ao = audioOutput {
+                var audioDone = false
+                group.enter()
+                ai.requestMediaDataWhenReady(on: DispatchQueue(label: "reel.export.audio")) {
+                    while !audioDone && ai.isReadyForMoreMediaData {
+                        if let sb = ao.copyNextSampleBuffer() {
+                            if !ai.append(sb) {
+                                ai.markAsFinished()
+                                audioDone = true
+                                group.leave()
+                            }
+                        } else {
+                            ai.markAsFinished()
+                            audioDone = true
+                            group.leave()
+                        }
+                    }
+                }
+            }
+            group.notify(queue: .main) {
+                if reader.status == .failed || writer.status == .failed {
+                    writer.cancelWriting()
+                    completion(false)
+                    return
+                }
+                writer.finishWriting { completion(writer.status == .completed) }
+            }
+        } catch {
+            completion(false)
         }
     }
 

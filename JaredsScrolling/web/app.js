@@ -53,6 +53,7 @@
     micOff: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/><path d="M4.5 4.5l15 15"/>',
     videoOff: '<rect x="3" y="7" width="12.5" height="10" rx="2.5"/><path d="M15.5 10.8 20.5 7.5v9l-5-3.3"/><path d="M4 4l16 16"/>',
     speaker: '<path d="M4 10v4h3.5L12 18.5v-13L7.5 10z"/><path d="M15.5 9.5a3.6 3.6 0 0 1 0 5M18 7a7 7 0 0 1 0 10"/>',
+    speakerOff: '<path d="M4 10v4h3.5L12 18.5v-13L7.5 10z"/><path d="M16 9.5l6 6M22 9.5l-6 6"/>',
     switchCam: '<path d="M4.5 9a8 8 0 0 1 14-2.2M19.5 15a8 8 0 0 1-14 2.2"/><path d="M18.8 3.4v3.6h-3.6M5.2 20.6V17h3.6"/>',
     ban: '<circle cx="12" cy="12" r="8.6"/><path d="M6 6l12 12"/>',
     download: '<path d="M12 4v10.5M7.5 11 12 15.5 16.5 11"/><path d="M4.5 19.5h15"/>',
@@ -194,14 +195,130 @@
     el.parentNode.replaceChild(v, el);
     return v;
   }
+  /* ============ v0.9.2 (Frente 4): reproductor de reels ============
+   * Sobre el <video> de swapForVideo se monta la capa del reel:
+   * barra de progreso con tiempo transcurrido/restante, botón de
+   * silencio con estado RECORDADO (localStorage, entre reels y
+   * entre aperturas), doble toque = like con su corazón, y UN SOLO
+   * reproductor activo: al sonar uno, los demás se pausan; al
+   * salir un reel de la pantalla (scroll), se pausa solo. */
+  var REEL_VIDEOS = {};   // reelId -> <video> vivo
+  var reelObserver = null;
+  function reelsMuted() {
+    try { return localStorage.getItem("js_reels_muted") === "1"; } catch (e) { return false; }
+  }
+  function setReelsMuted(m) {
+    try { localStorage.setItem("js_reels_muted", m ? "1" : "0"); } catch (e) {}
+    Object.keys(REEL_VIDEOS).forEach(function (id) {
+      var v = REEL_VIDEOS[id];
+      if (v) v.muted = m;
+    });
+    $$('[data-testid="reel-mute"]').forEach(function (b) {
+      b.innerHTML = icon(m ? "speakerOff" : "speaker");
+    });
+  }
+  function fmtClock(s) {
+    s = Math.max(0, Math.round(s || 0));
+    return Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2);
+  }
+  function flipReelChipLocal(reelId, emoji) {
+    var card = $("#content").querySelector('[data-testid="reel"][data-reel-id="' + reelId + '"]');
+    if (!card) return;
+    var btn = emoji ? card.querySelector('[data-action="reel-react"][data-emoji="' + emoji + '"]')
+                    : card.querySelector('[data-action="reel-like"]');
+    if (!btn) return;
+    var on = !btn.classList.contains("on");
+    var span = btn.querySelector(".n");
+    var n = span ? (parseInt(span.textContent || "0", 10) || 0) : 0;
+    setChip(btn, on, Math.max(0, n + (on ? 1 : -1)),
+            { always: !emoji, testId: emoji ? undefined : "reel-like-count", emoji: emoji || undefined });
+  }
+  function swapForReelVideo(el, reel, src) {
+    var v = swapForVideo(el, { className: "reel-video-el", testId: "reel-video", src: src,
+                               loop: true, poster: reel.coverThumb || "",
+                               owner: reel.author, fileId: reel.fileId });
+    v.controls = false;
+    v.muted = reelsMuted();
+    v.setAttribute("data-reel-id", reel.id);
+    var wrap = document.createElement("div");
+    wrap.className = "reel-player";
+    wrap.setAttribute("data-testid", "reel-player");
+    wrap.setAttribute("data-reel-id", reel.id);
+    v.parentNode.replaceChild(wrap, v);
+    wrap.appendChild(v);
+    var heart = document.createElement("div");
+    heart.className = "reel-heart";
+    heart.setAttribute("data-testid", "reel-heart");
+    heart.innerHTML = icon("heart");
+    wrap.appendChild(heart);
+    var bar = document.createElement("div");
+    bar.className = "reel-bar";
+    bar.innerHTML = '<div class="reel-progress" data-testid="reel-progress"><div class="reel-progress-fill"></div></div>' +
+      '<span class="reel-time" data-testid="reel-time">0:00 / -' + fmtClock(reel.duration || 0) + "</span>" +
+      '<button class="reel-mute" data-action="reel-mute" data-testid="reel-mute" data-reel-id="' + reel.id + '">' +
+      icon(reelsMuted() ? "speakerOff" : "speaker") + "</button>";
+    wrap.appendChild(bar);
+    REEL_VIDEOS[reel.id] = v;
+    /* Un solo reproductor activo: al sonar este, los demás paran. */
+    v.addEventListener("play", function () {
+      Object.keys(REEL_VIDEOS).forEach(function (id) {
+        var o = REEL_VIDEOS[id];
+        if (o && o !== v && !o.paused) { try { o.pause(); } catch (e) {} }
+      });
+    });
+    v.addEventListener("timeupdate", function () {
+      var dur = v.duration || reel.duration || 0;
+      var cur = v.currentTime || 0;
+      var fill = bar.querySelector(".reel-progress-fill");
+      if (fill && dur > 0) fill.style.width = Math.min(100, (cur / dur) * 100) + "%";
+      var lab = bar.querySelector(".reel-time");
+      if (lab) lab.textContent = fmtClock(cur) + " / -" + fmtClock(Math.max(0, dur - cur));
+    });
+    /* Doble toque sobre el video = like, con su corazón visible. */
+    v.addEventListener("dblclick", function () { reelDoubleTap(reel.id, wrap); });
+    /* Al hacer scroll y salir de la pantalla, el reel se pausa. */
+    if (window.IntersectionObserver) {
+      if (!reelObserver) {
+        reelObserver = new IntersectionObserver(function (entries) {
+          entries.forEach(function (en) {
+            if (en.isIntersecting) return;
+            var vid = en.target.querySelector("video");
+            if (vid && !vid.paused) { try { vid.pause(); } catch (e) {} }
+          });
+        }, { threshold: 0.25 });
+      }
+      reelObserver.observe(wrap);
+    }
+    return v;
+  }
+  function reelDoubleTap(reelId, wrap) {
+    var heart = wrap.querySelector(".reel-heart");
+    if (heart) {
+      heart.classList.remove("show");
+      void heart.offsetWidth;
+      heart.classList.add("show");
+    }
+    var r = freshReel(reelId) || REEL_CACHE[reelId];
+    if (r && (r.likes || []).indexOf(ME.email) < 0) {
+      flipReelChipLocal(reelId, null);
+      Drive.toggleLikeReel(ME.email, reelId).then(function () {
+        var f = freshReel(reelId); if (f) syncReelChips(f);
+      }, function () {
+        var f2 = freshReel(reelId); if (f2) syncReelChips(f2);
+      });
+    }
+  }
   function pickPhoto(cb) { fileCb = cb; $("#filePicker").click(); }
   /* v0.8: selector de video + sonda (duración y portada). Devuelve
    * {dataUri, duration, sizeBytes, poster} o rechaza con el código
    * de tope (VIDEO_TOO_LONG / VIDEO_TOO_BIG) según los topes que el
    * llamante pase en caps {maxSec, maxBytes}. */
+  /* Topes por superficie. v0.9.2 (Frente 4): el reel sube a
+   * 90 s / 50 MB (antes 60 s / 25 MB de la v0.8) — el mismo tope
+   * vive en el editor nativo y en su preset de exportación. */
   var VIDEO_CAPS = { post: { maxSec: 180, maxBytes: 100 * 1024 * 1024 },
                      msg: { maxSec: 120, maxBytes: 50 * 1024 * 1024 },
-                     reel: { maxSec: 60, maxBytes: 25 * 1024 * 1024 } };
+                     reel: { maxSec: 90, maxBytes: 50 * 1024 * 1024 } };
   var videoCb = null;
   function pickVideo(caps, cb) { videoCb = { caps: caps, cb: cb }; var p = $("#videoPicker"); if (p) p.click(); }
   $("#videoPicker").addEventListener("change", function () {
@@ -789,73 +906,214 @@
   function enterApp() {
     $("#screen-access").style.display = "none";
     $("#screen-app").style.display = "flex";
+    /* v0.9.2 (puerta de diagnóstico): las firmas de repintado y el
+     * HTML guardado de las vistas son POR SESIÓN y POR USUARIO: al
+     * (re)entrar — sobre todo al entrar como OTRO miembro sin
+     * recargar la página — se descartan, para que la primera
+     * pintura de cada vista sea completa con los datos de ESTE
+     * usuario. (La demo lo destapó: la lista de mensajes podía
+     * «restaurar» la del usuario anterior y la conversación nueva
+     * no aparecía nunca.) Dentro de la sesión, las firmas siguen
+     * evitando reconstrucciones como manda el Frente 2. */
+    FEED_SIG = ""; REELS_SIG = ""; MSGS_SIG = ""; VIEW_HTML = {}; POST_CACHE = {};
     buildTabbar();
     /* v0.5: arranca el tiempo real (si Firebase se resuelve) y el
      * latido de presencia. Si no arranca, la app sigue por el
      * portero como en la v0.4 — nada de esto bloquea la entrada.
-     * v0.6: el latido baja a ~25 s y la ventana de «en línea» a 60 s
-     * (bombillo rápido); al ocultar/cerrar la app mi presencia se
-     * retira en el acto y al volver se renueva. */
+     * v0.9.2 (Frente 5): la PRIMERA pintura sale de la FOTO LOCAL
+     * persistente (stale-while-revalidate): las cachés del
+     * adaptador se siembran con lo último conocido ANTES de que la
+     * red responda, y la entrada ya no espera a refreshDirectory.
+     * Los listeners (startRealtime engancha todos de una vez)
+     * corrigen encima en los primeros segundos con el sistema de
+     * firmas/parcheo por tarjeta. El latido de presencia baja a
+     * ~45 s y la ventana de «en línea» sube a ~100 s (Frente 2). */
     Drive.onRealtimeEvent = handleRealtimeEvent;
-    Drive.onActionError = function () { toast(t("genericError")); };
+    /* v0.9.2 (Frente 3): los fallos en segundo plano enseñan el
+     * código real del error, no un genérico. */
+    Drive.onActionError = function (code) {
+      toast(code ? t("genericError") + " (" + code + ")" : t("genericError"));
+    };
+    if (Drive.restoreSnapshotSync) { try { Drive.restoreSnapshotSync(ME.email); } catch (e) {} }
     if (Drive.startRealtime) Drive.startRealtime(ME.email);
     if (!presenceTimer) {
       presenceTimer = setInterval(function () {
         if (ME && Drive.touchPresence) Drive.touchPresence(ME.email);
-      }, 25000);
+      }, 45000);
     }
     if (!presenceUiTimer) {
       /* El bombillo también envejece en local: si alguien salió sin
-       * avisar, su marca vence a los 60 s y el punto pasa a rojo sin
-       * esperar ningún evento. */
+       * avisar, su marca vence a los ~100 s y el punto pasa a rojo
+       * sin esperar ningún evento. */
       presenceUiTimer = setInterval(function () { if (ME) paintPresenceBulbs(); }, 15000);
     }
-    refreshDirectory().then(function () { showTab("feed"); refreshBell(); });
+    showTab("feed");
+    refreshBell();
+    refreshDirectory().then(function () {
+      /* Corrección en segundo plano: si el directorio vivo difiere
+       * de la foto local, se repinta la vista actual desde caché. */
+      if (TAB === "feed" && !NAV.length) paintFeed();
+      refreshBell();
+    });
+    if (Drive.snapshotRestore) {
+      Drive.snapshotRestore(ME.email).then(function (seeded) {
+        if (seeded && TAB === "feed" && !NAV.length) paintFeed();
+      }).catch(function () {});
+    }
   }
   document.addEventListener("visibilitychange", function () {
-    if (!ME || !Drive.clearPresence) return;
-    if (document.hidden) Drive.clearPresence(ME.email);
+    if (!ME) return;
+    if (document.hidden) {
+      /* v0.9.2 (Frente 5): al ocultar, se guarda la foto local del
+       * estado (nunca bloquea: es en segundo plano y acotada). */
+      if (Drive.snapshotSave) { try { Drive.snapshotSave(); } catch (e) {} }
+      if (Drive.clearPresence) Drive.clearPresence(ME.email);
+    }
     else if (Drive.touchPresence) Drive.touchPresence(ME.email);
   });
   window.addEventListener("pagehide", function () {
-    if (ME && Drive.clearPresence) Drive.clearPresence(ME.email);
+    if (!ME) return;
+    if (Drive.snapshotSave) { try { Drive.snapshotSave(); } catch (e) {} }
+    if (Drive.clearPresence) Drive.clearPresence(ME.email);
   });
+  /* v0.9.2 (Frente 5): guardado de la foto local tras cambios
+   * relevantes, con respiro (una ráfaga de eventos = un guardado). */
+  var snapSaveTimer = null;
+  function scheduleSnapshotSave() {
+    if (!Drive.snapshotSave) return;
+    if (snapSaveTimer) clearTimeout(snapSaveTimer);
+    snapSaveTimer = setTimeout(function () {
+      snapSaveTimer = null;
+      try { Drive.snapshotSave(); } catch (e) {}
+    }, 1500);
+  }
+  /* ============ v0.9.2 (Frente 6): planificador de repintados ====
+   * Los eventos de los listeners NO repintan al instante uno a
+   * uno: se AGRUPAN en una sola pasada por frame
+   * (requestAnimationFrame). Una tormenta de snapshots produce
+   * como máximo una pasada por frame, y el único camino visual en
+   * caliente es el parcheo por tarjeta/firma de cada pintor.
+   * ESCUDO DE CAJAS (requisito duro): si el usuario está
+   * escribiendo en una caja de la vista, la pasada estructural se
+   * ENCOLA hasta que la caja pierde el foco; mientras tanto solo
+   * se parchean regiones que no contienen la caja (los chips de
+   * likes/reacciones). Ningún evento entrante puede reconstruir la
+   * vista, mover la caja, borrar el borrador, robar el foco ni
+   * cambiar el scroll mientras se escribe. */
+  var REPAINT_Q = {};
+  var repaintFrameOn = false;
+  var DEFERRED_PAINTS = {};
+  function boxActive() {
+    var a = document.activeElement;
+    if (!a) return null;
+    var c = $("#content");
+    if (!c || !c.contains(a)) return null;
+    return (a.tagName === "INPUT" || a.tagName === "TEXTAREA") ? a : null;
+  }
+  function scheduleRepaint(key, fn) {
+    REPAINT_Q[key] = fn;
+    if (repaintFrameOn) return;
+    repaintFrameOn = true;
+    var done = false;
+    var run = function () {
+      if (done) return;
+      done = true;
+      repaintFrameOn = false;
+      var q = REPAINT_Q;
+      REPAINT_Q = {};
+      Object.keys(q).forEach(function (k) {
+        try { q[k](); } catch (e) {}
+      });
+    };
+    /* La pasada sale en el próximo frame O a los ~50 ms, lo que
+     * llegue antes: requestAnimationFrame se estanca cuando la
+     * vista no está en pantalla (WebView en segundo plano, Chrome
+     * sin cabeza) y una pasada encolada no puede esperar a que la
+     * vista «respire» — la puerta de diagnóstico lo destapó con
+     * tiempos agotados erráticos en la demo. El fundido de
+     * eventos del mismo frame se conserva. */
+    if (window.requestAnimationFrame) requestAnimationFrame(run);
+    setTimeout(run, 50);
+  }
+  /* Pasada de un pintor con escudo: si hay caja activa y el pintor
+   * reconstruiría la vista que la contiene, se parchean solo los
+   * chips (feed/reels) y la pasada completa se encola. */
+  function shieldedPaint(key, fullFn, chipsFn) {
+    if (boxActive()) {
+      if (chipsFn) { try { chipsFn(); } catch (e) {} }
+      /* La pasada diferida guarda el token de SU vista: si el
+       * usuario ya navegó a otra parte cuando el foco sale, la
+       * pasada es de una vista muerta y se descarta — sin esto,
+       * una pintura vieja del feed aterrizaba encima del chat
+       * recién abierto (lo destapó la puerta de diagnóstico). */
+      DEFERRED_PAINTS[key] = { fn: fullFn, tab: TAB, nav: NAV.length, chat: CHAT_OPEN };
+      return;
+    }
+    fullFn();
+  }
+  function flushDeferredPaints() {
+    if (boxActive()) return;
+    var d = DEFERRED_PAINTS;
+    DEFERRED_PAINTS = {};
+    Object.keys(d).forEach(function (k) {
+      var p = d[k];
+      if (!p || typeof p.fn !== "function") return;
+      if (p.tab !== TAB || p.nav !== NAV.length || p.chat !== CHAT_OPEN) return;
+      try { p.fn(); } catch (e) {}
+    });
+  }
+  document.addEventListener("focusout", function () {
+    /* Al dejar la caja (enviar, tocar fuera), lo encolado se pinta. */
+    setTimeout(flushDeferredPaints, 0);
+  }, true);
   /* Lo que llega por los listeners de Firestore: repintar SOLO lo
    * que el usuario está mirando, desde la caché del adaptador (sin
    * peticiones nuevas). Nada de sondeos: esta función solo corre
-   * cuando el transporte avisa de un cambio real. */
+   * cuando el transporte avisa de un cambio real. v0.9.2: las
+   * pasadas van por el planificador (una por frame) y con el
+   * escudo de cajas activo. */
   function handleRealtimeEvent(evt) {
     if (!ME || !evt) return;
+    /* v0.9.2 (Frente 5): todo cambio relevante refresca la foto
+     * local persistente (con respiro; la presencia no cuenta). */
+    if (evt.kind !== "presence" && evt.kind !== "calls") scheduleSnapshotSave();
     if (evt.kind === "notifications") {
       refreshBell();
       if (NOTIF_OPEN) renderNotifications(false);
     } else if (evt.kind === "messages") {
       if (CHAT_OPEN && evt.convId === window.JSRealtime.convId(ME.email, CHAT_OPEN)) {
-        paintChatMessages(CHAT_OPEN);
+        var chatOther = CHAT_OPEN;
+        scheduleRepaint("chat", function () { paintChatMessages(chatOther); });
       }
       refreshBell();
     } else if (evt.kind === "conversations") {
-      if (TAB === "messages" && !CHAT_OPEN && !NAV.length) renderMessages();
+      if (TAB === "messages" && !CHAT_OPEN && !NAV.length) {
+        scheduleRepaint("messages", function () { renderMessages(); });
+      }
     } else if (evt.kind === "reels") {
-      /* v0.8: los reels se repintan desde la caché si la pestaña
-       * está abierta (sin interrumpir un comentario en curso). */
-      var typingR = document.activeElement && document.activeElement.getAttribute &&
-                    document.activeElement.getAttribute("data-testid") === "reel-comment-input";
-      if (TAB === "reels" && !NAV.length && !typingR) paintReels(Drive.getReelsCached());
+      if (TAB === "reels" && !NAV.length) {
+        scheduleRepaint("reels", function () {
+          shieldedPaint("reels",
+            function () { paintReels(Drive.getReelsCached()); },
+            function () { syncAllReelChips(Drive.getReelsCached()); });
+        });
+      }
     } else if (evt.kind === "feed") {
-      /* Repintar el feed desde la caché: no se interrumpe a quien
-       * está escribiendo un comentario ni editando un post. */
-      var typing = document.activeElement && document.activeElement.getAttribute &&
-                   document.activeElement.getAttribute("data-testid") === "comment-input";
-      if (TAB === "feed" && !NAV.length && !typing && !EDIT_POST_ID) renderFeed();
-      else if (TAB === "profile" && !NAV.length && !typing && !EDIT_POST_ID) { /* el muro se repinta con la vista */ }
+      if (TAB === "feed" && !NAV.length && !EDIT_POST_ID) {
+        scheduleRepaint("feed", function () {
+          shieldedPaint("feed",
+            function () { renderFeed(); },
+            function () { syncAllPostChips(feedPostsMerged()); });
+        });
+      }
     } else if (evt.kind === "directory") {
       /* v0.7: el directorio/amigos/solicitudes viven en Firestore;
        * al cambiar, se refrescan las listas desde la caché local
        * (sin portero) y se repinta la vista social si está abierta. */
       refreshDirectory().then(function () {
-        if (TAB === "friends" && !NAV.length) renderFriends();
-        else if (TAB === "profile" && !NAV.length) { /* el muro se repinta con la vista */ }
+        if (TAB === "friends" && !NAV.length) {
+          scheduleRepaint("friends", function () { renderFriends(); });
+        }
       });
       refreshBell();
     } else if (evt.kind === "postEcho") {
@@ -863,13 +1121,19 @@
     } else if (evt.kind === "calls") {
       onCallsEvent(evt.calls || []);
     } else if (evt.kind === "presence") {
+      /* La presencia solo toca sus bombillos (regiones sin cajas). */
       paintPresenceBulbs();
       if (CHAT_OPEN) paintChatPresence(CHAT_OPEN);
-      else if (TAB === "messages" && !NAV.length) renderMessages();
+      else if (TAB === "messages" && !NAV.length) {
+        scheduleRepaint("messages", function () { renderMessages(); });
+      }
     }
   }
   function showTab(tab) {
     TAB = tab; NAV = []; CHAT_OPEN = null; NOTIF_OPEN = false;
+    /* v0.9.2: al salir del área de chats, el «visto» automático
+     * se apaga (si no, marcaba leído lo que nadie estaba viendo). */
+    if (Drive.setOpenConv) Drive.setOpenConv(null);
     buildTabbar();
     if (tab === "feed") renderFeed();
     else if (tab === "reels") renderReels();
@@ -1009,16 +1273,75 @@
     paintReels(Drive.getReelsCached ? Drive.getReelsCached() : []);
     if (Drive.getReels) Drive.getReels().then(function (reels) { paintReels(reels); }).catch(function () {});
   }
+  /* v0.9.2: firma de reels (sin likes/reacciones: se parchean por
+   * tarjeta, igual que en el feed) + HTML guardado para restaurar
+   * la pestaña al instante. */
+  var REELS_SIG = "";
+  function reelsSig(reels) {
+    return JSON.stringify(reels.map(function (r) {
+      return [r.id, r.caption || "", r.coverThumb ? 1 : 0, (r.comments || []).length,
+              OPEN_REEL_COMMENTS[r.id] ? 1 : 0, r.templateId || "",
+              (r.sound && r.sound.title) || "", r.author];
+    }));
+  }
+  function syncReelChips(reel) {
+    if (!reel || !ME) return;
+    var card = $("#content").querySelector('[data-testid="reel"][data-reel-id="' + reel.id + '"]');
+    if (!card) return;
+    setChip(card.querySelector('[data-action="reel-like"]'),
+            (reel.likes || []).indexOf(ME.email) >= 0, (reel.likes || []).length,
+            { always: true, testId: "reel-like-count" });
+    REACTIONS.forEach(function (e) {
+      var users = (reel.reactions && reel.reactions[e]) || [];
+      setChip(card.querySelector('[data-action="reel-react"][data-emoji="' + e + '"]'),
+              users.indexOf(ME.email) >= 0, users.length, { emoji: e });
+    });
+  }
+  function syncAllReelChips(reels) { (reels || []).forEach(syncReelChips); }
+  function freshReel(reelId) {
+    try {
+      return (Drive.getReelsCached() || []).filter(function (r) { return r.id === reelId; })[0] || null;
+    } catch (e) { return null; }
+  }
   function paintReels(reels) {
     if (TAB !== "reels" || NAV.length) return;
     reels = (reels || []).filter(function (r) { return !r.deleted; });
     reels.forEach(function (r) { REEL_CACHE[r.id] = r; });
+    var sig = reelsSig(reels);
+    var content = $("#content");
+    if (sig === REELS_SIG) {
+      if (content.querySelector("[data-testid='reel'], [data-testid='reels-empty']")) {
+        syncAllReelChips(reels);
+        return;
+      }
+      if (VIEW_HTML.reels) {
+        content.innerHTML = VIEW_HTML.reels;
+        syncAllReelChips(reels);
+        preloadReelCovers(reels);
+        return;
+      }
+    }
     var html = '<div style="display:flex;align-items:center;justify-content:space-between">' +
       '<h2 class="sec">' + esc(t("reels")) + "</h2>" +
       '<button class="btn small" data-action="reel-new" data-testid="reel-new">' + icon("plusCircle") + " " + esc(t("newReel")) + "</button></div>";
     if (!reels.length) html += '<div class="empty" data-testid="reels-empty">' + esc(t("noReels")) + "</div>";
     html += reels.map(reelCard).join("");
-    $("#content").innerHTML = html;
+    content.innerHTML = html;
+    VIEW_HTML.reels = html;
+    REELS_SIG = sig;
+    preloadReelCovers(reels);
+  }
+  /* v0.9.2 (Frente 4): precarga/decodifica las portadas de los
+   * siguientes reels para que al abrirlos no parpadeen en negro. */
+  function preloadReelCovers(reels) {
+    (reels || []).slice(0, 4).forEach(function (r) {
+      if (!r.coverThumb) return;
+      try {
+        var img = new Image();
+        img.src = r.coverThumb;
+        if (img.decode) img.decode().catch(function () {});
+      } catch (e) {}
+    });
   }
   function reelCard(r) {
     var a = memberOf(r.author);
@@ -1059,6 +1382,19 @@
   /* Pantalla previa a subir un reel: avisa que será visible para
    * TODA la plataforma y ofrece el editor nativo (o, sin cascarón,
    * elegir un video ya hecho). */
+  /* v0.9.2 (Frente 4): la subida de un reel enseña su progreso —
+   * nada de espera silenciosa. El % se actualiza tocando SOLO la
+   * barra (sin repintar la pantalla). */
+  var REEL_UPLOADING = false;
+  function setReelUploadProgress(frac) {
+    var box = $("[data-testid='reel-upload-progress']");
+    if (!box) return;
+    box.style.display = "block";
+    var fill = box.querySelector(".up-fill");
+    if (fill) fill.style.width = Math.round(Math.min(1, Math.max(0, frac)) * 100) + "%";
+    var lab = box.querySelector(".up-label");
+    if (lab) lab.textContent = t("uploadingReel", { n: Math.round(Math.min(1, Math.max(0, frac)) * 100) });
+  }
   function renderReelUpload() {
     LAST_VIEW = renderReelUpload;
     var native = !!(window.__NativeBridge && window.__NativeBridge.available());
@@ -1076,23 +1412,37 @@
       (native ? '<button class="btn" data-action="reel-editor-open" data-testid="reel-editor-open">' + icon("video") + " " + esc(t("openEditor")) + "</button>"
               : '<button class="btn ghost" data-action="reel-pick" data-testid="reel-pick">' + icon("video") + " " + esc(t("pickVideo")) + "</button>" +
                 '<button class="btn" data-action="reel-publish" data-testid="reel-publish">' + esc(t("publishReel")) + "</button>") +
-      "</div></div>";
+      "</div>" +
+      '<div class="reel-upload-progress" data-testid="reel-upload-progress" style="display:' + (REEL_UPLOADING ? "block" : "none") + '">' +
+      '<div class="up-track"><div class="up-fill"></div></div>' +
+      '<div class="up-label">' + esc(t("uploadingReel", { n: 0 })) + "</div></div>" +
+      "</div>";
     var cap = $("[data-testid='reel-caption']");
     cap.value = REEL_DRAFT.caption || "";
     cap.addEventListener("input", function () { REEL_DRAFT.caption = cap.value; });
   }
   function publishReelFromDraft() {
     if (!REEL_DRAFT.video) { toast(t("pickVideoFirst")); return; }
+    if (REEL_UPLOADING) return;
     var data = { videoDataUri: REEL_DRAFT.video.dataUri, duration: REEL_DRAFT.video.duration || 0,
                  coverDataUri: REEL_DRAFT.video.poster || null,
                  caption: (REEL_DRAFT.caption || "").trim(),
-                 sound: REEL_DRAFT.sound || null, templateId: REEL_DRAFT.templateId || null };
+                 sound: REEL_DRAFT.sound || null, templateId: REEL_DRAFT.templateId || null,
+                 onProgress: function (frac) { setReelUploadProgress(frac); } };
     REEL_DRAFT = { video: null, caption: "", sound: null, soundPath: null, soundTitle: null, templateId: null };
+    REEL_UPLOADING = true;
+    setReelUploadProgress(0);
     Drive.createReel(ME.email, data).then(function () {
+      REEL_UPLOADING = false;
       toast(t("reelPublished"));
       NAV = [];
       showTab("reels");
-    }).catch(function (err) { toast(String(err.message)); });
+    }).catch(function (err) {
+      REEL_UPLOADING = false;
+      var box = $("[data-testid='reel-upload-progress']");
+      if (box) box.style.display = "none";
+      toast(String(err.message));
+    });
   }
 
   /* ---------------- historias (nº 54) ---------------- */
@@ -1160,17 +1510,163 @@
     else { PENDING_POSTS = PENDING_POSTS.filter(function (x) { return x.id !== evt.id; }); }
     if (TAB === "feed" && !NAV.length) paintFeed();
   }
+  /* ============ v0.9.2: firmas, restauración y parcheo por tarjeta ============
+   * El feed (y los reels) guardan la firma de sus datos y su HTML
+   * construido. Si la firma no cambió: con la vista en pantalla no
+   * se reconstruye NADA (solo se parchean los chips de likes y
+   * reacciones, que la firma excluye a propósito); al volver a la
+   * pestaña se restaura el HTML guardado tal cual. La firma excluye
+   * likes/reacciones porque esos cambios se pintan POR TARJETA
+   * (precisión del dueño): ni mi toque, ni el eco del adaptador, ni
+   * la confirmación del listener pueden reconstruir la vista por
+   * un like — la confirmación solo parchea si el DOM difiere. */
+  var FEED_SIG = "";
+  var VIEW_HTML = {};
+  function feedSig(posts, groups) {
+    return JSON.stringify([
+      posts.map(function (p) {
+        var lastC = p.comments && p.comments.length ? p.comments[p.comments.length - 1] : null;
+        return [p.id, p.edited ? 1 : 0, p.pending ? 1 : 0, p.failed ? 1 : 0, p.text || "",
+                (p.photos || []).length,
+                (p.media || []).map(function (m) { return m.kind + ":" + (m.fileId || ""); }).join(","),
+                p.videoPoster ? 1 : 0, p.location || "",
+                (p.comments || []).length, lastC ? lastC.id : "",
+                OPEN_COMMENTS[p.id] ? 1 : 0, EDIT_POST_ID === p.id ? 1 : 0,
+                commentDraft.postId === p.id ? (commentDraft.parentId || "") + "|" + (commentDraft.photo ? "1" : "") : ""];
+      }),
+      (groups || []).map(function (g) { return [g.email, g.latest, (g.items || []).length]; })
+    ]);
+  }
+  /* Pone un chip (like o reacción) en el estado dado tocando SOLO
+   * ese botón: clase y contador. Si ya está como debe, no escribe. */
+  function setChip(btn, on, count, opts) {
+    if (!btn) return;
+    opts = opts || {};
+    var wantClass = "chip" + (on ? " on" : "");
+    if (btn.className !== wantClass) btn.className = wantClass;
+    var span = btn.querySelector(".n");
+    if (opts.always || count > 0) {
+      if (!span) {
+        span = document.createElement("span");
+        span.className = "n";
+        if (opts.testId) span.setAttribute("data-testid", opts.testId);
+        if (opts.emoji) span.setAttribute("data-emoji", opts.emoji);
+        btn.appendChild(document.createTextNode(" "));
+        btn.appendChild(span);
+      }
+      var txt = String(count);
+      if (span.textContent !== txt) span.textContent = txt;
+    } else if (span) {
+      span.parentNode.removeChild(span);
+    }
+  }
+  /* Parchea los chips de UNA tarjeta de post desde su dato. */
+  function syncPostChips(post) {
+    if (!post || !ME) return;
+    var card = $("#content").querySelector('[data-testid="post"][data-post-id="' + post.id + '"]');
+    if (!card) return;
+    setChip(card.querySelector('[data-action="like"]'),
+            (post.likes || []).indexOf(ME.email) >= 0, (post.likes || []).length,
+            { always: true, testId: "like-count" });
+    REACTIONS.forEach(function (e) {
+      var users = (post.reactions && post.reactions[e]) || [];
+      setChip(card.querySelector('[data-action="react"][data-emoji="' + e + '"]'),
+              users.indexOf(ME.email) >= 0, users.length,
+              { testId: "reaction-count", emoji: e });
+    });
+  }
+  function syncAllPostChips(posts) { (posts || []).forEach(syncPostChips); }
+  /* Volteo LOCAL e inmediato de un like/reacción: primero el dato
+   * de mi copia (POST_CACHE) y al instante el chip en el DOM. La
+   * confirmación posterior solo repinta si difiere (syncPostChips
+   * con el dato confirmado). */
+  function flipPostChipLocal(postId, emoji) {
+    var p0 = POST_CACHE[postId];
+    if (p0) {
+      /* v0.9.2 (puerta de diagnóstico): el volteo se hace sobre
+       * una COPIA — en modo demo la caché comparte referencia con
+       * el estado del MockDrive, y mutarla hacía que el toggle
+       * del backend interpretara el like ya puesto y lo quitara:
+       * el volteo y la confirmación se cancelaban. La copia queda
+       * en POST_CACHE y la confirmación la reemplaza al llegar. */
+      var p = Object.assign({}, p0);
+      p.likes = (p0.likes || []).slice();
+      p.reactions = {};
+      Object.keys(p0.reactions || {}).forEach(function (k) { p.reactions[k] = (p0.reactions[k] || []).slice(); });
+      if (emoji) {
+        var users = p.reactions[emoji] || (p.reactions[emoji] = []);
+        var i = users.indexOf(ME.email);
+        if (i < 0) users.push(ME.email); else users.splice(i, 1);
+      } else {
+        var j = p.likes.indexOf(ME.email);
+        if (j < 0) p.likes.push(ME.email); else p.likes.splice(j, 1);
+      }
+      POST_CACHE[postId] = p;
+      syncPostChips(p);
+      return;
+    }
+    var card = $("#content").querySelector('[data-testid="post"][data-post-id="' + postId + '"]');
+    if (!card) return;
+    var btn = emoji ? card.querySelector('[data-action="react"][data-emoji="' + emoji + '"]')
+                    : card.querySelector('[data-action="like"]');
+    if (!btn) return;
+    var on = !btn.classList.contains("on");
+    var span = btn.querySelector(".n");
+    var n = span ? (parseInt(span.textContent || "0", 10) || 0) : 0;
+    setChip(btn, on, Math.max(0, n + (on ? 1 : -1)),
+            { always: !emoji, testId: emoji ? "reaction-count" : "like-count", emoji: emoji || undefined });
+  }
+  function freshPost(postId) {
+    try {
+      return (Drive.getFeedCached(ME.email) || []).filter(function (p) { return p.id === postId; })[0] || null;
+    } catch (e) { return null; }
+  }
   function paintFeed() {
     var posts = feedPostsMerged();
     var cachedGroups = null;
     try { cachedGroups = Drive.getStoriesCached ? Drive.getStoriesCached(ME.email) : null; } catch (e) {}
     if (cachedGroups && (cachedGroups.length || STORIES_KNOWN)) lastStoryGroups = cachedGroups;
-    $("#content").innerHTML = storiesStrip(lastStoryGroups) +
+    var sig = feedSig(posts, lastStoryGroups);
+    var content = $("#content");
+    /* Contadores de diagnóstico (v0.9.2): distinguen reconstruir
+     * de restaurar/parchear; las suites los leen y en producción
+     * no cuestan nada. */
+    var PS = window.__paintStats || (window.__paintStats = { feedRebuilds: 0, feedRestores: 0, feedChipSyncs: 0 });
+    if (sig === FEED_SIG) {
+      if (content.querySelector("[data-testid='stories']")) {
+        /* Ya en pantalla y sin cambios estructurales: SOLO se
+         * parchean los chips de likes/reacciones que difieran. */
+        PS.feedChipSyncs++;
+        syncAllPostChips(posts);
+        refreshBell();
+        return;
+      }
+      if (VIEW_HTML.feed) {
+        /* Volver a la pestaña: el HTML guardado, al instante. */
+        PS.feedRestores++;
+        content.innerHTML = VIEW_HTML.feed;
+        syncAllPostChips(posts);
+        refreshBell();
+        return;
+      }
+    }
+    PS.feedRebuilds++;
+    var y = window.scrollY || 0;
+    var html = storiesStrip(lastStoryGroups) +
       '<button class="btn ghost small" data-action="refresh" style="margin-bottom:12px">' + icon("refresh") + " " + esc(t("refresh")) + "</button>" +
       (posts.length ? posts.map(postCard).join("") : '<p class="empty">' + esc(t("noPostsYet")) + "</p>");
+    content.innerHTML = html;
+    VIEW_HTML.feed = html;
+    FEED_SIG = sig;
+    /* Al repintar de verdad (dato nuevo), el scroll se conserva. */
+    if (y && Math.abs((window.scrollY || 0) - y) > 2) window.scrollTo(0, y);
     refreshBell();
   }
   function renderFeed() {
+    /* v0.9.2: quien llama fuera de contexto (una promesa que
+     * resuelve tarde, p. ej. publicar una historia) no puede
+     * pintar el feed encima de otra vista. */
+    if (TAB !== "feed") return;
     LAST_VIEW = renderFeed;
     paintFeed();
     Promise.all([soft(Drive.getFeed(ME.email), null), soft(Drive.getStories(ME.email), null)]).then(function (res) {
@@ -1300,12 +1796,9 @@
    * buscador no está en uso, para no robarle el texto a nadie. */
   function renderFriends() {
     LAST_VIEW = renderFriends;
-    /* v0.7: al ENTRAR en Amigos se refresca en segundo plano la
-     * fusión de solicitudes legadas del portero (la pantalla pinta
-     * al instante con lo de Firestore; si llega algo legado, el
-     * evento de directorio repinta). La lectura de datos en sí no
-     * llama nunca al portero. */
-    if (Drive.refreshLegacyRequests) { try { Drive.refreshLegacyRequests(ME.email); } catch (e) {} }
+    /* v0.9.2: las solicitudes llegan por el listener de Firestore
+     * (enganchado al arrancar); entrar en la pestaña ya no dispara
+     * ningún refresco legado del portero (eliminado). */
     paintFriends();
     Promise.all([soft(Drive.getIncomingRequests(ME.email), null), soft(Drive.getFriends(ME.email), null),
                  soft(Drive.getDirectory(ME.email), null)])
@@ -1436,7 +1929,9 @@
   function renderMessages() {
     LAST_VIEW = renderMessages;
     NOTIF_OPEN = false;
-    MSGS_SIG = ""; /* el primer pintado de la vista es siempre completo */
+    /* v0.9.2: fuera el reseteo de la firma — volver a la pestaña ya
+     * no fuerza una reconstrucción: paintMessages repinta solo si
+     * la firma cambió o si la vista no está en pantalla. */
     paintMessages();
     Promise.all([soft(Drive.getConversations(ME.email), null), soft(Drive.getFriends(ME.email), null),
                  soft(Drive.getMember(ADMIN), null)]).then(function (res) {
@@ -1464,9 +1959,15 @@
     var sig = JSON.stringify([convs.map(function (c) {
       return [c["with"], c.last.ts, c.unread, c.last.call ? c.last.call.outcome : ""];
     }), friends.map(function (f) { return f.email; }), presence, !!admin]);
-    if (sig === MSGS_SIG && $("#content").querySelector("[data-testid='conversation'], .friends-strip, .empty")) return;
+    /* v0.9.2 (puerta de diagnóstico): el «ya está pintada» se
+     * comprueba contra el MARCADOR de esta vista, no contra
+     * clases genéricas — la versión anterior aceptaba un «.empty»
+     * de OTRA vista (Ajustes) como prueba y la lista de
+     * conversaciones no se pintaba nunca al volver de Ajustes con
+     * la misma firma. */
+    if (sig === MSGS_SIG && $("#content").querySelector("[data-testid='messages-view']")) return;
     MSGS_SIG = sig;
-    var html = '<h2 class="sec">' + esc(t("conversations")) + "</h2>";
+    var html = '<h2 class="sec" data-testid="messages-view">' + esc(t("conversations")) + "</h2>";
     /* Canal directo al admin (nº 46): cualquiera puede escribirle
      * aunque no sea su amigo. Es la excepción a «mensajes solo entre
      * amigos». El admin NO puede leer mensajes ajenos (nº 41): su
@@ -1534,7 +2035,14 @@
       var box2 = $("#chat-msgs");
       if (!box2 || CHAT_OPEN !== other) return;
       box2.innerHTML = chatMsgsHtml(msgs);
-      if (nearBottom) window.scrollTo(0, document.body.scrollHeight);
+      /* v0.9.2 (Frente 6): la caja del chat vive FUERA de
+       * #chat-msgs (hermana), así que repintar los mensajes nunca
+       * la toca; y si el usuario está escribiendo un borrador, no
+       * se fuerza el scroll: su texto, foco y posición quedan
+       * intactos aunque entren mensajes. */
+      var input = $("input[data-testid='chat-input']");
+      var typing = !!(input && document.activeElement === input && (input.value || "").length > 0);
+      if (nearBottom && !typing) window.scrollTo(0, document.body.scrollHeight);
     });
   }
   function paintChatPresence(other) {
@@ -1960,22 +2468,20 @@
     if (setting === "nobody") return false;
     return relation === "friend";
   }
-  function renderProfile(email, freshNav) {
-    if (email === ME.email) { renderMyProfile(true); return; }
-    NOTIF_OPEN = false;
-    LAST_VIEW = function () { renderProfile(email, false); };
-    if (freshNav !== false) NAV.push(function () { showTab(TAB); });
-    Promise.all([soft(Drive.getMember(email), null), directoryList(""), soft(Drive.getWall(ME.email, email), null),
-                 soft(Drive.getAlbums(ME.email, email), null), soft(Drive.getProfileFriends(ME.email, email), null),
-                 soft(Drive.getIncomingRequests(ME.email), [])])
-      .then(function (res) {
-        var m = res[0]; if (!m) { showTab(TAB); return; }
-        var dirEntry = DIR[email] || m;
-        var relation = dirEntry.relation || "none";
-        var wall = res[2], albums = res[3], friends = res[4];
-        var incoming = res[5].filter(function (r) { return r.from === email; })[0];
+  /* v0.9.2 (Frente 6): el perfil se pinta en DOS tiempos — la
+   * cabecera sale AL INSTANTE desde el directorio cacheado (sin
+   * esperar a la red) y las secciones (muro/álbumes/amigos, que
+   * pueden venir de una lectura legada) se completan cuando las
+   * promesas aterrizan. Nada de pantalla en blanco esperando. */
+  function profileHtml(email, m, relation, wall, albums, friends, incoming, loading) {
         var acts = "";
-        if (relation === "friend") {
+        if (loading) {
+          /* v0.9.2: la cabecera instantánea NO presenta botones ni
+           * conclusiones de privacidad: relación y privacidad aún
+           * no están confirmadas (la demo cazó un «Añadir amigo»
+           * ofrecido a quien tiene las solicitudes pausadas). */
+          acts = '<span class="chip">…</span>';
+        } else if (relation === "friend") {
           acts = '<span class="chip on">' + icon("check") + " " + esc(t("friendsNow")) + "</span>" +
             '<button class="btn small" data-action="open-chat" data-email="' + esc(email) + '">' + icon("chat") + " " + esc(t("message")) + "</button>" +
             '<button class="btn ghost small" data-action="call-voice" data-email="' + esc(email) + '" data-testid="call-voice-btn">' + icon("phone") + " " + esc(t("callVoice")) + "</button>" +
@@ -1990,14 +2496,14 @@
         } else {
           acts = '<button class="btn small" data-action="friend-add" data-email="' + esc(email) + '">' + esc(t("addFriend")) + "</button>";
         }
-        if (email === ADMIN) {
+        if (!loading && email === ADMIN) {
           /* Contacto directo con el admin para cualquiera (nº 46). */
           acts += '<button class="btn ghost small" data-action="open-chat" data-email="' + esc(email) + '">' + icon("shield") + " " + esc(t("contactAdmin")) + "</button>" +
             '<button class="btn ghost small" data-action="call-voice" data-email="' + esc(email) + '" data-testid="call-voice-btn">' + icon("phone") + " " + esc(t("callVoice")) + "</button>" +
             '<button class="btn ghost small" data-action="call-video" data-email="' + esc(email) + '" data-testid="call-video-btn">' + icon("video") + " " + esc(t("callVideo")) + "</button>";
         }
         /* Bloqueo total (Batería 2): desde el perfil de cualquiera. */
-        acts += '<button class="btn danger small" data-action="block-user" data-email="' + esc(email) + '" data-testid="block-btn">' + icon("ban") + " " + esc(t("blockUser")) + "</button>";
+        if (!loading) acts += '<button class="btn danger small" data-action="block-user" data-email="' + esc(email) + '" data-testid="block-btn">' + icon("ban") + " " + esc(t("blockUser")) + "</button>";
         var html = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
           '<div class="card profile-head" data-testid="profile-page" data-email="' + esc(email) + '">' +
           '<div class="profile-cover" data-testid="profile-cover">' + (m.cover ? '<img src="' + m.cover + '" alt="">' : "") + "</div>" +
@@ -2007,15 +2513,43 @@
           '<div class="ph">' + esc(m.phrase || "") + "</div>" +
           (emailVisible(m, relation) ? '<div class="em">' + esc(m.email) + "</div>" : "") +
           '<div class="acts">' + acts + "</div></div>";
+        var loadingHtml = '<p class="empty" data-testid="profile-loading">…</p>';
         html += '<h2 class="sec">' + esc(t("myWall")) + "</h2>";
-        html += wall === null ? lockCard("posts") : (wall.length ? wall.map(postCard).join("") : '<p class="empty">' + esc(t("noPostsYet")) + "</p>");
+        html += loading ? loadingHtml : (wall === null ? lockCard("posts") : (wall.length ? wall.map(postCard).join("") : '<p class="empty">' + esc(t("noPostsYet")) + "</p>"));
         html += '<h2 class="sec">' + esc(t("albums")) + "</h2>";
-        html += albums === null ? lockCard("albums") : albumsGrid(email, albums);
+        html += loading ? loadingHtml : (albums === null ? lockCard("albums") : albumsGrid(email, albums));
         html += '<h2 class="sec">' + esc(t("myFriends")) + "</h2>";
-        html += friends === null ? lockCard("friends") : friendsStrip(friends);
-        $("#content").innerHTML = html;
+        html += loading ? loadingHtml : (friends === null ? lockCard("friends") : friendsStrip(friends));
+        return html;
+  }
+  function renderProfile(email, freshNav) {
+    if (email === ME.email) { renderMyProfile(true); return; }
+    NOTIF_OPEN = false;
+    LAST_VIEW = function () { renderProfile(email, false); };
+    if (freshNav !== false) NAV.push(function () { showTab(TAB); });
+    /* Fase 1 (v0.9.2): cabecera al instante desde el directorio. */
+    var cached = DIR[email] || null;
+    if (cached) {
+      $("#content").innerHTML = profileHtml(email, cached, cached.relation || "none", null, null, null, null, true);
+      paintPresenceBulbs();
+      window.scrollTo(0, 0);
+    }
+    Promise.all([soft(Drive.getMember(email), null), directoryList(""), soft(Drive.getWall(ME.email, email), null),
+                 soft(Drive.getAlbums(ME.email, email), null), soft(Drive.getProfileFriends(ME.email, email), null),
+                 soft(Drive.getIncomingRequests(ME.email), [])])
+      .then(function (res) {
+        var m = res[0]; if (!m) { if (!cached) showTab(TAB); return; }
+        var dirEntry = DIR[email] || m;
+        var relation = dirEntry.relation || "none";
+        var wall = res[2], albums = res[3], friends = res[4];
+        var incoming = res[5].filter(function (r) { return r.from === email; })[0];
+        /* Si el usuario ya navegó a otro sitio, no se repinta. */
+        var head = $("[data-testid='profile-page']");
+        if (cached && (!head || head.getAttribute("data-email") !== email)) return;
+        if (!cached && TAB !== "profile" && !NAV.length) { /* vista inicial */ }
+        $("#content").innerHTML = profileHtml(email, m, relation, wall, albums, friends, incoming, false);
         paintPresenceBulbs();
-        window.scrollTo(0, 0);
+        if (!cached) window.scrollTo(0, 0);
       });
   }
   function privacyRow(key, labelKey, options) {
@@ -2144,7 +2678,11 @@
     if (BLOCKED_CACHE === null) {
       soft(Drive.getBlocked(ME.email), []).then(function (list) {
         BLOCKED_CACHE = list || [];
-        if (TAB === "settings" && !NAV.length) renderSettings();
+        /* v0.9.2 (Frente 6): la corrección en segundo plano no
+         * reconstruye Ajustes si el usuario está escribiendo en
+         * una de sus cajas; la lista se pinta en la próxima
+         * apertura. */
+        if (TAB === "settings" && !NAV.length && !boxActive()) renderSettings();
       });
     }
     if (ACCESS_STATE === null) { ACCESS_STATE = { vault: null }; refreshAccessState(); }
@@ -2402,12 +2940,31 @@
         break;
       }
       case "like": {
+        /* v0.9.2 (precisión del dueño): respuesta INMEDIATA y LOCAL
+         * — el chip tocado se voltea en este mismo tick y NADA
+         * reconstruye la vista por un like: ni el eco, ni el
+         * listener, ni esta promesa. La confirmación solo parchea
+         * el chip si el estado confirmado difiere del local. */
         var pid = currentPostId(el);
-        Drive.toggleLike(ME.email, pid).then(rerenderCurrent, rerenderCurrent);
+        flipPostChipLocal(pid, null);
+        Drive.toggleLike(ME.email, pid).then(function (post) {
+          if (post) { POST_CACHE[pid] = post; syncPostChips(post); }
+        }, function () {
+          var fp = freshPost(pid);
+          if (fp) { POST_CACHE[pid] = fp; syncPostChips(fp); }
+        });
         break;
       }
       case "react": {
-        Drive.toggleReaction(ME.email, currentPostId(el), el.getAttribute("data-emoji")).then(rerenderCurrent, rerenderCurrent);
+        var pid2 = currentPostId(el);
+        var emoji2 = el.getAttribute("data-emoji");
+        flipPostChipLocal(pid2, emoji2);
+        Drive.toggleReaction(ME.email, pid2, emoji2).then(function (post) {
+          if (post) { POST_CACHE[pid2] = post; syncPostChips(post); }
+        }, function () {
+          var fp2 = freshPost(pid2);
+          if (fp2) { POST_CACHE[pid2] = fp2; syncPostChips(fp2); }
+        });
         break;
       }
       case "comments-toggle": {
@@ -2534,7 +3091,14 @@
           post._data = draftData;
           PENDING_POSTS.unshift(post);
           toast(t("postPublished"));
-          showTab("feed");
+          /* v0.9.2 (Frente 6, puerta de diagnóstico): la
+           * confirmación NO navega: el showTab síncrono de abajo
+           * ya llevó al feed, y si el usuario se movió a otra
+           * vista mientras la promesa volvía (con red lenta puede
+           * tardar segundos), sacarlo de allí era un tirón de
+           * vista prohibido. Solo se repinta el feed si sigue
+           * abierto, como hace onPostEcho. */
+          if (TAB === "feed" && !NAV.length) paintFeed();
         }).catch(function (err) { toast(String(err.message)); });
         showTab("feed");
         break;
@@ -2547,7 +3111,7 @@
         Drive.createPost(ME.email, failedPost._data).then(function (post) {
           post._data = failedPost._data;
           PENDING_POSTS.unshift(post);
-          paintFeed();
+          if (TAB === "feed" && !NAV.length) paintFeed();
         });
         paintFeed();
         break;
@@ -2653,17 +3217,36 @@
         if (!reelO || !reelO.fileId) break;
         Drive.resolveMediaSrc(reelO.author, { kind: "video", fileId: reelO.fileId, owner: reelO.author }).then(function (src) {
           if (!src) { toast(t("videoUnavailable")); return; }
-          swapForVideo(el, { className: "reel-video-el", testId: "reel-video", src: src,
-                             loop: true, poster: reelO.coverThumb || "",
-                             owner: reelO.author, fileId: reelO.fileId });
+          swapForReelVideo(el, reelO, src);
         }).catch(function () { toast(t("videoUnavailable")); });
         break;
       }
-      case "reel-like":
-        Drive.toggleLikeReel(ME.email, el.getAttribute("data-reel-id")).then(function () { paintReels(Drive.getReelsCached()); }).catch(function () {});
+      case "reel-like": {
+        /* v0.9.2: parcheo local inmediato del chip; la confirmación
+         * solo repinta si difiere (nada de reconstruir los reels:
+         * eso mataba el video que sonaba). */
+        var rlId = el.getAttribute("data-reel-id");
+        flipReelChipLocal(rlId, null);
+        Drive.toggleLikeReel(ME.email, rlId).then(function () {
+          var f = freshReel(rlId); if (f) syncReelChips(f);
+        }, function () {
+          var f2 = freshReel(rlId); if (f2) syncReelChips(f2);
+        });
         break;
-      case "reel-react":
-        Drive.toggleReactionReel(ME.email, el.getAttribute("data-reel-id"), el.getAttribute("data-emoji")).then(function () { paintReels(Drive.getReelsCached()); }).catch(function () {});
+      }
+      case "reel-react": {
+        var rrId = el.getAttribute("data-reel-id");
+        var rrEmoji = el.getAttribute("data-emoji");
+        flipReelChipLocal(rrId, rrEmoji);
+        Drive.toggleReactionReel(ME.email, rrId, rrEmoji).then(function () {
+          var f3 = freshReel(rrId); if (f3) syncReelChips(f3);
+        }, function () {
+          var f4 = freshReel(rrId); if (f4) syncReelChips(f4);
+        });
+        break;
+      }
+      case "reel-mute":
+        setReelsMuted(!reelsMuted());
         break;
       case "reel-comments-toggle": {
         var rcId = el.getAttribute("data-reel-id");
@@ -2770,13 +3353,23 @@
                          caption: (REEL_DRAFT.caption || "").trim(),
                          sound: res.sound || REEL_DRAFT.sound || null,
                          templateId: res.templateId || REEL_DRAFT.templateId || null,
-                         subtitles: res.subtitles || [] };
+                         subtitles: res.subtitles || [],
+                         onProgress: function (frac) { setReelUploadProgress(frac); } };
             REEL_DRAFT = { video: null, caption: "", sound: null, soundPath: null, soundTitle: null, templateId: null };
+            REEL_UPLOADING = true;
+            renderReelUpload();
+            setReelUploadProgress(0);
             Drive.createReel(ME.email, data).then(function () {
+              REEL_UPLOADING = false;
               toast(t("reelPublished"));
               NAV = [];
               showTab("reels");
-            }).catch(function (err) { toast(String(err.message)); });
+            }).catch(function (err) {
+              REEL_UPLOADING = false;
+              var box = $("[data-testid='reel-upload-progress']");
+              if (box) box.style.display = "none";
+              toast(String(err.message));
+            });
           });
         });
         break;
@@ -3084,7 +3677,10 @@
         Drive.adminAnnounce(ME.email, aTxt).then(function () {
           toast(t("announcedOk"));
           renderAdmin();
-        }).catch(function () { toast(t("genericError")); });
+        }).catch(function (err) {
+          /* v0.9.2 (Frente 3): el código real del error, a la vista. */
+          toast(t("genericError") + " (" + String((err && (err.code || err.message)) || "ERROR") + ")");
+        });
         break;
       }
     }

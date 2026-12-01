@@ -39,6 +39,9 @@
  *   onMessages(convId, cb) -> unsub    cb(msgs ordenados por ts)
  *   sendMessage(convId, msg) -> Promise  (msg trae participants[])
  *   markSeen(convId, email) -> Promise
+ *   importMessages(convId, docs) -> Promise<{imported, foreign, denied}>
+ *     (v0.9.2: importación única del historial legado; solo escribe
+ *     los docs con from == mi correo — la regla de creación lo exige)
  *   onConversations(email, cb) -> unsub  cb([{with,last,unread}])
  *   onNotifications(email, cb) -> unsub  cb({items, unread})
  *   addNotification(email, item) -> Promise
@@ -208,15 +211,82 @@
   FirestoreTransport.prototype.markSeen = function (id, email) {
     var self = this;
     var convRef = this._convRef(id);
-    return convRef.collection("messages").where("to", "==", email).where("seen", "==", false).get()
+    /* v0.9.2 — patrón de la v0.9.1 (arreglo 2 de onMessages): la
+     * consulta vieja (to == yo && seen == false, SIN el where de
+     * participants) no dejaba a las reglas probar que soy
+     * participante y Firestore la denegaba ENTERA en silencio: el
+     * «visto» nunca se marcaba en producción. Ahora la consulta
+     * lleva el where que la regla puede probar y el filtro fino
+     * (to == yo && seen == false) se hace en el callback, sin
+     * índices compuestos. */
+    return convRef.collection("messages")
+      .where("participants", "array-contains", email).get()
       .then(function (snap) {
         var batch = self.db.batch();
-        snap.forEach(function (d) { batch.update(d.ref, { seen: true }); });
+        snap.forEach(function (d) {
+          var v = d.data();
+          if (v.to === email && v.seen === false) batch.update(d.ref, { seen: true });
+        });
         var unread = {};
         unread[email] = 0;
         batch.set(convRef, { unread: unread }, { merge: true });
         return batch.commit();
       });
+  };
+  /* v0.9.2 — importación ÚNICA del historial legado del portero a
+   * la subcolección de Firestore. La regla de creación de messages
+   * exige from == mi correo, así que este teléfono solo puede
+   * crear SUS mensajes; los del otro los importa el teléfono del
+   * otro cuando abra la v0.9.2 (drive.js guarda además una copia
+   * local de esos para seguir pintándolos). Cada doc se escribe
+   * con su id y su ts originales y NUNCA pisa uno existente (un
+   * seen vivo manda sobre la copia legada). Al final fusiona el
+   * last* del documento de conversación desde el mensaje más
+   * nuevo del lote (mío o ajeno) solo si supera el lastTs vivo.
+   * Los rechazos por doc se COSECHAN en denied[] en vez de
+   * tumbar la importación: son permanentes (reglas), no reintentar
+   * en bucle — drive.js marca la conversación como importada con
+   * el informe resultante. */
+  FirestoreTransport.prototype.importMessages = function (id, docs) {
+    var self = this;
+    var convRef = this._convRef(id);
+    var mine = [], foreign = 0, newest = null;
+    (docs || []).forEach(function (d) {
+      if (!d || !d.id) return;
+      if (!newest || (d.ts || 0) > (newest.ts || 0)) newest = d;
+      if (d.from === self.email) mine.push(d); else foreign++;
+    });
+    var imported = 0, denied = [];
+    var chain = Promise.resolve();
+    mine.forEach(function (d) {
+      chain = chain.then(function () {
+        var ref = convRef.collection("messages").doc(d.id);
+        return ref.get().then(function (snap) {
+          if (snap.exists) return null;
+          return ref.set(d).then(function () { imported++; });
+        }).catch(function (err) {
+          denied.push({ id: d.id, code: String((err && (err.code || err.message)) || "DENIED") });
+        });
+      });
+    });
+    return chain.then(function () {
+      if (!newest) return { imported: imported, foreign: foreign, denied: denied };
+      return convRef.get().then(function (snap) {
+        var cur = snap.exists ? (snap.data().lastTs || 0) : 0;
+        if ((newest.ts || 0) <= cur) return null;
+        var parts = [newest.from, newest.to];
+        return convRef.set({
+          participants: parts,
+          lastText: newest.text || "",
+          lastPhoto: newest.photo ? "1" : null,
+          lastAudio: newest.audio ? "1" : null,
+          lastCall: newest.call || null,
+          lastTs: newest.ts || 0, lastFrom: newest.from
+        }, { merge: true });
+      }).then(function () {
+        return { imported: imported, foreign: foreign, denied: denied };
+      });
+    });
   };
   FirestoreTransport.prototype.onConversations = function (email, cb) {
     var self = this;
