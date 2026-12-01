@@ -194,7 +194,18 @@
         self._onRemoteTrack("video", {
           kind: "video",
           attach: function (el) { if (stream) { el.srcObject = stream; el.play && el.play(); } el.dataset.attached = "1"; },
-          detach: function (el) { el.srcObject = null; }
+          detach: function (el) { if (el) el.srcObject = null; }
+        }, "demo-peer");
+        /* La demo también emite la pista de AUDIO remota (v0.8.1):
+         * en una llamada real el audio llega como pista aparte y,
+         * si la app no la adjunta a su <audio>, no se oye nada — el
+         * loopback solo con video dejaba ese camino sin ejercer y
+         * el hueco llegó a producción. attach/detach espiables con
+         * la misma marca que la de video. */
+        self._onRemoteTrack("audio", {
+          kind: "audio",
+          attach: function (el) { el.dataset.attached = "1"; },
+          detach: function (el) { if (el) delete el.dataset.attached; }
         }, "demo-peer");
       }, 350);
       return true;

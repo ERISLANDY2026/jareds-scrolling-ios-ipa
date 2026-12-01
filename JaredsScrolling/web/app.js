@@ -1741,6 +1741,16 @@
                * guarda y se adjunta en cada render, no una sola vez. */
               if (CALL && CALL.id === callId) CALL.remoteTrack = track;
               attachRemotePreview();
+            } else if (kind === "audio") {
+              /* La voz remota (v0.8.1): una pista de audio que no se
+               * adjunta a ningún elemento NO SUENA — la v0.8 ignoraba
+               * estas pistas y la llamada conectaba y se veía, pero
+               * nadie escuchaba a nadie (bug cazado por el dueño en
+               * prueba real con dos iPhones). Mismo patrón que el
+               * video: se guarda y se adjunta al llegar y en cada
+               * render del overlay. */
+              if (CALL && CALL.id === callId) CALL.remoteAudioTrack = track;
+              attachRemoteAudio();
             }
           });
           room.onParticipantLeft(function () {
@@ -1774,6 +1784,13 @@
     var el = $("#call-remote-video");
     if (el && CALL.remoteTrack.attach) CALL.remoteTrack.attach(el);
   }
+  /* La voz remota vive en el <audio> persistente del overlay
+   * (#call-remote-audio), presente en llamadas de audio Y de video. */
+  function attachRemoteAudio() {
+    if (!CALL || !CALL.remoteAudioTrack) return;
+    var el = $("#call-remote-audio");
+    if (el && CALL.remoteAudioTrack.attach) CALL.remoteAudioTrack.attach(el);
+  }
   function startDurationTimer() {
     if (!CALL) return;
     CALL.durTimer = setInterval(function () {
@@ -1786,6 +1803,11 @@
     if (CALL) {
       if (CALL.ringTimer) clearTimeout(CALL.ringTimer);
       if (CALL.durTimer) clearInterval(CALL.durTimer);
+      /* La pista de audio remota se suelta igual que se desconecta
+       * la sala: sin detach quedaría enganchada al elemento. */
+      if (CALL.remoteAudioTrack && CALL.remoteAudioTrack.detach) {
+        try { CALL.remoteAudioTrack.detach(); } catch (e) {}
+      }
       if (CALL.room) { try { CALL.room.disconnect(); } catch (e) {} }
     }
     CALL = null;
@@ -1847,6 +1869,10 @@
     } else if (state === "incall") {
       var st = CALL.room ? CALL.room.localState() : { mic: true, cam: CALL.type === "video", facing: "front" };
       html = '<div class="call-stage">' +
+        /* El <audio> de la voz remota existe SIEMPRE en llamada
+         * (también en las de solo voz, donde no hay ningún <video>):
+         * es el elemento al que se adjunta la pista de audio. */
+        '<audio id="call-remote-audio" data-testid="call-remote-audio" autoplay></audio>' +
         (CALL.type === "video" ? '<video id="call-remote-video" class="call-remote" data-testid="call-remote-video" autoplay playsinline></video>' +
                                  '<video id="call-local-video" class="call-local" data-testid="call-local-video" autoplay playsinline muted></video>' : "") +
         '<div class="call-top"><img class="call-av small" src="' + m.photo + '" alt="">' +
@@ -1863,7 +1889,12 @@
     }
     ov.innerHTML = html;
     ov.classList.add("show");
-    if (state === "incall" && CALL.type === "video") { attachLocalPreview(); attachRemotePreview(); }
+    if (state === "incall") {
+      /* La voz se adjunta en CADA render (el overlay se repinta con
+       * los controles) y en llamadas de audio y de video por igual. */
+      attachRemoteAudio();
+      if (CALL.type === "video") { attachLocalPreview(); attachRemotePreview(); }
+    }
   }
 
   /* ---------------- perfiles ---------------- */
