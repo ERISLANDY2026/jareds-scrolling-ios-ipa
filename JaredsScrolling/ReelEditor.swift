@@ -1554,7 +1554,7 @@ final class ReelEditorViewController: UIViewController,
             // Frecuencia y canales reales de la pista.
             var sampleRate = 44100.0
             var channels = 1
-            if let desc = track.formatDescriptions.first as? CMAudioFormatDescription,
+            if let desc = track.formatDescriptions.first,
                let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc) {
                 if asbd.pointee.mSampleRate > 0 { sampleRate = asbd.pointee.mSampleRate }
                 if asbd.pointee.mChannelsPerFrame > 0 {
