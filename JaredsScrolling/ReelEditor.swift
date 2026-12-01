@@ -1576,7 +1576,9 @@ final class ReelEditorViewController: UIViewController,
                 let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
                     sb, bufferListSizeNeededOut: nil, bufferListOut: &abl,
                     bufferListSize: MemoryLayout<AudioBufferList>.size,
-                    blockBufferAllocator: nil, blockBufferFlags: 0,
+                    blockBufferAllocator: kCFAllocatorDefault,
+                    blockBufferMemoryAllocator: kCFAllocatorDefault,
+                    flags: 0,
                     blockBufferOut: &blockBuffer)
                 guard status == noErr, let data = abl.mBuffers.mData else { continue }
                 let totalFloats = Int(abl.mBuffers.mDataByteSize) / MemoryLayout<Float>.size
