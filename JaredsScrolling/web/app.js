@@ -83,7 +83,7 @@
   var MY_EXTRAS = null;
   var FEED_LIMIT = 15, MSGS_LIMIT = 25;
   var CHAT_SHOWN = {}, CHAT_MSGS = {}, CHAT_QUOTE = null, CHAT_JUMP_ID = null;
-  var ARCHIVED_OPEN = false, SAVED_OPEN = false;
+  var ARCHIVED_OPEN = false, SAVED_OPEN = false, CF_OPEN = false;
   var LP_SUPPRESS = false;
 
   /* Háptica sutil por el puente nativo (v0.9.4): un toque ligero al
@@ -158,6 +158,10 @@
     if (b) return { kind: "msg", id: b.getAttribute("data-msg-id") };
     var row = el.closest('[data-testid="conversation"]');
     if (row) return { kind: "conv", id: row.getAttribute("data-email") };
+    /* build 15: mantener presionado «Tu historia» = elegir
+     * audiencia (el toque corto publica para amigos, como siempre). */
+    var sa = el.closest('[data-testid="story-add"]');
+    if (sa) return { kind: "storyadd", id: null };
     return null;
   }
   function lpOpen(target, el) {
@@ -168,7 +172,13 @@
     LP_SUPPRESS = el || true;
     setTimeout(function () { if (LP_SUPPRESS === (el || true)) LP_SUPPRESS = false; }, 1500);
     if (target.kind === "msg") openMsgSheet(target.id);
+    else if (target.kind === "storyadd") openStoryAudienceSheet();
     else openConvSheet(target.id);
+  }
+  function lpElement(target, e) {
+    if (target.kind === "msg") return e.target.closest(".bubble[data-msg-id]");
+    if (target.kind === "storyadd") return e.target.closest('[data-testid="story-add"]');
+    return e.target.closest('[data-testid="conversation"]');
   }
   document.addEventListener("pointerdown", function (e) {
     if (!ME) return;
@@ -176,8 +186,7 @@
     if (!target) return;
     lpX = e.clientX; lpY = e.clientY;
     if (lpTimer) clearTimeout(lpTimer);
-    var el = target.kind === "msg" ? e.target.closest(".bubble[data-msg-id]")
-                                   : e.target.closest('[data-testid="conversation"]');
+    var el = lpElement(target, e);
     lpTimer = setTimeout(function () { lpTimer = null; lpOpen(target, el); }, 480);
   }, true);
   document.addEventListener("pointermove", function (e) {
@@ -195,8 +204,7 @@
     var target = lpTarget(e.target);
     if (target) {
       e.preventDefault();
-      lpOpen(target, target.kind === "msg" ? e.target.closest(".bubble[data-msg-id]")
-                                           : e.target.closest('[data-testid="conversation"]'));
+      lpOpen(target, lpElement(target, e));
     }
   });
   function openMsgSheet(msgId) {
@@ -204,8 +212,28 @@
     if (!msg) return;
     var m = memberOf(msg.from);
     var preview = msg.text ? msg.text.slice(0, 90) : (msg.photo ? t("photoMsg") : (msg.audio ? t("voiceMsg") : ""));
-    openSheet('<div class="sheet-preview"><b>' + esc(m.name) + "</b><span>" + esc(preview) + "</span></div>" +
+    /* build 15: la fila de reacciones abre la hoja — tocar un
+     * emoji reacciona (o quita mi reacción) sin salir del gesto. */
+    var myR = msg.reactions || {};
+    var reactRow = '<div class="sheet-reactions" data-testid="msg-react-row">' + REACTIONS.map(function (e) {
+      var on = (myR[e] || []).indexOf(ME.email) >= 0;
+      return '<button class="sheet-react' + (on ? " on" : "") + '" data-action="msg-react" data-msg-id="' + esc(msgId) + '" data-emoji="' + e + '">' + e + "</button>";
+    }).join("") + "</div>";
+    openSheet(reactRow +
+      '<div class="sheet-preview"><b>' + esc(m.name) + "</b><span>" + esc(preview) + "</span></div>" +
       sheetRow("msg-reply", ' data-msg-id="' + esc(msgId) + '"', "comment", t("reply")) +
+      sheetRow("sheet-close", "", null, t("cancel")));
+  }
+  /* build 15: hoja de AUDIENCIA al mantener presionado «Tu
+   * historia» — el toque normal sigue publicando para amigos,
+   * como siempre; aquí se elige publicar SOLO para mejores
+   * amigos (o editar la lista) antes de elegir la foto. */
+  function openStoryAudienceSheet() {
+    var n = (MY_EXTRAS && MY_EXTRAS.closeFriends) ? MY_EXTRAS.closeFriends.length : 0;
+    openSheet('<div class="sheet-preview"><b>' + esc(t("yourStory")) + "</b><span>" + esc(t("whoCanSee")) + "</span></div>" +
+      sheetRow("story-aud-friends", "", "users", t("audienceFriends")) +
+      sheetRow("story-aud-close", "", "heart", t("audienceClose") + " (" + n + ")") +
+      sheetRow("close-friends-open", "", "pencil", t("editCloseFriends")) +
       sheetRow("sheet-close", "", null, t("cancel")));
   }
   function openConvSheet(email) {
@@ -1122,7 +1150,7 @@
      * sesión y por usuario. */
     MY_EXTRAS = null; FEED_LIMIT = 15; MSGS_LIMIT = 25;
     CHAT_SHOWN = {}; CHAT_MSGS = {}; CHAT_QUOTE = null; CHAT_JUMP_ID = null;
-    ARCHIVED_OPEN = false; SAVED_OPEN = false;
+    ARCHIVED_OPEN = false; SAVED_OPEN = false; CF_OPEN = false;
     buildTabbar();
     /* v0.5: arranca el tiempo real (si Firebase se resuelve) y el
      * latido de presencia. Si no arranca, la app sigue por el
@@ -1353,7 +1381,7 @@
     }
   }
   function showTab(tab) {
-    TAB = tab; NAV = []; CHAT_OPEN = null; NOTIF_OPEN = false; SAVED_OPEN = false;
+    TAB = tab; NAV = []; CHAT_OPEN = null; NOTIF_OPEN = false; SAVED_OPEN = false; CF_OPEN = false;
     /* v0.9.2: al salir del área de chats, el «visto» automático
      * se apaga (si no, marcaba leído lo que nadie estaba viendo). */
     if (Drive.setOpenConv) Drive.setOpenConv(null);
@@ -1749,8 +1777,11 @@
         '<span class="ring"><img src="' + ME.photo + '" alt=""></span><span class="nm">' + esc(t("stories")) + "</span></button>" : "");
     html += groups.filter(function (g) { return g.email !== ME.email; }).map(function (g) {
       var m = memberOf(g.email);
+      /* build 15: anillo VERDE si el grupo trae historias de
+       * mejores amigos (las que solo su lista puede ver). */
+      var hasClose = (g.items || []).some(function (s) { return s.audience === "close"; });
       return '<button class="story" data-action="story-open" data-email="' + esc(g.email) + '" data-testid="story-circle" data-story-email="' + esc(g.email) + '">' +
-        '<span class="ring"><img src="' + m.photo + '" alt=""></span><span class="nm">' + esc(m.name.split(" ")[0]) + "</span></button>";
+        '<span class="ring' + (hasClose ? " close" : "") + '"><img src="' + m.photo + '" alt=""></span><span class="nm">' + esc(m.name.split(" ")[0]) + "</span></button>";
     }).join("") + "</div>";
     return html;
   }
@@ -1760,6 +1791,8 @@
     var m = memberOf(email);
     var viewer = $("#story-viewer");
     viewer.innerHTML = '<div class="who">' + esc(t("storyFrom", { name: m.name })) + " · " + relTime(g.items[0].ts) + "</div>" +
+      /* build 15: distintivo de audiencia restringida. */
+      (g.items[0].audience === "close" ? '<div class="story-aud-badge" data-testid="story-audience">' + icon("heart") + " " + esc(t("audienceClose")) + "</div>" : "") +
       '<img data-testid="story-img" src="' + g.items[0].photo + '" alt="">' +
       '<div class="char-count" style="color:#9aa3b2;margin-top:8px">' + esc(t("storyExpires")) + "</div>" +
       /* Responder a la historia con un mensaje privado (Batería 3 nº 13). */
@@ -2500,9 +2533,68 @@
       else if (x.pending) inner += '<span class="msg-status" data-testid="msg-status">' + esc(t("sendingMsg")) + "</span>";
       return '<div class="bubble ' + (x.from === ME.email ? "me" : "them") + (x.pending ? " pending" : "") + (x.failed ? " failed" : "") + '"' +
         ' data-msg-id="' + esc(x.id) + '"' +
-        (x.failed ? ' data-testid="msg-failed-bubble"' : (x.pending ? ' data-testid="msg-pending"' : ' data-testid="msg"')) + ">" + inner + "</div>" +
+        (x.failed ? ' data-testid="msg-failed-bubble"' : (x.pending ? ' data-testid="msg-pending"' : ' data-testid="msg"')) + ">" + inner + msgReactionsHtml(x) + "</div>" +
         (x.from === ME.email && x.seen ? '<div class="msg-seen" data-testid="msg-seen">' + icon("check") + icon("check") + "</div>" : "");
     }).join("");
+  }
+  /* v0.9.4 (build 15): reacciones de UNA burbuja — chips con el
+   * conteo (la forma de posts: {emoji: [correos]}); tocar un chip
+   * alterna MI reacción. Se pintan dentro de la burbuja y se
+   * parchean EN SITIO (patchMsgReactions): ni mi toque ni la
+   * confirmación reconstruyen el chat. */
+  function msgReactionsHtml(x) {
+    var r = x.reactions || {};
+    var keys = Object.keys(r).filter(function (k) { return (r[k] || []).length; });
+    if (!keys.length) return "";
+    return '<div class="msg-reactions" data-testid="msg-reactions">' + keys.map(function (e) {
+      var users = r[e] || [];
+      var on = users.indexOf(ME.email) >= 0;
+      return '<button class="chip msg-rchip' + (on ? " on" : "") + '" data-action="msg-react" data-msg-id="' + esc(x.id) + '" data-emoji="' + e + '">' + e +
+        ' <span class="n" data-testid="msg-reaction-count" data-emoji="' + e + '">' + users.length + "</span></button>";
+    }).join("") + "</div>";
+  }
+  function patchMsgReactions(msgId) {
+    var box = $("#chat-msgs");
+    if (!box || !CHAT_OPEN) return;
+    var bubble = box.querySelector('.bubble[data-msg-id="' + msgId + '"]');
+    if (!bubble) return;
+    var msg = (CHAT_MSGS[CHAT_OPEN] || []).filter(function (x) { return x.id === msgId; })[0];
+    if (!msg) return;
+    var html = msgReactionsHtml(msg);
+    var cur = bubble.querySelector(".msg-reactions");
+    if (!html) { if (cur) cur.remove(); return; }
+    if (cur) cur.outerHTML = html;
+    else {
+      var tmp = document.createElement("div");
+      tmp.innerHTML = html;
+      bubble.appendChild(tmp.firstChild);
+    }
+  }
+  /* Volteo LOCAL de mi reacción (mismo algoritmo que el
+   * adaptador): la burbuja responde en este tick; la confirmación
+   * del adaptador solo parchea si el estado confirmado difiere.
+   * El volteo se hace sobre una COPIA que reemplaza la entrada de
+   * la caché — la misma corrección de la v0.9.2 para los posts:
+   * en modo demo la caché comparte referencia con el estado del
+   * MockDrive, y mutarla hacía que el toggle del adaptador
+   * interpretara la reacción ya puesta y la quitara (el volteo y
+   * la confirmación se cancelaban; hallazgo de la puerta del
+   * build 15, corregido en la versión). */
+  function flipMsgReactionLocal(msgId, emoji) {
+    var list = CHAT_MSGS[CHAT_OPEN] || [];
+    var idx = -1;
+    for (var i = 0; i < list.length; i++) if (list[i].id === msgId) { idx = i; break; }
+    if (idx < 0) return null;
+    var m = Object.assign({}, list[idx]);
+    var r = {};
+    Object.keys(m.reactions || {}).forEach(function (k) { r[k] = (m.reactions[k] || []).slice(); });
+    r[emoji] = r[emoji] || [];
+    var i = r[emoji].indexOf(ME.email);
+    if (i < 0) r[emoji].push(ME.email); else r[emoji].splice(i, 1);
+    if (!r[emoji].length) delete r[emoji];
+    m.reactions = r;
+    list[idx] = m;
+    return m;
   }
   function fmtDuration(ms) {
     var s = Math.round((ms || 0) / 1000);
@@ -3122,6 +3214,37 @@
       window.scrollTo(0, 0);
     });
   }
+  /* v0.9.4 (build 15): «Mejores amigos» — gestión de MI lista.
+   * La lista vive en mis datos propios (closeFriends) y solo
+   * admite amigos actuales; es la que la regla de historias lee
+   * de mi documento para la audiencia 'close'. Alternar parchea
+   * SOLO el chip tocado (sin reconstruir la lista). */
+  function renderCloseFriends(freshNav, backFn) {
+    CF_OPEN = true;
+    LAST_VIEW = function () { renderCloseFriends(false, backFn); };
+    NOTIF_OPEN = false;
+    if (freshNav !== false) NAV.push(backFn || function () { renderSettings(); });
+    Promise.all([soft(Drive.getFriends(ME.email), []),
+                 MY_EXTRAS ? Promise.resolve(MY_EXTRAS) : soft(Drive.getMyExtras ? Drive.getMyExtras(ME.email) : Promise.resolve(null), null)])
+      .then(function (res) {
+        if (!CF_OPEN) return;
+        if (res[1]) MY_EXTRAS = res[1];
+        var friends = res[0] || [];
+        var list = (MY_EXTRAS && MY_EXTRAS.closeFriends) || [];
+        var html = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
+          '<h2 class="sec" data-testid="close-friends-view">' + icon("heart") + " " + esc(t("closeFriends")) +
+          ' <span id="cf-count">(' + list.length + ")</span></h2>" +
+          '<p class="empty" style="text-align:left;padding:0 4px 10px">' + esc(t("closeFriendsExplain")) + "</p>";
+        html += friends.length ? friends.map(function (f) {
+          var on = list.indexOf(f.email) >= 0;
+          return '<div class="person" data-testid="close-friend" data-email="' + esc(f.email) + '"><img src="' + f.photo + '" alt=""><div class="sp"><div class="nm">' + esc(f.name) + '</div><div class="ph">' + esc(f.email) + "</div></div>" +
+            '<button class="chip' + (on ? " on" : "") + '" data-action="close-friend-toggle" data-email="' + esc(f.email) + '" data-testid="close-friend-toggle">' + esc(t(on ? "cfInList" : "cfAddList")) + "</button></div>";
+        }).join("") : emptyState("users", t("noFriendsYet"));
+        $("#content").innerHTML = html;
+        paintPresenceBulbs();
+        window.scrollTo(0, 0);
+      });
+  }
   function renderMyProfile(fromNav) {
     LAST_VIEW = function () { renderMyProfile(true); };
     if (!fromNav) TAB = "profile";
@@ -3303,6 +3426,12 @@
       privacyRow("requests", "privRequests", [["all", "optAll"], ["none", "optNobody"]]) +
       privacyRow("emailVis", "privEmail", [["nobody", "optNobodySee"], ["friends", "optFriends"], ["network", "optNetwork"]]) +
       '<p class="empty" style="padding-top:2px">' + esc(t("albumsPrivacyNote")) + "</p></div>";
+    /* Mejores amigos (build 15): la lista de la audiencia
+     * restringida de historias; la aplica el servidor al leer. */
+    html += '<div class="card"><h3 class="set-h">' + icon("heart") + " " + esc(t("closeFriends")) + "</h3>" +
+      '<p class="empty" style="text-align:left;padding:0 0 8px">' + esc(t("closeFriendsExplain")) + "</p>" +
+      '<button class="btn ghost small" data-action="close-friends-open" data-testid="close-friends-open">' + icon("users") + " " +
+      esc(t("editCloseFriends")) + " (" + ((MY_EXTRAS && MY_EXTRAS.closeFriends) || []).length + ")</button></div>";
     /* Presencia */
     html += '<div class="card"><h3 class="set-h">' + icon("bell") + " " + esc(t("settingsPresence")) + "</h3>" +
       privacyRow("presenceVis", "privPresence", [["friends", "optFriends"], ["network", "optNetwork"], ["nobody", "optNobodySee"]]) +
@@ -4033,6 +4162,65 @@
       }
       /* ================= v0.9.4: acciones nuevas ================= */
       case "sheet-close": closeSheet(); break;
+      /* build 15: reaccionar a un mensaje — volteo local y
+       * parcheo de la burbuja en el mismo tick; la confirmación
+       * del adaptador solo parchea si difiere, y un fallo revierte
+       * el volteo (mismo patrón que like/reacción de posts). */
+      case "msg-react": {
+        var mrId = el.getAttribute("data-msg-id");
+        var mrEmoji = el.getAttribute("data-emoji");
+        closeSheet();
+        if (!mrId || !mrEmoji || !CHAT_OPEN) break;
+        haptic("light");
+        flipMsgReactionLocal(mrId, mrEmoji);
+        patchMsgReactions(mrId);
+        Drive.toggleMessageReaction(ME.email, CHAT_OPEN, mrId, mrEmoji).then(function (res) {
+          if (res && CHAT_OPEN) {
+            var cm = (CHAT_MSGS[CHAT_OPEN] || []).filter(function (x) { return x.id === mrId; })[0];
+            if (cm) { cm.reactions = res.reactions || {}; patchMsgReactions(mrId); }
+          }
+        }).catch(function () {
+          flipMsgReactionLocal(mrId, mrEmoji);
+          patchMsgReactions(mrId);
+        });
+        break;
+      }
+      /* build 15: publicar historia con la audiencia elegida en
+       * la hoja (el toque corto de «Tu historia» sigue siendo
+       * para amigos, sin hoja, como siempre). */
+      case "story-aud-friends": case "story-aud-close": {
+        var aud = action === "story-aud-close" ? "close" : "friends";
+        closeSheet();
+        pickPhoto(function (dataUrl) {
+          Drive.addStory(ME.email, dataUrl, { audience: aud }).then(function () { renderFeed(); });
+        });
+        break;
+      }
+      case "close-friends-open": {
+        var veil = $("#sheet-veil");
+        var fromSheet = !!(veil && veil.classList.contains("show"));
+        closeSheet();
+        renderCloseFriends(true, fromSheet ? function () { renderFeed(); } : null);
+        break;
+      }
+      case "close-friend-toggle": {
+        var cfEmail = el.getAttribute("data-email");
+        if (!cfEmail || !MY_EXTRAS) break;
+        var cfList = (MY_EXTRAS.closeFriends || []).slice();
+        var cfOn = cfList.indexOf(cfEmail) >= 0;
+        cfList = cfOn ? cfList.filter(function (e) { return e !== cfEmail; })
+                      : cfList.concat([cfEmail]);
+        haptic("light");
+        Drive.setCloseFriends(ME.email, cfList).then(function (list) {
+          MY_EXTRAS.closeFriends = list;
+          /* Parcheo en sitio: solo el chip tocado y el contador. */
+          el.classList.toggle("on", !cfOn);
+          el.textContent = t(cfOn ? "cfAddList" : "cfInList");
+          var cnt = $("#cf-count");
+          if (cnt) cnt.textContent = "(" + list.length + ")";
+        }).catch(function () { toast(t("genericError")); });
+        break;
+      }
       case "msg-reply": {
         var mid = el.getAttribute("data-msg-id");
         var qmsg = (CHAT_MSGS[CHAT_OPEN] || []).filter(function (x) { return x.id === mid; })[0];

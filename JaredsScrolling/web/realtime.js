@@ -61,6 +61,10 @@
  *   --- v0.6 ---
  *   putStory(doc) -> Promise           historia (miniatura; el original, en Drive)
  *   onStories(authors, cb) -> unsub    cb([docs de historias vivas])
+ *   --- v0.9.4 build 15 ---
+ *   setStoryCloseAuthors(list)         autores que me tienen en su
+ *     lista de mejores amigos (para la subconsulta 'close')
+ *   updateMessage(convId, msgId, patch) -> Promise  (solo reactions)
  *   createCall(doc) -> Promise         señalización de llamada (colección calls)
  *   updateCallState(id, patch) -> Promise
  *   onCall(id, cb) -> unsub            cb(doc|null); DENIEGA a no participantes
@@ -531,21 +535,76 @@
   FirestoreTransport.prototype.putStory = function (doc) {
     return this.db.collection("stories").doc(doc.id).set(doc).then(function () { return doc; });
   };
+  /* v0.9.4 (build 15): autores en cuya lista de mejores amigos
+   * estoy (lo calcula el adaptador desde el directorio y lo fija
+   * ANTES de suscribir). onStories los necesita para pedir SOLO
+   * las historias 'close' que la regla me deja leer. */
+  FirestoreTransport.prototype.setStoryCloseAuthors = function (list) {
+    this._storyCloseAuthors = (list || []).slice();
+  };
+  /* Historias por TRES subconsultas fusionadas en el cliente.
+   * ¿Por qué no una sola por autor, como antes? Porque la regla
+   * nueva deniega una historia 'close' a quien no esté en la
+   * lista del autor, y en Firestore las reglas NO son filtros
+   * (la lección de la v0.9.1): una consulta que pudiera devolver
+   * UN documento denegado se deniega ENTERA y el listener muere
+   * en silencio. Cada subconsulta pide solo documentos que la
+   * regla puede probar como legibles para mí:
+   *   1. mis historias (author == yo, cualquier audiencia);
+   *   2. historias de amigos con audience == 'friends';
+   *   3. historias con audience == 'close' de los autores que me
+   *      tienen en su lista (setStoryCloseAuthors).
+   * Las historias anteriores al build 15 no llevan audience: las
+   * de mis amigos no casan con la subconsulta 2 y dejan de
+   * servirse por esta vía hasta que caducan (24 h máximo; las
+   * mías sí entran por la 1). Declarado en el informe. */
   FirestoreTransport.prototype.onStories = function (authors, cb) {
     if (!authors || !authors.length) { cb([]); return function () {}; }
-    var un = this.db.collection("stories")
-      .where("author", "in", authors.slice(0, 30))
-      .onSnapshot(function (snap) {
-        var cutoff = Date.now() - 24 * 3600e3;
-        var out = [];
-        snap.forEach(function (d) {
-          var v = d.data();
-          if (v.ts > cutoff) out.push(v);
-        });
-        out.sort(function (a, b) { return b.ts - a.ts; });
-        cb(out);
+    var self = this;
+    var buckets = { mine: [], friends: [], close: [] };
+    var unsubs = [];
+    function emit() {
+      var cutoff = Date.now() - 24 * 3600e3;
+      var byId = {};
+      ["mine", "friends", "close"].forEach(function (k) {
+        buckets[k].forEach(function (v) { if (v && v.ts > cutoff) byId[v.id] = v; });
+      });
+      var out = Object.keys(byId).map(function (id) { return byId[id]; });
+      out.sort(function (a, b) { return b.ts - a.ts; });
+      cb(out);
+    }
+    function sub(query, bucket) {
+      var un = query.onSnapshot(function (snap) {
+        var arr = [];
+        snap.forEach(function (d) { arr.push(d.data()); });
+        buckets[bucket] = arr;
+        emit();
       }, function () {});
-    return this._track(un);
+      unsubs.push(un);
+      return un;
+    }
+    sub(this.db.collection("stories").where("author", "==", this.email), "mine");
+    var friends = authors.filter(function (a) { return a !== self.email; });
+    if (friends.length) {
+      sub(this.db.collection("stories")
+        .where("author", "in", friends.slice(0, 30))
+        .where("audience", "==", "friends"), "friends");
+    }
+    var closeAuthors = (this._storyCloseAuthors || []).filter(function (a) { return a !== self.email; });
+    if (closeAuthors.length) {
+      sub(this.db.collection("stories")
+        .where("author", "in", closeAuthors.slice(0, 30))
+        .where("audience", "==", "close"), "close");
+    }
+    var combined = function () { unsubs.forEach(function (u) { try { u(); } catch (e) {} }); };
+    return this._track(combined);
+  };
+  /* v0.9.4 (build 15): escritura acotada de UN mensaje (hoy: solo
+   * el campo reactions, que es lo que la regla nueva admite a un
+   * participante; el «seen» sigue yendo por markSeen). */
+  FirestoreTransport.prototype.updateMessage = function (convId, msgId, patch) {
+    return this._convRef(convId).collection("messages").doc(msgId).update(patch)
+      .then(function () { return true; });
   };
   FirestoreTransport.prototype.createCall = function (doc) {
     return this.db.collection("calls").doc(doc.id).set(doc).then(function () { return doc; });

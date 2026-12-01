@@ -167,14 +167,17 @@
   }
 
   /* ================= v0.9.4: datos propios en MI documento =========
-   * Cuatro cosas que son SOLO mías y viven en mi propio registro de
+   * Cosas que son SOLO mías y viven en mi propio registro de
    * miembro (nadie más las escribe; las reglas ya dejan a cada quien
    * escribir su documento): mi fecha de nacimiento (cumpleaños), mis
-   * posts guardados, mis listas de chats (fijados/archivados) y mis
+   * posts guardados, mis listas de chats (fijados/archivados), mis
    * votos en encuestas (un voto por miembro y post, por construcción:
-   * la clave es el post). Forma canónica con valores por defecto. */
+   * la clave es el post) y — build 15 — mi lista de MEJORES AMIGOS
+   * (closeFriends): la regla de lectura de historias la lee de mi
+   * documento para aplicar la audiencia 'close' en el servidor.
+   * Forma canónica con valores por defecto. */
   function emptyExtras() {
-    return { birthdate: null, savedPosts: [], chatLists: { pinned: [], archived: [] }, pollVotes: {} };
+    return { birthdate: null, savedPosts: [], chatLists: { pinned: [], archived: [] }, pollVotes: {}, closeFriends: [] };
   }
   function extrasFrom(src) {
     var ex = emptyExtras();
@@ -197,7 +200,24 @@
         if (typeof v === "number" && v >= 0 && v < 16) ex.pollVotes[k] = v;
       });
     }
+    if (Array.isArray(src.closeFriends)) {
+      ex.closeFriends = src.closeFriends.filter(function (x) { return typeof x === "string"; });
+    }
     return ex;
+  }
+  /* Alterna `email` en el mapa de reacciones {emoji: [correos]}
+   * (la forma de posts, reels y — build 15 — mensajes). Devuelve
+   * un mapa NUEVO; el llamante decide qué hacer con el anterior. */
+  function toggledReactions(reactions, email, emoji) {
+    var out = {};
+    Object.keys(reactions || {}).forEach(function (k) {
+      out[k] = (reactions[k] || []).slice();
+    });
+    out[emoji] = out[emoji] || [];
+    var i = out[emoji].indexOf(email);
+    if (i < 0) out[emoji].push(email); else out[emoji].splice(i, 1);
+    if (!out[emoji].length) delete out[emoji];
+    return out;
   }
   /* Encuesta válida de un post: 2–4 opciones con texto. Devuelve la
    * forma a guardar o null si no hay encuesta que valga. */
@@ -990,6 +1010,13 @@
       if (s.ts <= cutoff || !allowed[s.author]) return;
       var author = self.state.members[s.author];
       if (!author || author.expelled) return;
+      /* v0.9.4 (build 15): audiencia 'close' — solo si estoy en
+       * los mejores amigos DEL AUTOR (su lista, no la mía); es el
+       * espejo de la regla del servidor. El admin lo ve todo,
+       * como manda su regla (isAdmin). */
+      if ((s.audience || "friends") === "close" && s.author !== me &&
+          me !== window.JS_CONFIG.ADMIN_EMAIL &&
+          (author.closeFriends || []).indexOf(me) < 0) return;
       (byAuthor[s.author] = byAuthor[s.author] || []).push(s);
     });
     return Object.keys(byAuthor).map(function (email) {
@@ -1000,9 +1027,10 @@
   MockDrive.prototype.getStories = function (me) {
     return Promise.resolve(this._storiesGroups(me));
   };
-  MockDrive.prototype.addStory = function (me, photo) {
+  MockDrive.prototype.addStory = function (me, photo, opts) {
     if (!photo) return Promise.reject(new Error("PHOTO_REQUIRED"));
-    var story = { id: uid("story"), author: me, photo: photo, ts: Date.now() };
+    var story = { id: uid("story"), author: me, photo: photo, ts: Date.now(),
+                  audience: (opts && opts.audience === "close") ? "close" : "friends" };
     this.state.stories = this.state.stories || [];
     this.state.stories.push(story);
     this._save();
@@ -1331,14 +1359,42 @@
     if (!m) return Promise.reject(new Error("MEMBER_NOT_FOUND"));
     var ex = extrasFrom(m);
     patch = patch || {};
-    ["birthdate", "savedPosts", "chatLists", "pollVotes"].forEach(function (k) {
+    ["birthdate", "savedPosts", "chatLists", "pollVotes", "closeFriends"].forEach(function (k) {
       if (patch[k] !== undefined) ex[k] = patch[k];
     });
     var clean = extrasFrom(ex);
     m.birthdate = clean.birthdate; m.savedPosts = clean.savedPosts;
     m.chatLists = clean.chatLists; m.pollVotes = clean.pollVotes;
+    m.closeFriends = clean.closeFriends;
     this._save();
     return Promise.resolve(clean);
+  };
+  /* v0.9.4 (build 15): mis MEJORES AMIGOS — la lista vive en mi
+   * registro (closeFriends) y solo puede contener AMIGOS actuales:
+   * al leer se cruza con mis amistades y al guardar se poda igual.
+   * Es la lista que la regla de historias lee de mi documento. */
+  MockDrive.prototype.getCloseFriends = function (me) {
+    var m = this.state.members[me];
+    if (!m) return Promise.resolve([]);
+    var friends = this._friendsOf(me);
+    return Promise.resolve((m.closeFriends || []).filter(function (e) { return friends.indexOf(e) >= 0; }));
+  };
+  MockDrive.prototype.setCloseFriends = function (me, list) {
+    var friends = this._friendsOf(me);
+    var clean = (list || []).filter(function (e) { return friends.indexOf(e) >= 0; });
+    return this.updateMyExtras(me, { closeFriends: clean }).then(function (ex) { return ex.closeFriends; });
+  };
+  /* v0.9.4 (build 15): reacciones sobre MENSAJES — cualquier
+   * participante alterna su reacción; la forma es la de posts
+   * ({emoji: [correos]}). La demo lo guarda en el mensaje mismo,
+   * como hace el documento real de Firestore. */
+  MockDrive.prototype.toggleMessageReaction = function (me, other, msgId, emoji) {
+    var msg = (this.state.messages || []).filter(function (x) { return x.id === msgId; })[0];
+    if (!msg) return Promise.reject(new Error("MSG_NOT_FOUND"));
+    if (msg.from !== me && msg.to !== me) return Promise.reject(new Error("PERMISSION_DENIED"));
+    msg.reactions = toggledReactions(msg.reactions, me, emoji);
+    this._save();
+    return Promise.resolve(JSON.parse(JSON.stringify(msg)));
   };
   /* v0.9.4: resultados de una encuesta, contados en vivo desde los
    * votos que cada miembro guarda en SU registro (un voto por
@@ -3010,30 +3066,51 @@
       var items = byAuthor[email].slice().sort(function (a, b) { return b.ts - a.ts; });
       return { email: email, latest: items[0].ts,
                items: items.map(function (s) {
-                 return { id: s.id, author: s.author, photo: s.thumb, ts: s.ts, _thumbs: true, media: s.media || null };
+                 return { id: s.id, author: s.author, photo: s.thumb, ts: s.ts, _thumbs: true, media: s.media || null,
+                          audience: s.audience || "friends" };
                }) };
     }).sort(function (a, b) { return b.latest - a.latest; });
   };
   GoogleDriveAdapter.prototype._ensureStoriesListener = function () {
     if (!this._rt || !this._me) return;
     var authors = [this._me].concat(this._friendsCache || []);
-    var key = authors.slice().sort().join(",");
+    /* build 15: autores AMIGOS en cuya lista de mejores amigos
+     * estoy yo (su documento del directorio lo dice). El
+     * transporte los necesita para suscribir SOLO las historias
+     * 'close' que la regla me deja leer: una consulta por autor a
+     * secas traería también las restringidas ajenas y Firestore
+     * denegaría el listener ENTERO (las reglas no son filtros —
+     * la lección de la v0.9.1). La clave del listener incluye
+     * ambas listas: si un amigo me añade o me quita de su lista,
+     * el directorio cambia y la suscripción se rehace sola. */
+    var docs = this._membersRt || {};
+    var me = this._me;
+    var closeAuthors = (this._friendsCache || []).filter(function (e) {
+      return ((docs[e] || {}).closeFriends || []).indexOf(me) >= 0;
+    });
+    var key = authors.slice().sort().join(",") + "|" + closeAuthors.slice().sort().join(",");
     if (key === this._storiesKey && this._storiesDocs !== null) return;
     this._storiesKey = key;
     var self = this;
     try {
-      this._rt.transport.onStories(authors, function (docs) {
-        self._storiesDocs = docs || [];
+      if (typeof this._rt.transport.setStoryCloseAuthors === "function") {
+        this._rt.transport.setStoryCloseAuthors(closeAuthors);
+      }
+      this._rt.transport.onStories(authors, function (docs2) {
+        self._storiesDocs = docs2 || [];
         self._emit({ kind: "feed" });
       });
     } catch (e) {}
   };
-  GoogleDriveAdapter.prototype.addStory = function (me, photo) {
+  GoogleDriveAdapter.prototype.addStory = function (me, photo, opts) {
     var self = this;
-    var story = { id: uid("story"), author: me, photo: photo, ts: Date.now() };
+    var audience = (opts && opts.audience === "close") ? "close" : "friends";
+    var story = { id: uid("story"), author: me, photo: photo, ts: Date.now(), audience: audience };
     if (this._rt) {
       /* v0.8: el original sube a MI Publicado/historias y el
-       * documento lleva la referencia; el portero ya no archiva. */
+       * documento lleva la referencia; el portero ya no archiva.
+       * build 15: el documento lleva la audiencia elegida; la
+       * regla de lectura la aplica en el servidor. */
       this._myFolders().then(function (ids) {
         return self._uploadDataUri(ids.historias, story.id + ".jpg", photo);
       }).then(function (up) {
@@ -3041,7 +3118,7 @@
         return self._makeThumb(photo);
       }).then(function (thumb) {
         return self._rt.transport.putStory({ id: story.id, author: me, thumb: thumb, ts: story.ts,
-                                             media: story.media || null });
+                                             media: story.media || null, audience: audience });
       }).catch(function () {});
     }
     return Promise.resolve(story);
@@ -3116,7 +3193,7 @@
   GoogleDriveAdapter.prototype._extrasKnown = function () {
     if (this._myExtrasRt) return this._myExtrasRt;
     var raw = (this._membersRt || {})[this._me || ""];
-    if (raw && (raw.savedPosts || raw.chatLists || raw.pollVotes || raw.birthdate)) {
+    if (raw && (raw.savedPosts || raw.chatLists || raw.pollVotes || raw.birthdate || raw.closeFriends)) {
       this._myExtrasRt = extrasFrom(raw);
       return this._myExtrasRt;
     }
@@ -3133,6 +3210,7 @@
     if (raw) {
       raw.birthdate = ex.birthdate; raw.savedPosts = ex.savedPosts;
       raw.chatLists = ex.chatLists; raw.pollVotes = ex.pollVotes;
+      raw.closeFriends = ex.closeFriends;
     }
   };
   GoogleDriveAdapter.prototype.getMyExtras = function (me) {
@@ -3147,7 +3225,7 @@
     var cur = this._extrasKnown() || emptyExtras();
     var next = extrasFrom(cur);
     patch = patch || {};
-    var keys = ["birthdate", "savedPosts", "chatLists", "pollVotes"];
+    var keys = ["birthdate", "savedPosts", "chatLists", "pollVotes", "closeFriends"];
     keys.forEach(function (k) { if (patch[k] !== undefined) next[k] = patch[k]; });
     next = extrasFrom(next);
     this._stashExtras(next);
@@ -3185,6 +3263,48 @@
     return this.updateMyExtras(me, { pollVotes: votes }).then(function () {
       return self.getPollResults(postId);
     });
+  };
+  /* v0.9.4 (build 15): mis MEJORES AMIGOS. La lista vive en MI
+   * documento (closeFriends, vía datos propios) y solo contiene
+   * amigos actuales: al leer se cruza con mis amistades vivas y
+   * al guardar se poda igual. La regla de lectura de historias la
+   * lee de mi documento — la privacidad la aplica el servidor. */
+  GoogleDriveAdapter.prototype.getCloseFriends = function (me) {
+    var ex = this._extrasKnown();
+    var friends = this._friendsRt();
+    var list = (ex && ex.closeFriends) ||
+      (((this._membersRt || {})[me] || {}).closeFriends) || [];
+    return Promise.resolve(list.filter(function (e) { return friends.indexOf(e) >= 0; }));
+  };
+  GoogleDriveAdapter.prototype.setCloseFriends = function (me, list) {
+    var friends = this._friendsRt();
+    var clean = (list || []).filter(function (e) { return friends.indexOf(e) >= 0; });
+    return this.updateMyExtras(me, { closeFriends: clean }).then(function (ex) { return ex.closeFriends; });
+  };
+  /* v0.9.4 (build 15): reacciones sobre MENSAJES. Optimismo como
+   * en posts: la caché de la conversación se parchea EN EL SITIO
+   * (sin _emit: la app parchea su burbuja en el mismo tick y el
+   * listener reconcilia cuando el servidor confirma) y la
+   * escritura es SOLO el campo reactions del documento — la
+   * regla nueva lo admite a cualquier participante y jamás toca
+   * el «seen» ajeno. Si la escritura falla, se revierte la caché.
+   * Sin tiempo real no hay documento que tocar: se rechaza y la
+   * app revierte su parche (declarado, como el envío sin RT). */
+  GoogleDriveAdapter.prototype.toggleMessageReaction = function (me, other, msgId, emoji) {
+    var self = this;
+    var convId = window.JSRealtime.convId(me, other);
+    var list = this._msgCache[convId] || [];
+    var cur = null;
+    for (var i = 0; i < list.length; i++) { if (list[i].id === msgId) { cur = list[i]; break; } }
+    if (!cur) return Promise.reject(new Error("MSG_NOT_FOUND"));
+    if (cur.from !== me && cur.to !== me) return Promise.reject(new Error("PERMISSION_DENIED"));
+    var prev = cur.reactions || {};
+    var next = toggledReactions(prev, me, emoji);
+    cur.reactions = next;
+    if (!this._rt) { cur.reactions = prev; return Promise.reject(new Error("UNAVAILABLE")); }
+    return this._rt.transport.updateMessage(convId, msgId, { reactions: next })
+      .then(function () { return JSON.parse(JSON.stringify(cur)); })
+      .catch(function (err) { cur.reactions = prev; throw err; });
   };
   /* v0.9.4: posts guardados resueltos desde las cachés de posts que
    * ya conozco (feed, muro, todos): un guardado es siempre un post
@@ -3313,7 +3433,7 @@
           self._membersRtSeen = true;
           var myRawDoc = map[email];
           if (myRawDoc && !self._myExtrasRt &&
-              (myRawDoc.savedPosts || myRawDoc.chatLists || myRawDoc.pollVotes || myRawDoc.birthdate)) {
+              (myRawDoc.savedPosts || myRawDoc.chatLists || myRawDoc.pollVotes || myRawDoc.birthdate || myRawDoc.closeFriends)) {
             self._stashExtras(extrasFrom(myRawDoc));
           }
           var changed = JSON.stringify(Object.keys(map).sort()) !==
@@ -3571,6 +3691,9 @@
          * reescritura completa no los borre (ver _extrasKnown). */
         birthdate: ex.birthdate || m.birthdate || null,
         savedPosts: ex.savedPosts, chatLists: ex.chatLists, pollVotes: ex.pollVotes,
+        /* build 15: mi lista de mejores amigos viaja igual — la
+         * regla de historias la lee de este documento. */
+        closeFriends: ex.closeFriends,
         /* v0.7: el directorio de Firestore enseña si el miembro ya
          * fijó su contraseña (para la migración), jamás el hash. */
         hasPassword: !!m.hasPassword,
