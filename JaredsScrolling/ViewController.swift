@@ -211,6 +211,25 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
             if let rid = body["requestId"] as? String {
                 dispatch(requestId: rid, payload: ["ok": true])
             }
+        case "haptic":
+            /* v0.9.4: háptica sutil pedida por la web (like, enviar).
+             * UIImpactFeedbackGenerator respeta por diseño los
+             * ajustes del sistema (sonidos/háptica de iOS): si el
+             * usuario los apagó, esto no vibra. Sin respuesta
+             * elaborada: solo se confirma para cerrar la promesa. */
+            let style = body["style"] as? String
+            if style == "selection" {
+                let gen = UISelectionFeedbackGenerator()
+                gen.prepare()
+                gen.selectionChanged()
+            } else {
+                let gen = UIImpactFeedbackGenerator(style: style == "medium" ? .medium : .light)
+                gen.prepare()
+                gen.impactOccurred()
+            }
+            if let rid = body["requestId"] as? String {
+                dispatch(requestId: rid, payload: ["ok": true])
+            }
         case "vaultStatus":
             if let rid = body["requestId"] as? String { vaultStatus(requestId: rid) }
         case "vaultSetPin":

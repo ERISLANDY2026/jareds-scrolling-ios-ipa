@@ -56,6 +56,8 @@
     speaker: '<path d="M4 10v4h3.5L12 18.5v-13L7.5 10z"/><path d="M15.5 9.5a3.6 3.6 0 0 1 0 5M18 7a7 7 0 0 1 0 10"/>',
     speakerOff: '<path d="M4 10v4h3.5L12 18.5v-13L7.5 10z"/><path d="M16 9.5l6 6M22 9.5l-6 6"/>',
     switchCam: '<path d="M4.5 9a8 8 0 0 1 14-2.2M19.5 15a8 8 0 0 1-14 2.2"/><path d="M18.8 3.4v3.6h-3.6M5.2 20.6V17h3.6"/>',
+    bookmark: '<path d="M6.5 4h11v16l-5.5-3.8L6.5 20z"/>',
+    gift: '<rect x="4" y="10" width="16" height="4"/><path d="M6 14v6.5h12V14M12 10v10.5M12 10a2.8 2.8 0 1 1 2.8-2.8c0 1.8-2.8 2.8-2.8 2.8zm0 0a2.8 2.8 0 1 0-2.8-2.8C9.2 8.2 12 10 12 10z"/>',
     ban: '<circle cx="12" cy="12" r="8.6"/><path d="M6 6l12 12"/>',
     download: '<path d="M12 4v10.5M7.5 11 12 15.5 16.5 11"/><path d="M4.5 19.5h15"/>',
     book: '<path d="M5 4.5A1.5 1.5 0 0 1 6.5 3H19v15H6.7A1.7 1.7 0 0 0 5 19.7z"/><path d="M5 17.5V4.5M19 18H6.7A1.7 1.7 0 0 0 5 19.7V21h13.5"/>'
@@ -70,6 +72,192 @@
   var DIR = {};           // email -> miembro público (directorio)
   var MY_FRIENDS = {};    // email -> true (mis amigos; para la regla de comentar)
   var commentDraft = { postId: null, parentId: null, replyName: "", photo: null };
+
+  /* ================= v0.9.4: estado de las funciones nuevas ======
+   * MY_EXTRAS: mis datos propios (birthdate, guardados, listas de
+   * chats, votos) tal como viven en MI documento de miembro; se
+   * cargan al entrar y cada escritura los actualiza en sitio.
+   * Ventanas de listas: FEED_LIMIT/MSGS_LIMIT crecen por trozos y
+   * nunca encogen dentro de la sesión; CHAT_SHOWN acota la cabeza
+   * del historial de cada chat (la cola siempre se pinta entera). */
+  var MY_EXTRAS = null;
+  var FEED_LIMIT = 15, MSGS_LIMIT = 25;
+  var CHAT_SHOWN = {}, CHAT_MSGS = {}, CHAT_QUOTE = null, CHAT_JUMP_ID = null;
+  var ARCHIVED_OPEN = false, SAVED_OPEN = false;
+  var LP_SUPPRESS = false;
+
+  /* Háptica sutil por el puente nativo (v0.9.4): un toque ligero al
+   * dar like/reaccionar y al enviar. Sin carcasa (demo, navegador)
+   * no hace nada; el ajuste del sistema manda porque lo sirve
+   * UIImpactFeedbackGenerator en la carcasa. */
+  function haptic(style) {
+    try {
+      if (window.__NativeBridge && window.__NativeBridge.available()) {
+        window.__NativeBridge.call("haptic", { style: style || "light" }).catch(function () {});
+      }
+    } catch (e) {}
+  }
+
+  /* ---------- hojas inferiores (bottom sheets, v0.9.4) ----------
+   * UNA hoja genérica reutilizable: velo + caja que sube desde
+   * abajo (solo transform). Los botones de dentro usan el mismo
+   * data-action de siempre; quien abre decide el contenido. */
+  function openSheet(html) {
+    var veil = $("#sheet-veil"), box = $("#sheet-box");
+    if (!veil || !box) return;
+    box.innerHTML = html;
+    veil.classList.add("show");
+  }
+  function closeSheet() {
+    var veil = $("#sheet-veil");
+    if (veil) veil.classList.remove("show");
+  }
+  function sheetRow(action, attrs, iconName, label) {
+    return '<button class="sheet-row" data-action="' + action + '"' + (attrs || "") + ">" +
+      (iconName ? icon(iconName) : "") + "<span>" + esc(label) + "</span></button>";
+  }
+
+  /* ---------- borradores persistidos (v0.9.4) ----------
+   * El TEXTO que escribo en un chat o en un comentario se guarda
+   * por conversación/post en localStorage al teclear y se restaura
+   * SOLO al abrir la caja (nunca se repinta encima de quien
+   * escribe: el escudo de cajas de la v0.9.2 sigue mandando). Al
+   * enviar, el borrador se borra. La foto/respuesta de un
+   * comentario siguen en memoria como hasta hoy. */
+  function draftKey(kind, id) { return "js_draft94_" + kind + "_" + (ME ? ME.email : "") + "_" + id; }
+  function draftGet(kind, id) {
+    try { return localStorage.getItem(draftKey(kind, id)) || ""; } catch (e) { return ""; }
+  }
+  function draftSet(kind, id, value) {
+    try {
+      if (value) localStorage.setItem(draftKey(kind, id), value);
+      else localStorage.removeItem(draftKey(kind, id));
+    } catch (e) {}
+  }
+  document.addEventListener("input", function (e) {
+    var el = e.target;
+    if (!ME || !el || !el.getAttribute) return;
+    var tid = el.getAttribute("data-testid");
+    if (tid === "chat-input" && CHAT_OPEN) draftSet("chat", CHAT_OPEN, el.value);
+    else if (tid === "comment-input") {
+      var card = el.closest ? el.closest("[data-post-id]") : null;
+      if (card) draftSet("comment", card.getAttribute("data-post-id"), el.value);
+    }
+  }, true);
+
+  /* ---------- mantener presionado (v0.9.4) ----------
+   * Burbuja de mensaje → hoja con «Responder» (citar). Fila de
+   * conversación → hoja con fijar/archivar. El clic que sigue a un
+   * long-press se traga (LP_SUPPRESS) para no abrir el chat ni
+   * disparar lo que haya bajo el dedo. En escritorio, el menú
+   * contextual (clic derecho) abre la misma hoja. */
+  var lpTimer = null, lpX = 0, lpY = 0;
+  function lpTarget(el) {
+    if (!el || !el.closest) return null;
+    var b = el.closest(".bubble[data-msg-id]");
+    if (b) return { kind: "msg", id: b.getAttribute("data-msg-id") };
+    var row = el.closest('[data-testid="conversation"]');
+    if (row) return { kind: "conv", id: row.getAttribute("data-email") };
+    return null;
+  }
+  function lpOpen(target, el) {
+    if (!target) return;
+    /* El clic sintético que sigue al gesto cae SOBRE el elemento
+     * presionado: solo ese se traga, y una sola vez. Los toques en
+     * la hoja (otros elementos, milisegundos después) jamás. */
+    LP_SUPPRESS = el || true;
+    setTimeout(function () { if (LP_SUPPRESS === (el || true)) LP_SUPPRESS = false; }, 1500);
+    if (target.kind === "msg") openMsgSheet(target.id);
+    else openConvSheet(target.id);
+  }
+  document.addEventListener("pointerdown", function (e) {
+    if (!ME) return;
+    var target = lpTarget(e.target);
+    if (!target) return;
+    lpX = e.clientX; lpY = e.clientY;
+    if (lpTimer) clearTimeout(lpTimer);
+    var el = target.kind === "msg" ? e.target.closest(".bubble[data-msg-id]")
+                                   : e.target.closest('[data-testid="conversation"]');
+    lpTimer = setTimeout(function () { lpTimer = null; lpOpen(target, el); }, 480);
+  }, true);
+  document.addEventListener("pointermove", function (e) {
+    if (lpTimer && (Math.abs(e.clientX - lpX) > 10 || Math.abs(e.clientY - lpY) > 10)) {
+      clearTimeout(lpTimer); lpTimer = null;
+    }
+  }, true);
+  ["pointerup", "pointercancel"].forEach(function (evName) {
+    document.addEventListener(evName, function () {
+      if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; }
+    }, true);
+  });
+  document.addEventListener("contextmenu", function (e) {
+    if (!ME) return;
+    var target = lpTarget(e.target);
+    if (target) {
+      e.preventDefault();
+      lpOpen(target, target.kind === "msg" ? e.target.closest(".bubble[data-msg-id]")
+                                           : e.target.closest('[data-testid="conversation"]'));
+    }
+  });
+  function openMsgSheet(msgId) {
+    var msg = (CHAT_MSGS[CHAT_OPEN] || []).filter(function (x) { return x.id === msgId; })[0];
+    if (!msg) return;
+    var m = memberOf(msg.from);
+    var preview = msg.text ? msg.text.slice(0, 90) : (msg.photo ? t("photoMsg") : (msg.audio ? t("voiceMsg") : ""));
+    openSheet('<div class="sheet-preview"><b>' + esc(m.name) + "</b><span>" + esc(preview) + "</span></div>" +
+      sheetRow("msg-reply", ' data-msg-id="' + esc(msgId) + '"', "comment", t("reply")) +
+      sheetRow("sheet-close", "", null, t("cancel")));
+  }
+  function openConvSheet(email) {
+    if (!email || !MY_EXTRAS) return;
+    var lists = MY_EXTRAS.chatLists || { pinned: [], archived: [] };
+    var pinned = lists.pinned.indexOf(email) >= 0;
+    var archived = lists.archived.indexOf(email) >= 0;
+    var m = memberOf(email);
+    openSheet('<div class="sheet-preview"><b>' + esc(m.name) + "</b><span>" + esc(email) + "</span></div>" +
+      sheetRow(pinned ? "conv-unpin" : "conv-pin", ' data-email="' + esc(email) + '"', "pin", t(pinned ? "unpinChat" : "pinChat")) +
+      sheetRow(archived ? "conv-unarchive" : "conv-archive", ' data-email="' + esc(email) + '"', "folder", t(archived ? "unarchiveChat" : "archiveChat")) +
+      sheetRow("sheet-close", "", null, t("cancel")));
+  }
+
+  /* ---------- tirar para actualizar (v0.9.4) ----------
+   * Gesto en el feed y en Mensajes estando arriba del todo: el
+   * indicador violeta baja con el dedo y, si pasa el umbral, al
+   * soltar se refresca la vista por su camino normal (firmas y
+   * parcheo: si nada cambió, nada se reconstruye). */
+  var ptrY0 = 0, ptrPull = 0;
+  function ptrShow(dy, armed) {
+    var ind = $("#ptr-ind");
+    if (!ind) return;
+    ind.style.transform = "translate(-50%," + Math.round(dy - 64) + "px)";
+    ind.classList.toggle("armed", !!armed);
+    ind.classList.add("show");
+  }
+  function ptrHide() {
+    var ind = $("#ptr-ind");
+    if (!ind) return;
+    ind.classList.remove("show", "armed");
+    ind.style.transform = "translate(-50%,-64px)";
+  }
+  document.addEventListener("touchstart", function (e) {
+    ptrY0 = e.touches && e.touches[0] ? e.touches[0].clientY : 0;
+    ptrPull = 0;
+  }, { passive: true });
+  document.addEventListener("touchmove", function (e) {
+    if (!ME || NAV.length || CHAT_OPEN) return;
+    if (TAB !== "feed" && TAB !== "messages") return;
+    if ((window.scrollY || 0) > 0 || !e.touches || !e.touches[0]) return;
+    var dy = e.touches[0].clientY - ptrY0;
+    if (dy > 18) { ptrPull = dy; ptrShow(Math.min(dy, 96), dy > 72); }
+  }, { passive: true });
+  document.addEventListener("touchend", function () {
+    if (ptrPull > 72) {
+      ptrHide();
+      if (TAB === "feed") renderFeed();
+      else if (TAB === "messages") renderMessages();
+    } else if (ptrPull > 0) ptrHide();
+    ptrPull = 0;
+  });
   var TAB = "feed";       // pestaña actual
   var NAV = [];           // pila de «atrás» para pantallas superpuestas
   var OPEN_COMMENTS = {}; // postId -> true si los comentarios están abiertos
@@ -106,7 +294,7 @@
    * el perfil que el propio rescate acaba de verificar). */
   var ACCESS_TOUCHED = false;
   var presenceUiTimer = null;
-  var publishDraft = { photos: [], albumId: null };
+  var publishDraft = { photos: [], albumId: null, pollOn: false, pollOptions: ["", ""] };
   var registerDraft = { photo: null };
   var fileCb = null;
 
@@ -930,6 +1118,11 @@
      * no aparecía nunca.) Dentro de la sesión, las firmas siguen
      * evitando reconstrucciones como manda el Frente 2. */
     FEED_SIG = ""; REELS_SIG = ""; MSGS_SIG = ""; VIEW_HTML = {}; POST_CACHE = {}; FEED_WARM = false;
+    /* v0.9.4: el estado de las funciones nuevas también es por
+     * sesión y por usuario. */
+    MY_EXTRAS = null; FEED_LIMIT = 15; MSGS_LIMIT = 25;
+    CHAT_SHOWN = {}; CHAT_MSGS = {}; CHAT_QUOTE = null; CHAT_JUMP_ID = null;
+    ARCHIVED_OPEN = false; SAVED_OPEN = false;
     buildTabbar();
     /* v0.5: arranca el tiempo real (si Firebase se resuelve) y el
      * latido de presencia. Si no arranca, la app sigue por el
@@ -963,6 +1156,17 @@
     }
     showTab("feed");
     refreshBell();
+    /* v0.9.4: mis datos propios (guardados, listas de chats, votos,
+     * cumpleaños) se cargan al entrar; la lista de mensajes se
+     * repinta si llegan después de su primera pintura, y se mira
+     * si hoy es el cumpleaños de algún amigo. */
+    if (Drive.getMyExtras) {
+      Drive.getMyExtras(ME.email).then(function (ex) {
+        MY_EXTRAS = ex;
+        if (TAB === "messages" && !CHAT_OPEN && !NAV.length) { MSGS_SIG = ""; paintMessages(); }
+      }).catch(function () {});
+    }
+    checkBirthdays();
     refreshDirectory().then(function () {
       /* Corrección en segundo plano: si el directorio vivo difiere
        * de la foto local, se repinta la vista actual desde caché. */
@@ -1129,6 +1333,11 @@
           scheduleRepaint("friends", function () { renderFriends(); });
         }
       });
+      /* v0.9.4: los votos de las encuestas viven en los documentos
+       * del directorio: un voto ajeno parchea los bloques de
+       * resultados EN SITIO (sin reconstruir nada; el bloque no
+       * contiene cajas, así que ni el escudo de tecleo se inmuta). */
+      syncPollBlocks();
       refreshBell();
     } else if (evt.kind === "postEcho") {
       onPostEcho(evt);
@@ -1144,7 +1353,7 @@
     }
   }
   function showTab(tab) {
-    TAB = tab; NAV = []; CHAT_OPEN = null; NOTIF_OPEN = false;
+    TAB = tab; NAV = []; CHAT_OPEN = null; NOTIF_OPEN = false; SAVED_OPEN = false;
     /* v0.9.2: al salir del área de chats, el «visto» automático
      * se apaga (si no, marcaba leído lo que nadie estaba viendo). */
     if (Drive.setOpenConv) Drive.setOpenConv(null);
@@ -1228,6 +1437,41 @@
       '<button class="btn ghost close" data-action="story-close" data-testid="photo-close">' + esc(t("cancel")) + "</button>";
     viewer.classList.add("show");
   }
+  /* v0.9.4: encuesta de un post. Los resultados se cuentan en
+   * vivo desde los votos que cada miembro guarda en SU documento
+   * (Drive.getPollResults, síncrono desde la caché del
+   * directorio): la tarjeta los pinta sin esperas y el bloque se
+   * parchea EN SITIO cuando cambian (mi voto o el de otro), sin
+   * reconstruir la tarjeta ni tocar ninguna caja. */
+  function pollInnerHtml(p) {
+    var res = { counts: [], mine: null, total: 0 };
+    try { res = Drive.getPollResults(p.id) || res; } catch (e) {}
+    var total = res.total || 0;
+    return p.poll.options.map(function (opt, i) {
+      var n = res.counts[i] || 0;
+      var pct = total ? Math.round(n * 100 / total) : 0;
+      return '<button class="poll-opt' + (res.mine === i ? " mine" : "") + '" data-action="poll-vote" data-idx="' + i + '" data-testid="poll-opt">' +
+        '<span class="poll-fill" style="width:' + pct + '%"></span>' +
+        '<span class="poll-label">' + esc(opt) + "</span>" +
+        '<span class="poll-pct">' + pct + "% · " + n + "</span></button>";
+    }).join("") + '<div class="poll-total">' + esc(t("pollVotes", { n: total })) + "</div>";
+  }
+  function pollHtml(p) {
+    if (!p.poll || !p.poll.options || p.poll.options.length < 2) return "";
+    return '<div class="poll" data-testid="poll" data-poll-for="' + p.id + '">' + pollInnerHtml(p) + "</div>";
+  }
+  function patchPollBlock(postId) {
+    var node = $("#content") && $("#content").querySelector('[data-poll-for="' + postId + '"]');
+    var p = POST_CACHE[postId];
+    if (!node || !p || !p.poll) return;
+    node.innerHTML = pollInnerHtml(p);
+  }
+  function syncPollBlocks() {
+    if (!$("#content")) return;
+    $$("#content [data-poll-for]").forEach(function (node) {
+      patchPollBlock(node.getAttribute("data-poll-for"));
+    });
+  }
   function postCard(p) {
     POST_CACHE[p.id] = p;
     var a = memberOf(p.author);
@@ -1270,7 +1514,7 @@
       }
       commentsHtml = '<div class="comments" data-testid="comments">' + threadHtml(null, 0) +
         (canComment ?
-          draftBits + '<div class="row-input"><input data-testid="comment-input" placeholder="' + esc(t("writeComment")) + '">' +
+          draftBits + '<div class="row-input"><input data-testid="comment-input" placeholder="' + esc(t("writeComment")) + '" value="' + esc(draftGet("comment", p.id)) + '">' +
           '<button class="chip icon-chip" data-action="comment-photo" title="' + esc(t("sendPhoto")) + '">' + icon("camera") + '</button>' +
           '<button class="btn small" data-action="comment-send">' + esc(t("send")) + "</button></div>" :
           '<div class="empty" data-testid="comment-locked">' + icon("lock") + " " + esc(t("onlyFriendsComment")) + "</div>") +
@@ -1283,7 +1527,8 @@
         '<button class="btn ghost small" data-action="post-edit-cancel">' + esc(t("cancel")) + "</button></div>";
     } else {
       bodyHtml = (p.text ? '<p class="post-text">' + richText(p.text) + "</p>" : "") +
-        (p.location ? '<div class="post-loc">' + icon("pin") + " " + esc(p.location) + "</div>" : "") + postPhotosHtml(p) + postVideoHtml(p);
+        (p.location ? '<div class="post-loc">' + icon("pin") + " " + esc(p.location) + "</div>" : "") + postPhotosHtml(p) + postVideoHtml(p) +
+        pollHtml(p);
     }
     return '<article class="card' + (p.pending ? " post-pending" : "") + '" data-testid="post" data-post-id="' + p.id + '" data-author="' + esc(p.author) + '">' +
       '<div class="post-head"><img class="av" src="' + a.photo + '" alt="" data-action="open-profile" data-email="' + esc(p.author) + '">' +
@@ -1300,6 +1545,7 @@
       '<button class="chip' + (liked ? " on" : "") + '" data-action="like">' + icon("heart") + ' <span class="n" data-testid="like-count">' +
       p.likes.length + "</span></button>" + reactionChips +
       '<button class="chip" data-action="comments-toggle">' + icon("comment") + " " + esc(t("comments")) + " (" + p.comments.length + ")</button>" +
+      '<button class="chip' + (MY_EXTRAS && MY_EXTRAS.savedPosts.indexOf(p.id) >= 0 ? " on" : "") + '" data-action="post-save" data-testid="post-save" title="' + esc(t("savedPosts")) + '">' + icon("bookmark") + "</button>" +
       "</div>" + commentsHtml + "</article>";
   }
 
@@ -1698,21 +1944,73 @@
         PS.feedRestores++;
         content.innerHTML = VIEW_HTML.feed;
         syncAllPostChips(posts);
+        observeMore("#feed-more", appendFeedChunk);
         refreshBell();
         return;
       }
     }
     PS.feedRebuilds++;
     var y = window.scrollY || 0;
+    /* v0.9.4 (listas ventana): el feed pinta el primer trozo
+     * (FEED_LIMIT) y un centinela; al acercarse el final se AÑADE
+     * el siguiente trozo sin tocar las tarjetas ya pintadas. */
     var html = storiesStrip(lastStoryGroups) +
       '<button class="btn ghost small" data-action="refresh" style="margin-bottom:12px">' + icon("refresh") + " " + esc(t("refresh")) + "</button>" +
-      (posts.length ? posts.map(postCard).join("") : emptyState("article", t("noPostsYet")));
+      (posts.length ? posts.slice(0, FEED_LIMIT).map(postCard).join("") + feedMoreHtml(posts.length) : emptyState("article", t("noPostsYet")));
     content.innerHTML = html;
     VIEW_HTML.feed = html;
     FEED_SIG = sig;
+    observeMore("#feed-more", appendFeedChunk);
     /* Al repintar de verdad (dato nuevo), el scroll se conserva. */
     if (y && Math.abs((window.scrollY || 0) - y) > 2) window.scrollTo(0, y);
     refreshBell();
+  }
+  /* v0.9.4 (listas ventana): centinela + observador compartidos por
+   * el feed y la lista de conversaciones. El trozo siguiente se
+   * AÑADE al DOM (las tarjetas ya pintadas no se tocan: ni su
+   * nodo, ni su scroll, ni ninguna caja abierta dentro) y el HTML
+   * guardado de la vista se actualiza con el resultado. Sin
+   * IntersectionObserver, el botón «Ver más» del centinela hace el
+   * mismo trabajo a toques. */
+  var MORE_IO = null, MORE_CB = {};
+  function observeMore(sel, cb) {
+    var node = $(sel);
+    if (!node) return;
+    MORE_CB[sel] = cb;
+    if (!("IntersectionObserver" in window)) return;
+    if (!MORE_IO) {
+      MORE_IO = new IntersectionObserver(function (entries) {
+        entries.forEach(function (en) {
+          if (!en.isIntersecting) return;
+          var sel2 = en.target.id === "feed-more" ? "#feed-more" : "#msgs-more";
+          if (MORE_CB[sel2]) MORE_CB[sel2]();
+        });
+      }, { rootMargin: "700px" });
+    }
+    MORE_IO.observe(node);
+  }
+  function feedMoreHtml(total) {
+    return total > FEED_LIMIT
+      ? '<div id="feed-more" data-testid="feed-more"><button class="btn ghost small" data-action="feed-more">' + esc(t("showMore")) + "</button></div>"
+      : "";
+  }
+  function appendFeedChunk() {
+    var content = $("#content");
+    if (!content || TAB !== "feed" || NAV.length) return;
+    var posts = feedPostsMerged();
+    var rendered = content.querySelectorAll('[data-testid="post"]').length;
+    if (rendered >= posts.length) { var s0 = $("#feed-more"); if (s0) s0.remove(); return; }
+    FEED_LIMIT = Math.max(FEED_LIMIT, rendered) + 15;
+    var slice = posts.slice(rendered, FEED_LIMIT);
+    if (!slice.length) return;
+    var sentinel = $("#feed-more");
+    var tmp = document.createElement("div");
+    tmp.innerHTML = slice.map(postCard).join("");
+    while (tmp.firstChild) content.insertBefore(tmp.firstChild, sentinel);
+    if (FEED_LIMIT >= posts.length && sentinel) sentinel.remove();
+    else observeMore("#feed-more", appendFeedChunk);
+    VIEW_HTML.feed = content.innerHTML;
+    paintPresenceBulbs();
   }
   /* v0.9.3 — esqueleto con brillo para la PRIMERA espera del feed
    * (sin foto local ni caché: el arranque en frío de verdad). En
@@ -1796,6 +2094,10 @@
           '<div class="previews"><figure>' + (publishDraft.video.poster ? '<img data-testid="post-video-preview" src="' + publishDraft.video.poster + '" alt="">' : "") +
           '<button class="rm" data-action="video-remove">×</button></figure>' +
           '<span class="char-count">' + esc(t("videoAttached", { s: publishDraft.video.duration || 0 })) + "</span></div>" : "") +
+        /* v0.9.4: editor de encuesta (2–4 opciones; el texto del
+         * post es la pregunta). */
+        (publishDraft.pollOn ? pollEditorHtml() :
+          '<div style="margin-top:12px"><button class="btn ghost small" data-action="poll-toggle" data-testid="poll-toggle">' + icon("article") + " " + esc(t("pollAdd")) + "</button></div>") +
         '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">' +
         '<button class="btn ghost small" data-action="photo-new">' + icon("camera") + " " + esc(t("addPhoto")) + "</button>" +
         '<button class="btn ghost small" data-action="photo-video" data-testid="post-video-btn">' + icon("video") + " " + esc(t("addVideo")) + "</button>" +
@@ -1812,7 +2114,28 @@
         publishDraft.text = ta.value;
         $("[data-testid='char-count']").textContent = t("charCount", { n: ta.value.length }) + " · " + t("photosMax");
       });
+      /* v0.9.4: las opciones de la encuesta viven en el borrador
+       * de publicación (sobreviven a los repintados de la vista). */
+      $$(".poll-opt-input").forEach(function (inp) {
+        inp.addEventListener("input", function () {
+          var idx = parseInt(inp.getAttribute("data-idx"), 10);
+          publishDraft.pollOptions = publishDraft.pollOptions || ["", ""];
+          publishDraft.pollOptions[idx] = inp.value;
+        });
+      });
     });
+  }
+  /* v0.9.4: editor de encuesta de la vista Publicar. */
+  function pollEditorHtml() {
+    var opts = publishDraft.pollOptions || ["", ""];
+    return '<div class="poll-editor" data-testid="poll-editor"><div style="font-weight:700;margin-bottom:8px">' + esc(t("pollTitle")) + "</div>" +
+      opts.map(function (o, i) {
+        return '<div class="poll-row"><input class="poll-opt-input" data-testid="poll-opt-' + i + '" data-idx="' + i + '" maxlength="60" placeholder="' + esc(t("pollOptionPh", { n: i + 1 })) + '" value="' + esc(o) + '">' +
+          (opts.length > 2 ? '<button class="rm-inline" data-action="poll-opt-del" data-idx="' + i + '">×</button>' : "") + "</div>";
+      }).join("") +
+      '<div style="display:flex;gap:8px;margin-top:6px">' +
+      (opts.length < 4 ? '<button class="btn ghost small" data-action="poll-opt-add">' + esc(t("pollAddOption")) + "</button>" : "") +
+      '<button class="btn ghost small" data-action="poll-toggle">' + esc(t("cancel")) + "</button></div></div>";
   }
 
   /* ---------------- personas / amigos / búsqueda ---------------- */
@@ -1946,13 +2269,40 @@
    * mensaje y publicación de un amigo). La campana de la cabecera
    * lleva el contador de no leídos. */
   var NOTIF_ICONS = { request: "userPlus", request_accepted: "check", comment: "comment",
-                      like: "heart", reaction: "heart", message: "chat", friend_post: "article" };
+                      like: "heart", reaction: "heart", message: "chat", friend_post: "article",
+                      birthday: "gift" };
   function notifText(n) {
     var m = memberOf(n.from);
     var key = { request: "notifRequest", request_accepted: "notifAccepted", comment: "notifComment",
                 like: "notifLike", reaction: "notifReaction", message: "notifMessage",
-                friend_post: "notifPost" }[n.type] || "notifPost";
+                friend_post: "notifPost", birthday: "notifBirthday" }[n.type] || "notifPost";
     return t(key, { name: m.name });
+  }
+  /* v0.9.4: cumpleaños de amigos — al entrar (y una sola vez al
+   * día por aparato; el adaptador además deduplica por amigo y
+   * año) se mira si algún amigo cumple hoy y se le deja el aviso
+   * en MI buzón por el canal de notificaciones, respetando la
+   * preferencia «birthdays» de Ajustes. */
+  function checkBirthdays() {
+    if (!ME || !Drive.getFriendBirthdays || !Drive.notifyBirthday) return;
+    var today = new Date();
+    var stamp = today.getFullYear() + "-" + (today.getMonth() + 1) + "-" + today.getDate();
+    try {
+      if (localStorage.getItem("js_bday_seen_" + ME.email) === stamp) return;
+      localStorage.setItem("js_bday_seen_" + ME.email, stamp);
+    } catch (e) {}
+    Drive.getFriendBirthdays(ME.email).then(function (list) {
+      (list || []).forEach(function (f) {
+        var parts = String(f.birthdate || "").split("-");
+        if (parts.length !== 3) return;
+        if (parseInt(parts[1], 10) === today.getMonth() + 1 &&
+            parseInt(parts[2], 10) === today.getDate()) {
+          Drive.notifyBirthday(ME.email, f.email).then(function (made) {
+            if (made) refreshBell();
+          }).catch(function () {});
+        }
+      });
+    }).catch(function () {});
   }
   function refreshBell() {
     var badge = $("#bell-badge");
@@ -2011,18 +2361,47 @@
     if (call.outcome === "declined") return t("callLogDeclined");
     return t("callLogMissed");
   }
+  /* v0.9.4: fila de conversación (compartida por la pintura
+   * completa y por el añadido por trozos). Los fijados llevan su
+   * marca; el orden lo decide paintMessages. */
+  var MSGS_LAST = { ordered: [], arch: [], presence: {} };
+  function convRowHtml(c, presence, pinned) {
+    var preview = c.last.call ? callPreviewText(c.last.call)
+      : (c.last.text || (c.last.photo ? t("photoMsg") : (c.last.audio ? t("voiceMsg") : "")));
+    var st = presence[c["with"]] || "hidden";
+    var bulb = st === "online" ? '<span class="bulb on" data-testid="presence-dot"></span>'
+             : (st === "offline" ? '<span class="bulb off" data-testid="presence-dot"></span>' : "");
+    return '<div class="person' + (pinned ? " pinned" : "") + '" data-testid="conversation" data-email="' + esc(c.with) + '" data-action="open-chat" data-email-link="' + esc(c.with) + '">' +
+      '<img src="' + c.member.photo + '" alt=""><div class="sp"><div class="nm">' + esc(c.member.name) + bulb +
+      (pinned ? '<span class="pin-mark" data-testid="conv-pinned">' + icon("pin") + "</span>" : "") +
+      '</div><div class="chat-list-msg">' + esc(preview) + "</div></div>" +
+      (c.unread ? '<span class="unread-badge" data-testid="conv-unread">' + c.unread + "</span>" : "") + "</div>";
+  }
   function paintMessages() {
     var convs = [];
     try { convs = Drive.getConversationsCached(ME.email) || []; } catch (e) { convs = []; }
     var friends = FRIENDS_LIST;
     var admin = DIR[ADMIN] || null;
     var presence = Drive.getPresenceState ? Drive.getPresenceState(convs.map(function (c) { return c["with"]; })) : {};
+    /* v0.9.4: mis listas (fijados primero; archivados fuera de la
+     * lista principal, en su sección). Viven en MY_EXTRAS y entran
+     * en la firma: fijar o archivar repinta la lista, nada más. */
+    var lists = (MY_EXTRAS && MY_EXTRAS.chatLists) || { pinned: [], archived: [] };
+    var isPinned = {}, isArch = {};
+    (lists.pinned || []).forEach(function (e) { isPinned[e] = true; });
+    (lists.archived || []).forEach(function (e) { isArch[e] = true; });
+    var main = convs.filter(function (c) { return !isArch[c["with"]]; });
+    var ordered = main.filter(function (c) { return isPinned[c["with"]]; })
+      .concat(main.filter(function (c) { return !isPinned[c["with"]]; }));
+    var arch = convs.filter(function (c) { return isArch[c["with"]]; });
+    MSGS_LAST = { ordered: ordered, arch: arch, presence: presence, isPinned: isPinned };
     /* Firma anti-repintado: si nada cambió (ni conversaciones, ni
      * no leídos, ni presencia), no se toca el DOM — repintar lo
      * mismo reemplazaría la fila que el usuario va a tocar. */
     var sig = JSON.stringify([convs.map(function (c) {
       return [c["with"], c.last.ts, c.unread, c.last.call ? c.last.call.outcome : ""];
-    }), friends.map(function (f) { return f.email; }), presence, !!admin]);
+    }), friends.map(function (f) { return f.email; }), presence, !!admin,
+       lists, ARCHIVED_OPEN ? 1 : 0, MSGS_LIMIT]);
     /* v0.9.2 (puerta de diagnóstico): el «ya está pintada» se
      * comprueba contra el MARCADOR de esta vista, no contra
      * clases genéricas — la versión anterior aceptaba un «.empty»
@@ -2046,18 +2425,50 @@
         return '<button class="fr" data-action="open-chat" data-email="' + esc(f.email) + '"><img src="' + f.photo + '" alt=""><span class="nm">' + esc(f.name.split(" ")[0]) + "</span></button>";
       }).join("") + "</div>";
     }
-    html += convs.length ? convs.map(function (c) {
-      var preview = c.last.call ? callPreviewText(c.last.call)
-        : (c.last.text || (c.last.photo ? t("photoMsg") : (c.last.audio ? t("voiceMsg") : "")));
-      var st = presence[c["with"]] || "hidden";
-      var bulb = st === "online" ? '<span class="bulb on" data-testid="presence-dot"></span>'
-               : (st === "offline" ? '<span class="bulb off" data-testid="presence-dot"></span>' : "");
-      return '<div class="person" data-testid="conversation" data-email="' + esc(c.with) + '" data-action="open-chat" data-email-link="' + esc(c.with) + '">' +
-        '<img src="' + c.member.photo + '" alt=""><div class="sp"><div class="nm">' + esc(c.member.name) + bulb +
-        '</div><div class="chat-list-msg">' + esc(preview) + "</div></div>" +
-        (c.unread ? '<span class="unread-badge" data-testid="conv-unread">' + c.unread + "</span>" : "") + "</div>";
-    }).join("") : emptyState("chat", t("noConversations"));
+    /* v0.9.4 (listas ventana): primer trozo + centinela. */
+    html += ordered.length ? ordered.slice(0, MSGS_LIMIT).map(function (c) {
+      return convRowHtml(c, presence, !!isPinned[c["with"]]);
+    }).join("") + (ordered.length > MSGS_LIMIT
+      ? '<div id="msgs-more" data-testid="msgs-more"><button class="btn ghost small" data-action="msgs-more">' + esc(t("showMore")) + "</button></div>" : "")
+      : emptyState("chat", t("noConversations"));
+    /* v0.9.4: sección de archivados (plegada por defecto). */
+    if (arch.length) {
+      html += '<button class="archived-head" data-action="archived-toggle" data-testid="archived-head">' +
+        icon("folder") + " " + esc(t("archivedChats")) + " (" + arch.length + ")" +
+        '<span class="archived-arrow">' + icon(ARCHIVED_OPEN ? "chevronLeft" : "chevronRight") + "</span></button>";
+      if (ARCHIVED_OPEN) {
+        html += arch.map(function (c) {
+          return '<div class="person archived-row" data-testid="conversation-archived" data-email="' + esc(c.with) + '">' +
+            '<img src="' + c.member.photo + '" alt=""><div class="sp"><div class="nm">' + esc(c.member.name) +
+            '</div><div class="chat-list-msg">' + esc(t("archivedChats")) + "</div></div>" +
+            '<button class="btn ghost small" data-action="conv-unarchive" data-email="' + esc(c.with) + '">' + esc(t("unarchiveChat")) + "</button></div>";
+        }).join("");
+      }
+    }
     $("#content").innerHTML = html;
+    observeMore("#msgs-more", appendMsgsChunk);
+  }
+  function appendMsgsChunk() {
+    var content = $("#content");
+    if (!content || TAB !== "messages" || CHAT_OPEN || NAV.length) return;
+    var ordered = MSGS_LAST.ordered || [];
+    var rendered = content.querySelectorAll('[data-testid="conversation"]').length;
+    if (rendered >= ordered.length) { var s0 = $("#msgs-more"); if (s0) s0.remove(); return; }
+    MSGS_LIMIT = Math.max(MSGS_LIMIT, rendered) + 25;
+    var slice = ordered.slice(rendered, MSGS_LIMIT);
+    if (!slice.length) return;
+    var sentinel = $("#msgs-more");
+    var tmp = document.createElement("div");
+    tmp.innerHTML = slice.map(function (c) {
+      return convRowHtml(c, MSGS_LAST.presence, !!MSGS_LAST.isPinned[c["with"]]);
+    }).join("");
+    while (tmp.firstChild) content.insertBefore(tmp.firstChild, sentinel);
+    if (MSGS_LIMIT >= ordered.length && sentinel) sentinel.remove();
+    else observeMore("#msgs-more", appendMsgsChunk);
+    /* La firma incluye MSGS_LIMIT: sin invalidarla, el próximo
+     * evento con la misma firma saltaría la pintura y el trozo
+     * añadido se perdería en la siguiente reconstrucción. */
+    MSGS_SIG = "";
   }
   function chatMsgsHtml(msgs) {
     return msgs.map(function (x) {
@@ -2069,6 +2480,14 @@
           icon(x.call.type === "video" ? "video" : "phone") + " " + esc(label) + esc(dur) + "</div>";
       }
       var inner = "";
+      /* v0.9.4: la cita viaja dentro del mensaje; tocarla salta a
+       * la burbuja original (si está fuera de la ventana pintada,
+       * la ventana se abre hasta incluirla). */
+      if (x.quote && x.quote.id) {
+        var qm = memberOf(x.quote.from);
+        inner += '<button class="msg-quote" data-action="quote-jump" data-msg-id="' + esc(x.quote.id) + '" data-testid="msg-quote">' +
+          "<b>" + esc(qm.name) + "</b><span>" + esc(x.quote.text || (x.quote.photo ? t("photoMsg") : "")) + "</span></button>";
+      }
       if (x.media && x.media.kind === "video") {
         MSG_MEDIA[x.id] = x.media;
         inner += '<div class="msg-video" data-testid="msg-video" data-action="msg-video-open" data-msg-id="' + x.id + '">' +
@@ -2080,6 +2499,7 @@
         ' <button class="retry-btn" data-action="msg-retry" data-msg-id="' + esc(x.id) + '" data-email="' + esc(x.to) + '">' + esc(t("retry")) + "</button></span>";
       else if (x.pending) inner += '<span class="msg-status" data-testid="msg-status">' + esc(t("sendingMsg")) + "</span>";
       return '<div class="bubble ' + (x.from === ME.email ? "me" : "them") + (x.pending ? " pending" : "") + (x.failed ? " failed" : "") + '"' +
+        ' data-msg-id="' + esc(x.id) + '"' +
         (x.failed ? ' data-testid="msg-failed-bubble"' : (x.pending ? ' data-testid="msg-pending"' : ' data-testid="msg"')) + ">" + inner + "</div>" +
         (x.from === ME.email && x.seen ? '<div class="msg-seen" data-testid="msg-seen">' + icon("check") + icon("check") + "</div>" : "");
     }).join("");
@@ -2098,7 +2518,31 @@
     Drive.getMessagesLive(ME.email, other).then(function (msgs) {
       var box2 = $("#chat-msgs");
       if (!box2 || CHAT_OPEN !== other) return;
-      box2.innerHTML = chatMsgsHtml(msgs);
+      CHAT_MSGS[other] = msgs;
+      /* v0.9.4 (listas ventana): del historial solo se pinta la
+       * COLA (CHAT_SHOWN, 60 por defecto); «Ver anteriores» abre
+       * la ventana hacia atrás. La cola siempre va entera: un
+       * mensaje nuevo nunca queda fuera. */
+      var shown = CHAT_SHOWN[other] || 60;
+      var slice = msgs.slice(Math.max(0, msgs.length - shown));
+      var html = (msgs.length > slice.length
+        ? '<button class="chat-earlier" data-action="chat-earlier" data-testid="chat-earlier">' + esc(t("loadEarlier")) + "</button>" : "") +
+        chatMsgsHtml(slice);
+      box2.innerHTML = html;
+      /* v0.9.4: salto a un mensaje citado — si el original quedó
+       * fuera de la ventana, se abre la ventana entera y se
+       * repinta una sola vez antes de saltar. */
+      if (CHAT_JUMP_ID) {
+        var target = box2.querySelector('[data-msg-id="' + CHAT_JUMP_ID + '"]');
+        if (!target && msgs.length > slice.length) {
+          CHAT_SHOWN[other] = msgs.length;
+          box2.innerHTML = chatMsgsHtml(msgs);
+          target = box2.querySelector('[data-msg-id="' + CHAT_JUMP_ID + '"]');
+        }
+        if (target) flashBubble(target);
+        CHAT_JUMP_ID = null;
+        return;
+      }
       /* v0.9.2 (Frente 6): la caja del chat vive FUERA de
        * #chat-msgs (hermana), así que repintar los mensajes nunca
        * la toca; y si el usuario está escribiendo un borrador, no
@@ -2108,6 +2552,32 @@
       var typing = !!(input && document.activeElement === input && (input.value || "").length > 0);
       if (nearBottom && !typing) window.scrollTo(0, document.body.scrollHeight);
     });
+  }
+  /* v0.9.4: salto visual a una burbuja (cita): se centra y se
+   * marca un instante con un anillo violeta (solo box-shadow). */
+  function flashBubble(b) {
+    try { b.scrollIntoView({ block: "center", behavior: "smooth" }); } catch (e) { b.scrollIntoView(); }
+    b.classList.add("flash");
+    setTimeout(function () { b.classList.remove("flash"); }, 1300);
+  }
+  function jumpToMessage(id) {
+    var box = $("#chat-msgs");
+    var b = box && box.querySelector('[data-msg-id="' + id + '"]');
+    if (b) { flashBubble(b); return; }
+    CHAT_JUMP_ID = id;
+    if (CHAT_OPEN) paintChatMessages(CHAT_OPEN);
+  }
+  /* v0.9.4: la cita en curso se enseña sobre la barra del chat
+   * (nombre + extracto) y se puede cancelar; al enviar viaja
+   * dentro del mensaje. */
+  function paintQuoteBar() {
+    var z = $("#quote-bar");
+    if (!z) return;
+    if (!CHAT_QUOTE) { z.innerHTML = ""; return; }
+    var m = memberOf(CHAT_QUOTE.from);
+    z.innerHTML = '<div class="quote-bar" data-testid="quote-bar"><div class="qb-tx"><b>' + esc(m.name) + "</b><span>" +
+      esc(CHAT_QUOTE.text || t("photoMsg")) + "</span></div>" +
+      '<button class="rm-inline" data-action="quote-cancel" aria-label="×">×</button></div>';
   }
   function paintChatPresence(other) {
     var el = $("#chat-presence");
@@ -2124,6 +2594,7 @@
     LAST_VIEW = function () { renderChat(other, false); };
     NOTIF_OPEN = false;
     CHAT_OPEN = other;
+    CHAT_QUOTE = null;
     if (freshNav !== false) NAV.push(function () { showTab("messages"); });
     var m = memberOf(other);
     $("#content").innerHTML = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
@@ -2134,7 +2605,15 @@
       '<button class="icon-btn" data-action="call-video" data-email="' + esc(other) + '" data-testid="call-video-btn" title="' + esc(t("callVideo")) + '">' + icon("video") + "</button>" +
       "</div></div>" +
       '<div id="chat-msgs"></div>' +
+      '<div id="quote-bar"></div>' +
       '<div id="chat-bar-zone">' + chatBarHtml(other) + "</div>";
+    /* v0.9.4: el borrador de ESTA conversación se restaura al
+     * abrir (la pintura de mensajes nunca toca la barra). */
+    var draft = draftGet("chat", other);
+    if (draft) {
+      var inp0 = $("[data-testid='chat-input']");
+      if (inp0) inp0.value = draft;
+    }
     paintChatPresence(other);
     paintChatMessages(other);
     window.scrollTo(0, document.body.scrollHeight);
@@ -2624,11 +3103,32 @@
           (cur === o[0] ? "active" : "") + '">' + esc(t(o[1])) + "</button>";
       }).join("") + "</div></div>";
   }
+  /* v0.9.4: «Guardados» — mi colección privada de posts. La lista
+   * de ids vive SOLO en mi documento; las tarjetas se resuelven
+   * desde los posts que ya conozco (feed/muros). */
+  function renderSaved(freshNav) {
+    SAVED_OPEN = true;
+    LAST_VIEW = function () { renderSaved(false); };
+    NOTIF_OPEN = false;
+    if (freshNav !== false) NAV.push(function () { renderMyProfile(true); });
+    var ids = MY_EXTRAS ? MY_EXTRAS.savedPosts.slice() : [];
+    soft(Drive.getSavedPosts ? Drive.getSavedPosts(ME.email, ids) : Promise.resolve([]), []).then(function (posts) {
+      if (!SAVED_OPEN) return;
+      var html = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
+        '<h2 class="sec" data-testid="saved-view">' + icon("bookmark") + " " + esc(t("savedPosts")) + "</h2>";
+      html += (posts && posts.length) ? posts.map(postCard).join("") : emptyState("bookmark", t("savedEmpty"));
+      $("#content").innerHTML = html;
+      paintPresenceBulbs();
+      window.scrollTo(0, 0);
+    });
+  }
   function renderMyProfile(fromNav) {
     LAST_VIEW = function () { renderMyProfile(true); };
     if (!fromNav) TAB = "profile";
-    Promise.all([soft(Drive.getWall(ME.email, ME.email), []), soft(Drive.getAlbums(ME.email, ME.email), []), soft(Drive.getFriends(ME.email), [])])
+    Promise.all([soft(Drive.getWall(ME.email, ME.email), []), soft(Drive.getAlbums(ME.email, ME.email), []), soft(Drive.getFriends(ME.email), []),
+                 MY_EXTRAS ? Promise.resolve(MY_EXTRAS) : soft(Drive.getMyExtras ? Drive.getMyExtras(ME.email) : Promise.resolve(null), null)])
       .then(function (res) {
+        if (res[3]) MY_EXTRAS = res[3];
         var wall = res[0] || [], albums = res[1] || [], friends = res[2];
         FRIENDS_LIST = friends || [];
         var html = '<div class="card profile-head" data-testid="my-profile">' +
@@ -2658,6 +3158,10 @@
           '<div class="card" style="margin-top:12px"><div class="field"><label>' + esc(t("albumName")) + '</label>' +
           '<input data-testid="album-name" placeholder="' + esc(t("albumName")) + '"></div>' +
           '<button class="btn small" data-action="album-create">' + icon("plusCircle") + " " + esc(t("newAlbum")) + "</button></div>";
+        /* v0.9.4: «Guardados», mi colección privada de posts. */
+        html += '<h2 class="sec">' + esc(t("savedPosts")) + "</h2>" +
+          '<button class="btn ghost small" data-action="saved-open" data-testid="saved-open">' + icon("bookmark") + " " +
+          esc(t("savedPosts")) + " (" + (MY_EXTRAS ? MY_EXTRAS.savedPosts.length : 0) + ")</button>";
         /* v0.6: los Ajustes YA NO viven al final de Perfil — tienen
          * su propia pestaña (engranaje) en la barra inferior. */
         $("#content").innerHTML = html;
@@ -2771,6 +3275,11 @@
       '<div><div style="font-weight:800">' + esc(ME.name) + '</div><div class="ph">' + (ME.username ? "@" + esc(ME.username) + " · " : "") + esc(ME.email) + "</div></div></div>" +
       '<div class="field"><label>' + esc(t("name")) + '</label><input data-testid="set-name" value="' + esc(ME.name) + '"></div>' +
       '<div class="field"><label>' + esc(t("phrase")) + '</label><input data-testid="set-phrase" value="' + esc(ME.phrase || "") + '"></div>' +
+      /* v0.9.4: mi fecha de nacimiento (vive en MIS datos propios;
+       * es la que usan los avisos de cumpleaños de mis amigos). */
+      '<div class="field"><label>' + esc(t("birthdateLabel")) + '</label><div style="display:flex;gap:8px">' +
+      '<input type="date" data-testid="set-birthdate" value="' + esc((MY_EXTRAS && MY_EXTRAS.birthdate) || "") + '" style="flex:1">' +
+      '<button class="btn ghost small" data-action="birthdate-save">' + esc(t("save")) + "</button></div></div>" +
       '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost small" data-action="avatar-change">' + icon("image") + " " + esc(t("changePhoto")) + "</button>" +
       '<button class="btn ghost small" data-action="cover-change">' + icon("image") + " " + esc(t("changeCover")) + "</button>" +
       '<button class="btn small" data-action="settings-save-profile" data-testid="settings-save">' + esc(t("save")) + "</button></div></div>";
@@ -2805,7 +3314,8 @@
       prefRow("notif", "friendPosts", "notifFriendPosts") +
       prefRow("notif", "requests", "notifRequests") +
       prefRow("notif", "likesComments", "notifLikesComments") +
-      prefRow("notif", "adminAnnouncements", "notifAnnouncements") + "</div>";
+      prefRow("notif", "adminAnnouncements", "notifAnnouncements") +
+      prefRow("notif", "birthdays", "notifBirthdays") + "</div>";
     /* Acceso (v0.7) */
     html += accessCardHtml();
     /* Mi espacio (v0.8): mi contenido vive en MI Google Drive. */
@@ -2834,7 +3344,7 @@
       '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost small" data-action="rules-open" data-testid="rules-btn">' + icon("book") + " " + esc(t("rulesTitle")) + "</button>" +
       (ME.email !== ADMIN ? '<button class="btn ghost small" data-action="open-chat" data-email="' + esc(ADMIN) + '">' + icon("shield") + " " + esc(t("contactAdmin")) + "</button>" : "") + "</div>" +
       '<div id="rules-zone"></div>' +
-      '<p class="empty" style="padding-top:10px">Jared\'s Scrolling · v0.9.3</p></div>';
+      '<p class="empty" style="padding-top:10px">Jared\'s Scrolling · v0.9.4</p></div>';
     /* v0.9.3: Ajustes YA NO enlaza al panel Admin — su única casa
      * es la entrada destacada de MI perfil (redistribución
      * aprobada). Para un no-admin nunca existió (iba guardado). */
@@ -2935,6 +3445,16 @@
     });
   }
   document.addEventListener("click", function (e) {
+    /* v0.9.4: el clic sintético tras un long-press cae sobre el
+     * elemento presionado: solo ese clic se traga (una vez). Un
+     * clic en cualquier otro sitio — la hoja, por ejemplo — pasa
+     * siempre y limpia la marca. */
+    if (LP_SUPPRESS) {
+      var swallow = LP_SUPPRESS === true ||
+        (e.target && e.target.closest && LP_SUPPRESS.contains && LP_SUPPRESS.contains(e.target));
+      LP_SUPPRESS = false;
+      if (swallow) return;
+    }
     var el = e.target.closest("[data-action]");
     if (!el) return;
     var action = el.getAttribute("data-action");
@@ -3023,6 +3543,7 @@
         var pid = currentPostId(el);
         flipPostChipLocal(pid, null);
         chipPop(el, "❤️");
+        haptic("light");
         Drive.toggleLike(ME.email, pid).then(function (post) {
           if (post) { POST_CACHE[pid] = post; syncPostChips(post); }
         }, function () {
@@ -3036,6 +3557,7 @@
         var emoji2 = el.getAttribute("data-emoji");
         flipPostChipLocal(pid2, emoji2);
         chipPop(el, emoji2);
+        haptic("light");
         Drive.toggleReaction(ME.email, pid2, emoji2).then(function (post) {
           if (post) { POST_CACHE[pid2] = post; syncPostChips(post); }
         }, function () {
@@ -3087,6 +3609,10 @@
           if (commentDraft.photo) opts.photo = commentDraft.photo;
         }
         if (!text && !opts.photo) break;
+        /* v0.9.4: enviado → el borrador persistido de este post se
+         * borra y la háptica marca el envío. */
+        draftSet("comment", pidC, "");
+        haptic("light");
         /* v0.6: pintado optimista al instante (eco del adaptador);
          * la confirmación llega en segundo plano. */
         commentDraft = { postId: null, parentId: null, replyName: "", photo: null };
@@ -3157,10 +3683,19 @@
         var textP = (ta.value || "").trim();
         var locEl = $("[data-testid='post-location']");
         var loc = locEl ? (locEl.value || "").trim() : "";
+        /* v0.9.4: encuesta — 2–4 opciones con texto y la pregunta
+         * (el texto del post) obligatoria. */
+        var pollData = null;
+        if (publishDraft.pollOn) {
+          var popts = (publishDraft.pollOptions || []).map(function (o) { return (o || "").trim(); }).filter(Boolean);
+          if (popts.length < 2) { toast(t("pollNeedsTwo")); break; }
+          if (!textP) { toast(t("pollNeedsQuestion")); break; }
+          pollData = { options: popts };
+        }
         if (!textP && !publishDraft.photos.length && !publishDraft.video) break;
         var draftData = { text: textP, photos: publishDraft.photos.slice(), location: loc,
-                          video: publishDraft.video || null };
-        publishDraft = { photos: [], albumId: null, text: "", location: "" };
+                          video: publishDraft.video || null, poll: pollData };
+        publishDraft = { photos: [], albumId: null, text: "", location: "", pollOn: false, pollOptions: ["", ""] };
         /* v0.6: el post se pinta AL INSTANTE en el feed como
          * pendiente (PENDING_POSTS); la confirmación llega por el
          * evento postEcho y, si falla, queda marcado con reintento. */
@@ -3481,13 +4016,120 @@
         var txt = (inp.value || "").trim();
         if (!txt) break;
         inp.value = "";
+        /* v0.9.4: la cita en curso viaja dentro del mensaje; el
+         * borrador persistido se borra; háptica de envío. */
+        var sendOpts = {};
+        if (CHAT_QUOTE) { sendOpts.quote = CHAT_QUOTE; CHAT_QUOTE = null; paintQuoteBar(); }
+        draftSet("chat", other, "");
+        haptic("light");
         /* v0.6: la burbuja se pinta AL INSTANTE como «enviando»
          * (eco optimista) y se confirma en segundo plano; la vista
          * ya no se reconstruye esperando a la red. */
-        Drive.sendMessage(ME.email, other, txt).then(function () {
+        Drive.sendMessage(ME.email, other, txt, sendOpts).then(function () {
           paintChatMessages(other);
         });
         paintChatMessages(other);
+        break;
+      }
+      /* ================= v0.9.4: acciones nuevas ================= */
+      case "sheet-close": closeSheet(); break;
+      case "msg-reply": {
+        var mid = el.getAttribute("data-msg-id");
+        var qmsg = (CHAT_MSGS[CHAT_OPEN] || []).filter(function (x) { return x.id === mid; })[0];
+        closeSheet();
+        if (qmsg) {
+          CHAT_QUOTE = { id: qmsg.id, from: qmsg.from,
+                         text: (qmsg.text || "").slice(0, 140),
+                         photo: qmsg.photo ? 1 : 0 };
+          paintQuoteBar();
+          var ci = $("[data-testid='chat-input']");
+          if (ci) ci.focus();
+        }
+        break;
+      }
+      case "quote-cancel": CHAT_QUOTE = null; paintQuoteBar(); break;
+      case "quote-jump": jumpToMessage(el.getAttribute("data-msg-id")); break;
+      case "chat-earlier": {
+        if (CHAT_OPEN) {
+          CHAT_SHOWN[CHAT_OPEN] = (CHAT_SHOWN[CHAT_OPEN] || 60) + 60;
+          paintChatMessages(CHAT_OPEN);
+        }
+        break;
+      }
+      case "feed-more": appendFeedChunk(); break;
+      case "msgs-more": appendMsgsChunk(); break;
+      case "conv-pin": case "conv-unpin": case "conv-archive": case "conv-unarchive": {
+        var cEmail = el.getAttribute("data-email");
+        closeSheet();
+        if (!cEmail || !MY_EXTRAS) break;
+        var cl = MY_EXTRAS.chatLists || { pinned: [], archived: [] };
+        var pin = cl.pinned.slice(), arc = cl.archived.slice();
+        if (action === "conv-pin") { if (pin.indexOf(cEmail) < 0) pin.push(cEmail); }
+        if (action === "conv-unpin") pin = pin.filter(function (e) { return e !== cEmail; });
+        if (action === "conv-archive") { if (arc.indexOf(cEmail) < 0) arc.push(cEmail); }
+        if (action === "conv-unarchive") arc = arc.filter(function (e) { return e !== cEmail; });
+        Drive.updateMyExtras(ME.email, { chatLists: { pinned: pin, archived: arc } })
+          .then(function (ex) {
+            MY_EXTRAS = ex;
+            if (TAB === "messages" && !CHAT_OPEN) paintMessages();
+          }).catch(function () { toast(t("genericError")); });
+        break;
+      }
+      case "archived-toggle": ARCHIVED_OPEN = !ARCHIVED_OPEN; paintMessages(); break;
+      case "post-save": {
+        var pidS = currentPostId(el);
+        if (!pidS || !MY_EXTRAS) break;
+        var saved = MY_EXTRAS.savedPosts.slice();
+        var wasSaved = saved.indexOf(pidS) >= 0;
+        saved = wasSaved ? saved.filter(function (x) { return x !== pidS; }) : saved.concat([pidS]);
+        haptic("light");
+        Drive.updateMyExtras(ME.email, { savedPosts: saved }).then(function (ex) {
+          MY_EXTRAS = ex;
+          /* Parcheo en sitio: solo la clase del chip tocado. */
+          var cardS = el.closest("[data-post-id]");
+          var chipS = cardS && cardS.querySelector('[data-action="post-save"]');
+          if (chipS) chipS.classList.toggle("on", !wasSaved);
+          if (SAVED_OPEN) renderSaved(false);
+          toast(t(wasSaved ? "saveRemoved" : "savedOk"));
+        }).catch(function () { toast(t("genericError")); });
+        break;
+      }
+      case "poll-vote": {
+        var cardV = el.closest("[data-post-id]");
+        if (!cardV) break;
+        var pidV = cardV.getAttribute("data-post-id");
+        var idxV = parseInt(el.getAttribute("data-idx"), 10);
+        haptic("light");
+        Drive.votePoll(ME.email, pidV, idxV).then(function () {
+          patchPollBlock(pidV);
+        }).catch(function () { toast(t("genericError")); });
+        break;
+      }
+      case "saved-open": renderSaved(true); break;
+      case "poll-toggle":
+        publishDraft.pollOn = !publishDraft.pollOn;
+        if (!publishDraft.pollOptions) publishDraft.pollOptions = ["", ""];
+        renderPublish();
+        break;
+      case "poll-opt-add":
+        publishDraft.pollOptions = publishDraft.pollOptions || ["", ""];
+        if (publishDraft.pollOptions.length < 4) { publishDraft.pollOptions.push(""); renderPublish(); }
+        break;
+      case "poll-opt-del": {
+        var di = parseInt(el.getAttribute("data-idx"), 10);
+        if (publishDraft.pollOptions && publishDraft.pollOptions.length > 2) {
+          publishDraft.pollOptions.splice(di, 1);
+          renderPublish();
+        }
+        break;
+      }
+      case "birthdate-save": {
+        var bInp = $("[data-testid='set-birthdate']");
+        var bVal = bInp ? (bInp.value || "") : "";
+        Drive.updateMyExtras(ME.email, { birthdate: bVal || null }).then(function (ex) {
+          MY_EXTRAS = ex;
+          toast(t("savedOk"));
+        }).catch(function () { toast(t("genericError")); });
         break;
       }
       case "msg-retry": {
@@ -3775,6 +4417,8 @@
       }
     }
   });
+  /* v0.9.4: tocar el velo cierra la hoja inferior. */
+  $("#sheet-veil").addEventListener("click", function (e) { if (e.target === this) closeSheet(); });
   $("#btn-search").addEventListener("click", function () { if (ME) renderSearch(); });
   $("#btn-bell").addEventListener("click", function () { if (ME) renderNotifications(); });
   $("#btn-signin").addEventListener("click", function () {

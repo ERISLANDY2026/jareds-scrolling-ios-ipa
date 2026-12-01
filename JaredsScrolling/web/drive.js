@@ -166,6 +166,48 @@
     return "jsstream://file/" + encodeURIComponent(media.fileId);
   }
 
+  /* ================= v0.9.4: datos propios en MI documento =========
+   * Cuatro cosas que son SOLO mías y viven en mi propio registro de
+   * miembro (nadie más las escribe; las reglas ya dejan a cada quien
+   * escribir su documento): mi fecha de nacimiento (cumpleaños), mis
+   * posts guardados, mis listas de chats (fijados/archivados) y mis
+   * votos en encuestas (un voto por miembro y post, por construcción:
+   * la clave es el post). Forma canónica con valores por defecto. */
+  function emptyExtras() {
+    return { birthdate: null, savedPosts: [], chatLists: { pinned: [], archived: [] }, pollVotes: {} };
+  }
+  function extrasFrom(src) {
+    var ex = emptyExtras();
+    if (!src) return ex;
+    if (typeof src.birthdate === "string" && src.birthdate) ex.birthdate = src.birthdate;
+    if (Array.isArray(src.savedPosts)) {
+      ex.savedPosts = src.savedPosts.filter(function (x) { return typeof x === "string"; });
+    }
+    if (src.chatLists) {
+      if (Array.isArray(src.chatLists.pinned)) {
+        ex.chatLists.pinned = src.chatLists.pinned.filter(function (x) { return typeof x === "string"; });
+      }
+      if (Array.isArray(src.chatLists.archived)) {
+        ex.chatLists.archived = src.chatLists.archived.filter(function (x) { return typeof x === "string"; });
+      }
+    }
+    if (src.pollVotes && typeof src.pollVotes === "object") {
+      Object.keys(src.pollVotes).forEach(function (k) {
+        var v = src.pollVotes[k];
+        if (typeof v === "number" && v >= 0 && v < 16) ex.pollVotes[k] = v;
+      });
+    }
+    return ex;
+  }
+  /* Encuesta válida de un post: 2–4 opciones con texto. Devuelve la
+   * forma a guardar o null si no hay encuesta que valga. */
+  function cleanPoll(data) {
+    if (!data || !Array.isArray(data.options)) return null;
+    var opts = data.options.map(function (o) { return String(o || "").trim(); }).filter(Boolean);
+    if (opts.length < 2 || opts.length > 4) return null;
+    return { options: opts };
+  }
+
   /* ============================ MockDrive ============================== */
   var LS_NET = "js_network_v1";
   var LS_SESSION = "js_session";
@@ -679,6 +721,10 @@
     var post = { id: uid("post"), author: me, text: text, photos: photos,
                  location: (data.location || "").trim() || null,
                  ts: Date.now(), likes: [], reactions: {}, comments: [], deleted: false, edited: false };
+    /* v0.9.4: encuesta simple (2–4 opciones); el texto del post es
+     * la pregunta y los votos viven en el registro de cada votante. */
+    var poll = cleanPoll(data.poll);
+    if (poll) post.poll = poll;
     /* v0.8 (demo): los medios se «registran» en el Drive simulado
      * del autor y el post lleva las referencias, como en real. */
     var media = photos.map(function (src) {
@@ -820,7 +866,10 @@
     if (this._blockedEither(me, to)) return Promise.reject(new Error("BLOCKED"));
     var msg = { id: uid("m"), from: me, to: to, text: text || "", ts: Date.now(),
                 photo: opts.photo || null, audio: opts.audio || null,
-                call: opts.call || null, seen: false };
+                call: opts.call || null, seen: false,
+                /* v0.9.4: cita al responder (campo extra del mensaje;
+                 * la regla de creación no restringe campos). */
+                quote: opts.quote || null };
     /* v0.8 (demo): el adjunto vive en Mensajes/<destinatario> del
      * Drive simulado del remitente; el mensaje lleva la referencia. */
     if (opts.video) {
@@ -1271,6 +1320,94 @@
     }
     this._save();
     return Promise.resolve(this._publicMember(m));
+  };
+  /* v0.9.4: mis datos propios (ver emptyExtras). En la demo viven en
+   * mi registro de miembro simulado, igual que en producción. */
+  MockDrive.prototype.getMyExtras = function (me) {
+    return Promise.resolve(extrasFrom(this.state.members[me] || {}));
+  };
+  MockDrive.prototype.updateMyExtras = function (me, patch) {
+    var m = this.state.members[me];
+    if (!m) return Promise.reject(new Error("MEMBER_NOT_FOUND"));
+    var ex = extrasFrom(m);
+    patch = patch || {};
+    ["birthdate", "savedPosts", "chatLists", "pollVotes"].forEach(function (k) {
+      if (patch[k] !== undefined) ex[k] = patch[k];
+    });
+    var clean = extrasFrom(ex);
+    m.birthdate = clean.birthdate; m.savedPosts = clean.savedPosts;
+    m.chatLists = clean.chatLists; m.pollVotes = clean.pollVotes;
+    this._save();
+    return Promise.resolve(clean);
+  };
+  /* v0.9.4: resultados de una encuesta, contados en vivo desde los
+   * votos que cada miembro guarda en SU registro (un voto por
+   * miembro y post: la clave del mapa es el post). Síncrono: la
+   * tarjeta lo pinta sin esperas y se parchea al cambiar. */
+  MockDrive.prototype.getPollResults = function (postId) {
+    var counts = [], mine = null, total = 0, me = this._mockMe();
+    var members = this.state.members || {};
+    Object.keys(members).forEach(function (e) {
+      var v = ((members[e] || {}).pollVotes || {})[postId];
+      if (typeof v === "number") {
+        counts[v] = (counts[v] || 0) + 1; total++;
+        if (e === me) mine = v;
+      }
+    });
+    return { counts: counts, mine: mine, total: total };
+  };
+  MockDrive.prototype.votePoll = function (me, postId, idx) {
+    var m = this.state.members[me];
+    if (!m) return Promise.reject(new Error("MEMBER_NOT_FOUND"));
+    var votes = {};
+    var cur = m.pollVotes || {};
+    Object.keys(cur).forEach(function (k) { votes[k] = cur[k]; });
+    votes[postId] = idx;
+    var self = this;
+    return this.updateMyExtras(me, { pollVotes: votes }).then(function () {
+      return self.getPollResults(postId);
+    });
+  };
+  /* v0.9.4: posts guardados («Guardados» de mi perfil): se resuelven
+   * desde los posts que ya conozco, en el orden de mis marcas. */
+  MockDrive.prototype.getSavedPosts = function (me, ids) {
+    var byId = {};
+    (this.state.posts || []).forEach(function (p) { if (!p.deleted) byId[p.id] = p; });
+    var out = [];
+    (ids || []).forEach(function (id) { if (byId[id]) out.push(byId[id]); });
+    return Promise.resolve(JSON.parse(JSON.stringify(out)));
+  };
+  /* v0.9.4: cumpleaños de MIS amigos (la fecha vive en su registro
+   * desde el alta; quien no la tenga no aparece). */
+  MockDrive.prototype.getFriendBirthdays = function (me) {
+    if (!this.state.members[me]) return Promise.resolve([]);
+    var self = this;
+    /* Las amistades de la demo viven en los pares de
+     * state.friendships (no hay campo friends en el registro). */
+    return Promise.resolve(this._friendsOf(me).map(function (e) {
+      var f = self.state.members[e];
+      return f && f.birthdate ? { email: e, birthdate: f.birthdate } : null;
+    }).filter(Boolean));
+  };
+  /* v0.9.4: aviso de cumpleaños en MI buzón, una vez por amigo y
+   * año (marca del día en el propio aviso), respetando mi
+   * preferencia «birthdays» de Ajustes. */
+  MockDrive.prototype.notifyBirthday = function (me, friendEmail) {
+    var m = this.state.members[me];
+    if (!m) return Promise.resolve(false);
+    if (m.notifPrefs && m.notifPrefs.birthdays === false) return Promise.resolve(false);
+    var now = new Date();
+    var stamp = now.getFullYear() + "-" + now.getMonth() + "-" + now.getDate();
+    var dup = (this.state.notifications[me] || []).some(function (n) {
+      return n.type === "birthday" && n.from === friendEmail && n.bdayStamp === stamp;
+    });
+    if (dup) return Promise.resolve(false);
+    var list = this.state.notifications[me] = this.state.notifications[me] || [];
+    list.push({ id: uid("n"), type: "birthday", from: friendEmail, postId: null,
+                text: "", ts: Date.now(), read: false, bdayStamp: stamp });
+    if (list.length > 100) this.state.notifications[me] = list.slice(list.length - 100);
+    this._save();
+    return Promise.resolve(true);
   };
   MockDrive.prototype.notifySelf = function (me, evt) {
     var m = this.state.members[me];
@@ -2104,6 +2241,10 @@
                  photos: photos.slice(), photoCount: photos.length,
                  likes: [], reactions: {}, comments: [], edited: false, deleted: false };
     if (data.video) post.video = { duration: data.video.duration || 0, poster: data.video.poster || null };
+    /* v0.9.4: encuesta simple (2–4 opciones); el texto del post es
+     * la pregunta y cada voto vive en el documento del votante. */
+    var poll = cleanPoll(data.poll);
+    if (poll) post.poll = poll;
     /* v0.8: los ORIGINALES suben a MI Publicado/posts (mi Drive,
      * mi cuota) y el documento de Firestore lleva las referencias
      * (media[].fileId). El portero ya no recibe archivos. */
@@ -2139,7 +2280,7 @@
                 id: post.id, author: me, text: post.text || "",
                 location: post.location || null, ts: post.ts,
                 thumbs: thumbs, photoCount: photos.length,
-                media: media, videoPoster: poster,
+                media: media, videoPoster: poster, poll: post.poll || null,
                 likes: [], reactions: {}, comments: [],
                 edited: false, deleted: false
               });
@@ -2615,7 +2756,7 @@
       var convId0 = window.JSRealtime.convId(me, to);
       var echo = { id: uid("m"), from: me, to: to, text: text || "",
                    photo: opts.photo || null, audio: opts.audio || null,
-                   call: opts.call || null,
+                   call: opts.call || null, quote: opts.quote || null,
                    ts: Date.now(), seen: false, pending: false, failed: true, _echo: true };
       (this._echoMsgs[convId0] = this._echoMsgs[convId0] || []).push(echo);
       this._emit({ kind: "messages", convId: convId0 });
@@ -2624,6 +2765,10 @@
     var msg = { id: uid("m"), from: me, to: to, text: text || "",
                 photo: opts.photo || null, audio: opts.audio || null,
                 call: opts.call || null,
+                /* v0.9.4: cita al responder — campo extra del mensaje;
+                 * el transporte lo escribe entero y la regla de
+                 * creación no restringe campos (verificado). */
+                quote: opts.quote || null,
                 ts: Date.now(), seen: false,
                 participants: [me, to] };
     if (opts.photo || opts.video) {
@@ -2935,7 +3080,8 @@
   /* Mapa tipo de aviso → preferencia de Ajustes que lo gobierna. */
   var NOTIF_TYPE_PREF = { message: "messages", call: "calls", friend_post: "friendPosts",
     request: "requests", request_accepted: "requests", like: "likesComments",
-    reaction: "likesComments", comment: "likesComments", announcement: "adminAnnouncements" };
+    reaction: "likesComments", comment: "likesComments", announcement: "adminAnnouncements",
+    birthday: "birthdays" };
   GoogleDriveAdapter.prototype._filterNotifs = function (me, items) {
     var mine = this._memberCache[me];
     var prefs = (mine && mine.notifPrefs) || {};
@@ -2955,6 +3101,132 @@
       self._mirrorMember();
       return res.member;
     });
+  };
+  /* ================= v0.9.4: mis datos propios =================
+   * Viven en MI documento de miembro de Firestore (merge sobre mi
+   * propio doc: las reglas ya lo permiten, sin tocar el servidor) y
+   * se reflejan al instante en las copias locales (_myExtrasRt, el
+   * doc crudo del directorio y una caché localStorage de arranque)
+   * para que el espejo (_mirrorMember, que reescribe mi documento
+   * ENTERO con su lista fija de campos) jamás los pise con valores
+   * viejos: el espejo los lee de _extrasKnown y los lleva consigo. */
+  GoogleDriveAdapter.prototype._extrasLsKey = function () {
+    return "js_myextras_v1_" + (this._me || "");
+  };
+  GoogleDriveAdapter.prototype._extrasKnown = function () {
+    if (this._myExtrasRt) return this._myExtrasRt;
+    var raw = (this._membersRt || {})[this._me || ""];
+    if (raw && (raw.savedPosts || raw.chatLists || raw.pollVotes || raw.birthdate)) {
+      this._myExtrasRt = extrasFrom(raw);
+      return this._myExtrasRt;
+    }
+    try {
+      var ls = JSON.parse(localStorage.getItem(this._extrasLsKey()) || "null");
+      if (ls) { this._myExtrasRt = extrasFrom(ls); return this._myExtrasRt; }
+    } catch (e) {}
+    return null;
+  };
+  GoogleDriveAdapter.prototype._stashExtras = function (ex) {
+    this._myExtrasRt = ex;
+    try { localStorage.setItem(this._extrasLsKey(), JSON.stringify(ex)); } catch (e) {}
+    var raw = (this._membersRt || {})[this._me || ""];
+    if (raw) {
+      raw.birthdate = ex.birthdate; raw.savedPosts = ex.savedPosts;
+      raw.chatLists = ex.chatLists; raw.pollVotes = ex.pollVotes;
+    }
+  };
+  GoogleDriveAdapter.prototype.getMyExtras = function (me) {
+    var ex = this._extrasKnown();
+    if (ex) return Promise.resolve(extrasFrom(ex));
+    /* Aún no conocidos (primer arranque sin caché): se sirven los
+     * valores por defecto SIN fijarlos; en cuanto el directorio
+     * hable, _extrasKnown los lee de mi documento real. */
+    return Promise.resolve(emptyExtras());
+  };
+  GoogleDriveAdapter.prototype.updateMyExtras = function (me, patch) {
+    var cur = this._extrasKnown() || emptyExtras();
+    var next = extrasFrom(cur);
+    patch = patch || {};
+    var keys = ["birthdate", "savedPosts", "chatLists", "pollVotes"];
+    keys.forEach(function (k) { if (patch[k] !== undefined) next[k] = patch[k]; });
+    next = extrasFrom(next);
+    this._stashExtras(next);
+    if (this._rt) {
+      var write = {};
+      keys.forEach(function (k) { if (patch[k] !== undefined) write[k] = next[k]; });
+      /* La copia local ya manda (optimismo); si la escritura falla,
+       * el espejo posterior lleva igualmente los valores locales. */
+      return this._rt.transport.updateMyMember(write).then(function () { return next; },
+        function () { return next; });
+    }
+    return Promise.resolve(next);
+  };
+  /* v0.9.4: resultados de una encuesta contados en vivo desde los
+   * documentos crudos del directorio (cada voto vive en el doc de
+   * su votante). Síncrono, desde la caché del listener. */
+  GoogleDriveAdapter.prototype.getPollResults = function (postId) {
+    var counts = [], mine = null, total = 0, me = this._me;
+    var docs = this._membersRt || {};
+    Object.keys(docs).forEach(function (e) {
+      var v = ((docs[e] || {}).pollVotes || {})[postId];
+      if (typeof v === "number") {
+        counts[v] = (counts[v] || 0) + 1; total++;
+        if (e === me) mine = v;
+      }
+    });
+    return { counts: counts, mine: mine, total: total };
+  };
+  GoogleDriveAdapter.prototype.votePoll = function (me, postId, idx) {
+    var cur = this._extrasKnown() || emptyExtras();
+    var votes = {};
+    Object.keys(cur.pollVotes).forEach(function (k) { votes[k] = cur.pollVotes[k]; });
+    votes[postId] = idx;
+    var self = this;
+    return this.updateMyExtras(me, { pollVotes: votes }).then(function () {
+      return self.getPollResults(postId);
+    });
+  };
+  /* v0.9.4: posts guardados resueltos desde las cachés de posts que
+   * ya conozco (feed, muro, todos): un guardado es siempre un post
+   * que pude ver, así que su tarjeta está en alguna de ellas. */
+  GoogleDriveAdapter.prototype.getSavedPosts = function (me, ids) {
+    var out = [];
+    var self = this;
+    (ids || []).forEach(function (id) {
+      var p = self._fsPost(id);
+      if (p && !p.deleted) out.push(p);
+    });
+    return Promise.resolve(out);
+  };
+  /* v0.9.4: cumpleaños de MIS amigos (la fecha vive en el documento
+   * de cada miembro desde el alta de la v0.9.4; los documentos
+   * anteriores no la traen y esos amigos no aparecen hasta que la
+   * fijen en sus Ajustes). */
+  GoogleDriveAdapter.prototype.getFriendBirthdays = function (me) {
+    var docs = this._membersRt || {};
+    var mine = docs[me] || {};
+    var friends = mine.friends || this._friendsCache || [];
+    var out = [];
+    (friends || []).forEach(function (e) {
+      var d = docs[e];
+      if (d && d.birthdate) out.push({ email: e, birthdate: d.birthdate });
+    });
+    return Promise.resolve(out);
+  };
+  /* v0.9.4: aviso de cumpleaños en MI buzón con id determinista
+   * (bday_<amigo>_<año>): una vez por amigo y año aunque lo pidan
+   * dos aparatos, y respetando mi preferencia «birthdays». */
+  GoogleDriveAdapter.prototype.notifyBirthday = function (me, friendEmail) {
+    var mine = this._memberCache[me];
+    if (mine && mine.notifPrefs && mine.notifPrefs.birthdays === false) return Promise.resolve(false);
+    if (!this._rt) return Promise.resolve(false);
+    var id = "bday_" + String(friendEmail).replace(/[^a-z0-9]/gi, "_") + "_" + new Date().getFullYear();
+    var items = (this._notifCache && this._notifCache.items) || [];
+    if (items.some(function (n) { return n.id === id; })) return Promise.resolve(false);
+    return this._rt.transport.addNotification(me, {
+      id: id, type: "birthday", from: friendEmail, postId: null,
+      text: "", ts: Date.now(), read: false
+    }).then(function () { return true; }, function () { return false; });
   };
   GoogleDriveAdapter.prototype.markNotificationsRead = function (me) {
     /* v0.9.2: marcar leídos es SOLO Firestore (la pata del portero
@@ -3034,6 +3306,16 @@
         tr.onMembers(function (docs) {
           var map = {};
           (docs || []).forEach(function (d) { if (d && d.email) map[d.email] = d; });
+          /* v0.9.4: el directorio ya habló una vez (el espejo puede
+           * escribir sin miedo a pisar datos propios desconocidos) y
+           * mis datos propios se adoptan del documento real si aún
+           * no los conocía este aparato. */
+          self._membersRtSeen = true;
+          var myRawDoc = map[email];
+          if (myRawDoc && !self._myExtrasRt &&
+              (myRawDoc.savedPosts || myRawDoc.chatLists || myRawDoc.pollVotes || myRawDoc.birthdate)) {
+            self._stashExtras(extrasFrom(myRawDoc));
+          }
           var changed = JSON.stringify(Object.keys(map).sort()) !==
                         JSON.stringify(Object.keys(self._membersRt || {}).sort()) ||
                         JSON.stringify(map) !== JSON.stringify(self._membersRt || {});
@@ -3103,6 +3385,8 @@
     if (this._outboxTimer) { clearTimeout(this._outboxTimer); this._outboxTimer = null; }
     if (this._aclTimer) { clearInterval(this._aclTimer); this._aclTimer = null; }
     this._rt = null;
+    /* v0.9.4: los datos propios son de ESTA sesión y cuenta. */
+    this._myExtrasRt = null; this._membersRtSeen = false;
     this._msgCache = {}; this._msgListeners = {}; this._openConv = null;
     this._convCache = null; this._notifCache = null; this._feedCache = null;
     this._wallCache = {}; this._wallListeners = {}; this._allPostsCache = null;
@@ -3268,12 +3552,25 @@
     var known = this._memberCache[me];
     var build = function (m) {
       if (!m) return;
+      /* v0.9.4: el espejo reescribe mi documento ENTERO con su lista
+       * de campos; si aún no conozco mis datos propios (birthdate,
+       * savedPosts, chatLists, pollVotes) y el directorio no ha
+       * hablado ni una primera vez, escribir ahora los pisaría con
+       * valores por defecto. Se espera: el espejo corre de nuevo
+       * con cada cambio del directorio y tras cada acción. */
+      var ex = self._extrasKnown();
+      if (!ex && !self._membersRtSeen) return;
+      ex = ex || emptyExtras();
       self._rt.transport.putMember({
         email: m.email, name: m.name, lastName: m.lastName || "",
         username: m.username || "", phrase: m.phrase || "", photo: m.photo,
         cover: m.cover || null,
         since: m.since, expelled: !!m.expelled, isAdmin: m.email === window.JS_CONFIG.ADMIN_EMAIL,
         privacy: m.privacy || {}, friends: (self._friendsCache || []).slice(),
+        /* v0.9.4: mis datos propios viajan con el espejo para que la
+         * reescritura completa no los borre (ver _extrasKnown). */
+        birthdate: ex.birthdate || m.birthdate || null,
+        savedPosts: ex.savedPosts, chatLists: ex.chatLists, pollVotes: ex.pollVotes,
         /* v0.7: el directorio de Firestore enseña si el miembro ya
          * fijó su contraseña (para la migración), jamás el hash. */
         hasPassword: !!m.hasPassword,
@@ -3397,6 +3694,7 @@
              location: doc.location || null, ts: doc.ts,
              photos: (doc.thumbs || []).slice(), photoCount: doc.photoCount || (doc.thumbs || []).length,
              media: doc.media || null, videoPoster: doc.videoPoster || null,
+             poll: doc.poll || null,
              likes: doc.likes || [], reactions: doc.reactions || {},
              comments: doc.comments || [], edited: !!doc.edited, deleted: !!doc.deleted,
              _thumbs: true };
