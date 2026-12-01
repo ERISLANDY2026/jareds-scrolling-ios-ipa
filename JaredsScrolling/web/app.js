@@ -40,6 +40,7 @@
     pencil: '<path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19z"/><path d="M14.5 6.5l3 3"/>',
     refresh: '<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5"/>',
     chevronLeft: '<path d="M14.5 5 8 12l6.5 7"/>',
+    chevronRight: '<path d="M9.5 5 16 12l-6.5 7"/>',
     lock: '<rect x="5" y="10.5" width="14" height="9.5" rx="2"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/><circle cx="12" cy="15.2" r="1.4"/>',
     pin: '<path d="M12 21s-6.5-5.4-6.5-10.4A6.5 6.5 0 0 1 12 4a6.5 6.5 0 0 1 6.5 6.6C18.5 15.6 12 21 12 21z"/><circle cx="12" cy="10.5" r="2.3"/>',
     folder: '<path d="M3.5 6.5A1.5 1.5 0 0 1 5 5h4l2 2.5h8A1.5 1.5 0 0 1 20.5 9v8.5a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5z"/>',
@@ -870,18 +871,31 @@
 
   /* ---------------- entrada a la app ---------------- */
   function buildTabbar() {
+    /* v0.9.3 — REDISTRIBUCIÓN APROBADA por el dueño (llamada
+     * 2026-12-01): la barra baja a 7 pestañas para TODOS. Orden por
+     * frecuencia de uso: Feed · Reels · Mensajes · Publicar (centro,
+     * elevado, degradado violeta: la acción principal) · Amigos ·
+     * Perfil · Ajustes. El Admin SALE de la barra: vive como entrada
+     * destacada dentro del Perfil del admin y SOLO existe si el
+     * correo de la sesión es el suyo (ver renderMyProfile). El
+     * rótulo se lee SOLO en la pestaña activa; las demás, solo
+     * ícono. Ajustes sigue como pestaña propia (orden suya de la
+     * v0.6: fuera de Perfil, no se revierte). */
     var tabs = [
-      ["feed", "home", t("feed")], ["reels", "video", t("reels")], ["publish", "plusCircle", t("publish")], ["friends", "users", t("friends")],
-      ["messages", "chat", t("messages")], ["profile", "user", t("profile")]
+      ["feed", "home", t("feed")], ["reels", "video", t("reels")], ["messages", "chat", t("messages")],
+      ["publish", "plusCircle", t("publish")], ["friends", "users", t("friends")],
+      ["profile", "user", t("profile")], ["settings", "gear", t("settings")]
     ];
-    if (ME.email === ADMIN) tabs.push(["admin", "shield", t("admin")]);
-    /* v0.6: los Ajustes viven en su propia pestaña con engranaje en
-     * la barra inferior (orden del dueño: fuera de Perfil). */
-    tabs.push(["settings", "gear", t("settings")]);
-    $("#tabbar").innerHTML = tabs.map(function (tb) {
+    var activeIdx = 0;
+    tabs.forEach(function (tb, i) { if (tb[0] === TAB) activeIdx = i; });
+    var html = '<span class="tab-glider" style="transform:translateX(' + (activeIdx * 100) + '%)"></span>';
+    html += tabs.map(function (tb) {
+      var isPub = tb[0] === "publish";
       return '<button data-action="tab" data-tab="' + tb[0] + '" data-testid="tab-' + tb[0] +
-        '" class="' + (TAB === tb[0] ? "active" : "") + '"><span class="ic">' + icon(tb[1]) + "</span>" + esc(tb[2]) + "</button>";
+        '" class="' + (TAB === tb[0] ? "active" : "") + (isPub ? " publish-tab" : "") + '"><span class="ic">' + icon(tb[1]) +
+        '</span><span class="tab-label">' + esc(tb[2]) + "</span></button>";
     }).join("");
+    $("#tabbar").innerHTML = html;
     $("#app-demo-badge").innerHTML = window.JS_IS_DEMO ? '<span class="badge-demo">' + esc(t("demoBadge")) + "</span>" : "";
   }
   /* Fusiona un directorio recién traído con la caché: entra lo
@@ -915,7 +929,7 @@
      * «restaurar» la del usuario anterior y la conversación nueva
      * no aparecía nunca.) Dentro de la sesión, las firmas siguen
      * evitando reconstrucciones como manda el Frente 2. */
-    FEED_SIG = ""; REELS_SIG = ""; MSGS_SIG = ""; VIEW_HTML = {}; POST_CACHE = {};
+    FEED_SIG = ""; REELS_SIG = ""; MSGS_SIG = ""; VIEW_HTML = {}; POST_CACHE = {}; FEED_WARM = false;
     buildTabbar();
     /* v0.5: arranca el tiempo real (si Firebase se resuelve) y el
      * latido de presencia. Si no arranca, la app sigue por el
@@ -1144,12 +1158,46 @@
     else if (tab === "settings") renderSettings();
     else if (tab === "admin") renderAdmin();
     window.scrollTo(0, 0);
+    /* v0.9.3: transición de entrada de la vista (solo transform/
+     * opacity; con «Reducir movimiento» el CSS la apaga). Se aplica
+     * al CONTENEDOR una sola vez por cambio de pestaña: los parcheos
+     * por tarjeta posteriores no la re-disparan. */
+    var c = $("#content");
+    if (c) { c.classList.remove("view-enter"); void c.offsetWidth; c.classList.add("view-enter"); }
   }
   function goBack() { var f = NAV.pop(); if (f) f(); else showTab(TAB); }
 
   /* ---------------- publicaciones ---------------- */
   function adminBadge() {
     return '<span class="tag-admin inline" data-testid="admin-badge">' + icon("shield") + " " + esc(t("adminBadge")) + "</span>";
+  }
+  /* v0.9.3 — estado vacío ILUSTRADO: icono con resplandor dentro de
+   * un anillo con degradado + la frase de siempre (la clase «empty»
+   * y el texto se conservan: nada que los lea cambia). */
+  function emptyState(iconName, text) {
+    return '<div class="empty empty-state"><span class="empty-ic">' + icon(iconName) + '</span>' +
+      '<span class="empty-tx">' + esc(text) + "</span></div>";
+  }
+  /* v0.9.3 — micro-animación de reacción: el chip TOCADO estalla
+   * (pop) y, si es el corazón, suelta partículas violetas. Solo
+   * transform/opacity, partículas fuera tras la animación, y con
+   * «Reducir movimiento» no se crea nada. Se llama SOLO desde el
+   * gesto del usuario (nunca desde un parcheo del listener). */
+  function reducedMotion() {
+    try { return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches); } catch (e) { return false; }
+  }
+  function chipPop(btn, emoji) {
+    if (!btn || reducedMotion()) return;
+    if (!btn.classList.contains("on")) return;
+    btn.classList.remove("pop"); void btn.offsetWidth; btn.classList.add("pop");
+    if (emoji !== "❤️") return;
+    for (var i = 0; i < 6; i++) {
+      var s = document.createElement("span");
+      s.className = "chip-particle p" + i;
+      s.textContent = "•";
+      btn.appendChild(s);
+      (function (el) { setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 720); })(s);
+    }
   }
   function postPhotosHtml(p) {
     var photos = p.photos || [];
@@ -1324,7 +1372,7 @@
     var html = '<div style="display:flex;align-items:center;justify-content:space-between">' +
       '<h2 class="sec">' + esc(t("reels")) + "</h2>" +
       '<button class="btn small" data-action="reel-new" data-testid="reel-new">' + icon("plusCircle") + " " + esc(t("newReel")) + "</button></div>";
-    if (!reels.length) html += '<div class="empty" data-testid="reels-empty">' + esc(t("noReels")) + "</div>";
+    if (!reels.length) html += '<div class="empty empty-state" data-testid="reels-empty"><span class="empty-ic">' + icon("video") + '</span><span class="empty-tx">' + esc(t("noReels")) + "</span></div>";
     html += reels.map(reelCard).join("");
     content.innerHTML = html;
     VIEW_HTML.reels = html;
@@ -1521,6 +1569,7 @@
    * la confirmación del listener pueden reconstruir la vista por
    * un like — la confirmación solo parchea si el DOM difiere. */
   var FEED_SIG = "";
+  var FEED_WARM = false;
   var VIEW_HTML = {};
   function feedSig(posts, groups) {
     return JSON.stringify([
@@ -1542,7 +1591,10 @@
   function setChip(btn, on, count, opts) {
     if (!btn) return;
     opts = opts || {};
-    var wantClass = "chip" + (on ? " on" : "");
+    /* v0.9.3: la clase «pop» de la micro-animación SOBREVIVE a la
+     * sincronización (si no, la confirmación la borraba a mitad de
+     * la animación: la suite lo destapó). */
+    var wantClass = "chip" + (on ? " on" : "") + (btn.classList.contains("pop") ? " pop" : "");
     if (btn.className !== wantClass) btn.className = wantClass;
     var span = btn.querySelector(".n");
     if (opts.always || count > 0) {
@@ -1654,7 +1706,7 @@
     var y = window.scrollY || 0;
     var html = storiesStrip(lastStoryGroups) +
       '<button class="btn ghost small" data-action="refresh" style="margin-bottom:12px">' + icon("refresh") + " " + esc(t("refresh")) + "</button>" +
-      (posts.length ? posts.map(postCard).join("") : '<p class="empty">' + esc(t("noPostsYet")) + "</p>");
+      (posts.length ? posts.map(postCard).join("") : emptyState("article", t("noPostsYet")));
     content.innerHTML = html;
     VIEW_HTML.feed = html;
     FEED_SIG = sig;
@@ -1662,14 +1714,26 @@
     if (y && Math.abs((window.scrollY || 0) - y) > 2) window.scrollTo(0, y);
     refreshBell();
   }
+  /* v0.9.3 — esqueleto con brillo para la PRIMERA espera del feed
+   * (sin foto local ni caché: el arranque en frío de verdad). En
+   * cuanto el dato llega, paintFeed lo sustituye; con caché o foto
+   * local nunca se ve (la pintura instantánea de la v0.9.2 manda). */
+  function paintFeedSkeleton() {
+    var card = '<div class="card skel-card"><div class="skel-row"><span class="skel skel-av"></span>' +
+      '<span class="skel skel-line w40"></span></div><span class="skel skel-media"></span>' +
+      '<span class="skel skel-line w80"></span><span class="skel skel-line w60"></span></div>';
+    $("#content").innerHTML = '<div data-testid="feed-skeleton">' + card + card + "</div>";
+  }
   function renderFeed() {
     /* v0.9.2: quien llama fuera de contexto (una promesa que
      * resuelve tarde, p. ej. publicar una historia) no puede
      * pintar el feed encima de otra vista. */
     if (TAB !== "feed") return;
     LAST_VIEW = renderFeed;
-    paintFeed();
+    if (!FEED_WARM && !VIEW_HTML.feed && !feedPostsMerged().length) paintFeedSkeleton();
+    else paintFeed();
     Promise.all([soft(Drive.getFeed(ME.email), null), soft(Drive.getStories(ME.email), null)]).then(function (res) {
+      FEED_WARM = true;
       if (res[1]) { lastStoryGroups = res[1]; STORIES_KNOWN = true; }
       if (TAB === "feed" && !NAV.length && !EDIT_POST_ID) paintFeed();
     });
@@ -1836,7 +1900,7 @@
         '<div class="sp"><div class="nm">' + esc(r.member.name) + '</div><div class="ph">' + esc(r.member.email) + "</div></div>" +
         '<button class="btn small" data-action="req-accept" data-request-id="' + r.id + '">' + esc(t("accept")) + "</button>" +
         '<button class="btn ghost small" data-action="req-reject" data-request-id="' + r.id + '">' + esc(t("reject")) + "</button></div>";
-    }).join("") : '<p class="empty">' + esc(t("noRequests")) + "</p>";
+    }).join("") : emptyState("users", t("noRequests"));
     html += '<h2 class="sec">' + esc(t("searchPeople")) + "</h2>" +
       '<input class="search-input" data-testid="people-search" placeholder="' + esc(t("searchByAll")) + '">' +
       '<div id="dir-list">' + (dir.length ? dir.map(personRow).join("") : '<p class="empty">' + esc(t("noResults")) + "</p>") + "</div>";
@@ -1844,7 +1908,7 @@
     html += friends.length ? friends.map(function (f) {
       return '<div class="person" data-testid="friend" data-email="' + esc(f.email) + '" data-action="open-profile" data-email-link="' + esc(f.email) + '">' +
         '<img src="' + f.photo + '" alt=""><div class="sp"><div class="nm">' + esc(f.name) + presenceSlot(f.email) + '</div><div class="ph">' + esc(f.phrase || "") + "</div></div></div>";
-    }).join("") : '<p class="empty">' + esc(t("noFriendsYet")) + "</p>";
+    }).join("") : emptyState("users", t("noFriendsYet"));
     $("#content").innerHTML = html;
     FRIENDS_SIG = friendsSignature();
     paintPresenceBulbs();
@@ -1915,7 +1979,7 @@
           '<div class="ph">' + relTime(n.ts) + "</div></div>" +
           '<span class="notif-ic">' + icon(NOTIF_ICONS[n.type] || "bell") + "</span>" +
           (n.read ? "" : '<span class="unread-dot"></span>') + "</div>";
-      }).join("") : '<p class="empty">' + esc(t("noNotifications")) + "</p>";
+      }).join("") : emptyState("bell", t("noNotifications"));
       $("#content").innerHTML = html;
       window.scrollTo(0, 0);
       soft(Drive.markNotificationsRead(ME.email), true).then(refreshBell);
@@ -1992,7 +2056,7 @@
         '<img src="' + c.member.photo + '" alt=""><div class="sp"><div class="nm">' + esc(c.member.name) + bulb +
         '</div><div class="chat-list-msg">' + esc(preview) + "</div></div>" +
         (c.unread ? '<span class="unread-badge" data-testid="conv-unread">' + c.unread + "</span>" : "") + "</div>";
-    }).join("") : '<p class="empty">' + esc(t("noConversations")) + "</p>";
+    }).join("") : emptyState("chat", t("noConversations"));
     $("#content").innerHTML = html;
   }
   function chatMsgsHtml(msgs) {
@@ -2446,7 +2510,7 @@
       esc(t("friendsOnly")) + "<br>" + esc(t("becomeFriendsToSee")) + "</div>";
   }
   function albumsGrid(owner, albums) {
-    if (!albums.length) return '<p class="empty">' + esc(t("noAlbumsYet")) + "</p>";
+    if (!albums.length) return emptyState("image", t("noAlbumsYet"));
     return '<div class="albums-grid">' + albums.map(function (a) {
       return '<button class="album-card" data-testid="album-card" data-album-id="' + a.id + '" data-action="album-open" data-owner="' + esc(owner) + '" data-album-link="' + a.id + '">' +
         (a.cover ? '<img data-testid="album-cover" src="' + a.cover + '" alt="">' : '<img alt="">') +
@@ -2455,7 +2519,7 @@
     }).join("") + "</div>";
   }
   function friendsStrip(friends) {
-    if (!friends.length) return '<p class="empty">' + esc(t("noFriendsYet")) + "</p>";
+    if (!friends.length) return emptyState("users", t("noFriendsYet"));
     return '<div class="friends-strip">' + friends.map(function (f) {
       return '<button class="fr" data-action="open-profile" data-email="' + esc(f.email) + '"><img src="' + f.photo + '" alt=""><span class="nm">' + esc(f.name.split(" ")[0]) + presenceSlot(f.email) + "</span></button>";
     }).join("") + "</div>";
@@ -2513,7 +2577,7 @@
           '<div class="ph">' + esc(m.phrase || "") + "</div>" +
           (emailVisible(m, relation) ? '<div class="em">' + esc(m.email) + "</div>" : "") +
           '<div class="acts">' + acts + "</div></div>";
-        var loadingHtml = '<p class="empty" data-testid="profile-loading">…</p>';
+        var loadingHtml = '<div data-testid="profile-loading"><div class="card skel-card"><div class="skel-row"><span class="skel skel-av"></span><span class="skel skel-line w40"></span></div><span class="skel skel-line w80"></span><span class="skel skel-line w60"></span></div></div>';
         html += '<h2 class="sec">' + esc(t("myWall")) + "</h2>";
         html += loading ? loadingHtml : (wall === null ? lockCard("posts") : (wall.length ? wall.map(postCard).join("") : '<p class="empty">' + esc(t("noPostsYet")) + "</p>"));
         html += '<h2 class="sec">' + esc(t("albums")) + "</h2>";
@@ -2575,8 +2639,20 @@
           '<div class="ph" data-testid="my-phrase">' + esc(ME.phrase || "") + '</div><div class="em">' + esc(ME.email) + "</div>" +
           '<div class="acts"><button class="btn ghost small" data-action="profile-edit">' + esc(t("editProfile")) + "</button></div></div>" +
           '<div id="edit-box"></div>';
+        /* v0.9.3 — el panel Admin vive AQUÍ, como entrada destacada
+         * de MI perfil, y SOLO existe si el correo de la sesión es
+         * el del admin (jacoberis@gmail.com). Para cualquier otra
+         * cuenta este HTML ni se genera: no hay superficie admin en
+         * ninguna parte (ni barra, ni perfil, ni ajustes). */
+        if (ME.email === ADMIN) {
+          html += '<button class="admin-entry" data-action="admin-open" data-testid="profile-admin-entry">' +
+            '<span class="admin-entry-ic">' + icon("shield") + '</span>' +
+            '<span class="admin-entry-tx"><span class="admin-entry-tt">' + esc(t("adminPanel")) + '</span>' +
+            '<span class="admin-entry-st">' + esc(t("admin")) + " · " + esc(ME.email) + "</span></span>" +
+            '<span class="admin-entry-arrow">' + icon("chevronRight") + "</span></button>";
+        }
         html += '<h2 class="sec">' + esc(t("myWall")) + "</h2>";
-        html += wall.length ? wall.map(postCard).join("") : '<p class="empty">' + esc(t("noPostsYet")) + "</p>";
+        html += wall.length ? wall.map(postCard).join("") : emptyState("article", t("noPostsYet"));
         html += '<h2 class="sec">' + esc(t("myFriends")) + "</h2>" + friendsStrip(friends);
         html += '<h2 class="sec">' + esc(t("myAlbums")) + "</h2>" + albumsGrid(ME.email, albums) +
           '<div class="card" style="margin-top:12px"><div class="field"><label>' + esc(t("albumName")) + '</label>' +
@@ -2758,12 +2834,10 @@
       '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost small" data-action="rules-open" data-testid="rules-btn">' + icon("book") + " " + esc(t("rulesTitle")) + "</button>" +
       (ME.email !== ADMIN ? '<button class="btn ghost small" data-action="open-chat" data-email="' + esc(ADMIN) + '">' + icon("shield") + " " + esc(t("contactAdmin")) + "</button>" : "") + "</div>" +
       '<div id="rules-zone"></div>' +
-      '<p class="empty" style="padding-top:10px">Jared\'s Scrolling · v0.7</p></div>';
-    /* Admin */
-    if (ME.email === ADMIN) {
-      html += '<div class="card"><h3 class="set-h">' + icon("shield") + " " + esc(t("adminPanel")) + "</h3>" +
-        '<button class="btn small" data-action="open-admin" data-testid="settings-admin">' + icon("shield") + " " + esc(t("adminPanel")) + "</button></div>";
-    }
+      '<p class="empty" style="padding-top:10px">Jared\'s Scrolling · v0.9.3</p></div>';
+    /* v0.9.3: Ajustes YA NO enlaza al panel Admin — su única casa
+     * es la entrada destacada de MI perfil (redistribución
+     * aprobada). Para un no-admin nunca existió (iba guardado). */
     html += '<button class="btn danger" data-action="signout" style="margin-top:4px">' + esc(t("signOut")) + "</button>";
     $("#content").innerHTML = html;
     window.scrollTo(0, 0);
@@ -2815,7 +2889,8 @@
     if (ME.email !== ADMIN) { showTab("feed"); return; }
     Promise.all([soft(Drive.adminGetMembers(ME.email), []), soft(Drive.getAllPosts(), [])]).then(function (res) {
       var members = res[0], posts = res[1];
-      var html = '<h2 class="sec">' + icon("shield") + " " + esc(t("adminPanel")) + "</h2>" +
+      var html = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
+        '<h2 class="sec">' + icon("shield") + " " + esc(t("adminPanel")) + "</h2>" +
         '<div class="card" data-testid="announce-card"><h3 class="set-h">' + icon("bell") + " " + esc(t("announceTitle")) + "</h3>" +
         '<div class="field"><input data-testid="announce-input" placeholder="' + esc(t("announcePh")) + '"></div>' +
         '<button class="btn small" data-action="announce-send" data-testid="announce-send">' + esc(t("announceTitle")) + "</button></div>" +
@@ -2833,7 +2908,7 @@
           return '<div class="person" data-testid="admin-post" data-post-id="' + p.id + '"><img src="' + a.photo + '" alt="">' +
             '<div class="sp"><div class="nm">' + esc(a.name) + '</div><div class="ph" style="max-width:150px">' + esc(p.text || t("photoMsg")) + "</div></div>" +
             '<button class="btn danger small" data-action="admin-delete-post" data-post-id="' + p.id + '">' + esc(t("deleteBtn")) + "</button></div>";
-        }).join("") : '<p class="empty">' + esc(t("noPostsYet")) + "</p>") + "</div>";
+        }).join("") : emptyState("article", t("noPostsYet"))) + "</div>";
       $("#content").innerHTML = html;
     });
   }
@@ -2947,6 +3022,7 @@
          * el chip si el estado confirmado difiere del local. */
         var pid = currentPostId(el);
         flipPostChipLocal(pid, null);
+        chipPop(el, "❤️");
         Drive.toggleLike(ME.email, pid).then(function (post) {
           if (post) { POST_CACHE[pid] = post; syncPostChips(post); }
         }, function () {
@@ -2959,6 +3035,7 @@
         var pid2 = currentPostId(el);
         var emoji2 = el.getAttribute("data-emoji");
         flipPostChipLocal(pid2, emoji2);
+        chipPop(el, emoji2);
         Drive.toggleReaction(ME.email, pid2, emoji2).then(function (post) {
           if (post) { POST_CACHE[pid2] = post; syncPostChips(post); }
         }, function () {
@@ -3227,6 +3304,7 @@
          * eso mataba el video que sonaba). */
         var rlId = el.getAttribute("data-reel-id");
         flipReelChipLocal(rlId, null);
+        chipPop(el, "❤️");
         Drive.toggleLikeReel(ME.email, rlId).then(function () {
           var f = freshReel(rlId); if (f) syncReelChips(f);
         }, function () {
@@ -3238,6 +3316,7 @@
         var rrId = el.getAttribute("data-reel-id");
         var rrEmoji = el.getAttribute("data-emoji");
         flipReelChipLocal(rrId, rrEmoji);
+        chipPop(el, rrEmoji);
         Drive.toggleReactionReel(ME.email, rrId, rrEmoji).then(function () {
           var f3 = freshReel(rrId); if (f3) syncReelChips(f3);
         }, function () {
@@ -3417,6 +3496,15 @@
         break;
       }
       case "profile-edit": renderEditProfile(); break;
+      case "admin-open":
+        /* v0.9.3: el panel se abre desde la entrada de MI perfil;
+         * renderAdmin ya expulsa a cualquier no-admin al feed. La
+         * vuelta es «Atrás» a mi perfil (la pestaña Perfil sigue
+         * activa en la barra: el panel es una subvista suya). */
+        if (ME.email !== ADMIN) { showTab("feed"); break; }
+        NAV.push(function () { renderMyProfile(true); });
+        renderAdmin();
+        break;
       case "profile-cancel": renderMyProfile(); break;
       case "avatar-change":
         pickPhoto(function (dataUrl) {
@@ -3602,7 +3690,9 @@
         toast(t("speaker"));
         break;
       /* ---------- v0.6: ajustes ---------- */
-      case "open-admin": NAV.push(function () { showTab("settings"); }); renderAdmin(); break;
+      case "open-admin": /* v0.9.3: sin uso (la entrada vive en Perfil); se conserva la guarda por si quedara un botón viejo en un HTML restaurado. */
+        if (ME.email !== ADMIN) { showTab("feed"); break; }
+        NAV.push(function () { showTab(TAB); }); renderAdmin(); break;
       case "settings-save-profile": {
         var snm = $("[data-testid='set-name']").value;
         var sph = $("[data-testid='set-phrase']").value;
