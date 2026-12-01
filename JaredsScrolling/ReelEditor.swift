@@ -1551,16 +1551,14 @@ final class ReelEditorViewController: UIViewController,
             output.alwaysCopiesSampleData = false
             guard reader.canAdd(output) else { completion([], 0, fromMusic); return }
             reader.add(output)
-            // Frecuencia y canales reales de la pista.
+            // Frecuencia y canales reales de la pista: se leen del
+            // PRIMER sample buffer (su format description llega ya
+            // tipada; track.formatDescriptions viene como [Any] en
+            // este SDK y el downcast a CMAudioFormatDescription no
+            // compila). Valores por defecto si nunca se pudiera leer.
             var sampleRate = 44100.0
             var channels = 1
-            if let desc = track.formatDescriptions.first,
-               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc) {
-                if asbd.pointee.mSampleRate > 0 { sampleRate = asbd.pointee.mSampleRate }
-                if asbd.pointee.mChannelsPerFrame > 0 {
-                    channels = Int(asbd.pointee.mChannelsPerFrame)
-                }
-            }
+            var formatRead = false
             guard reader.startReading() else { completion([], 0, fromMusic); return }
             // Envolvente de energía: RMS por ventanas (hop ~1024).
             let hop = 1024
@@ -1568,6 +1566,14 @@ final class ReelEditorViewController: UIViewController,
             var sumSq = 0.0
             var inWindow = 0
             while let sb = output.copyNextSampleBuffer() {
+                if !formatRead, let fd = CMSampleBufferGetFormatDescription(sb),
+                   let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fd) {
+                    if asbd.pointee.mSampleRate > 0 { sampleRate = asbd.pointee.mSampleRate }
+                    if asbd.pointee.mChannelsPerFrame > 0 {
+                        channels = Int(asbd.pointee.mChannelsPerFrame)
+                    }
+                    formatRead = true
+                }
                 var blockBuffer: CMBlockBuffer?
                 var abl = AudioBufferList(
                     mNumberBuffers: 1,
