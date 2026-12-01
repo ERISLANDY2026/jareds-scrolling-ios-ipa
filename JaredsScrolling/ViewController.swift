@@ -69,6 +69,10 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
                       ASWebAuthenticationPresentationContextProviding {
 
     private var webView: WKWebView!
+    /// v0.9: handler del esquema «jsstream» (streaming de video por
+    /// rangos desde Drive). Vive lo que vive la carcasa; se registra
+    /// en la configuración del WebView en loadView.
+    private var streamHandler: JSStreamSchemeHandler!
     static let ink = UIColor(red: 0.043, green: 0.047, blue: 0.059, alpha: 1) // #0B0C0F
 
     // MARK: - Configuración de Google Sign-In (espejo de web/config.js)
@@ -112,6 +116,19 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
         let content = WKUserContentController()
         content.add(self, name: "bridge")
         config.userContentController = content
+        /* v0.9: streaming de video por rangos. El handler sirve
+         * jsstream://file/<fileId> desde Drive con el token vigente
+         * (lo pide a ESTA clase, que ya sabe renovarlo), reenviando
+         * la cabecera Range del WebView. Solo si el handler quedó
+         * registrado se anuncia a la web con window.__JS_STREAM__:
+         * sin la bandera, drive.js sigue por el camino Blob. */
+        streamHandler = JSStreamSchemeHandler(tokenProvider: { [weak self] completion in
+            self?.streamAccessToken(completion: completion)
+        })
+        config.setURLSchemeHandler(streamHandler, forURLScheme: JSStreamSchemeHandler.scheme)
+        content.addUserScript(WKUserScript(source: "window.__JS_STREAM__ = true;",
+                                           injectionTime: .atDocumentStart,
+                                           forMainFrameOnly: false))
         webView = WKWebView(frame: .zero, configuration: config)
         webView.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(webView)
@@ -471,6 +488,42 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
             "grant_type": "refresh_token",
         ]) { [weak self] obj in
             self?.handleTokenResponse(obj, requestId: requestId, failureError: "NO_SESSION", withProfile: false)
+        }
+    }
+
+    /// v0.9: token vigente para el handler jsstream. Misma maquinaria
+    /// que provideAccessToken (caché en memoria + renovación con el
+    /// refresh token del Keychain), pero entrega el token por closure
+    /// en vez de despacharlo a la capa web. Si no hay sesión posible,
+    /// completion(nil) y el handler falla la petición: el <video>
+    /// cae entonces al camino Blob de la web, que renueva por el
+    /// puente como siempre.
+    private func streamAccessToken(completion: @escaping (String?) -> Void) {
+        if let token = accessToken, let expiry = accessTokenExpiry,
+           expiry.timeIntervalSinceNow > 60 {
+            completion(token)
+            return
+        }
+        guard let rt = loadRefreshToken() else {
+            completion(nil)
+            return
+        }
+        tokenRequest(params: [
+            "client_id": googleClientID,
+            "refresh_token": rt,
+            "grant_type": "refresh_token",
+        ]) { [weak self] obj in
+            guard let self = self, let obj = obj,
+                  let token = obj["access_token"] as? String else {
+                completion(nil)
+                return
+            }
+            let expiresIn = (obj["expires_in"] as? NSNumber)?.doubleValue ?? 3600
+            self.accessToken = token
+            self.accessTokenExpiry = Date().addingTimeInterval(expiresIn)
+            if let idt = obj["id_token"] as? String { self.idToken = idt }
+            if let newRt = obj["refresh_token"] as? String { self.saveRefreshToken(newRt) }
+            completion(token)
         }
     }
 
@@ -999,4 +1052,218 @@ class WebModalViewController: UIViewController, WKNavigationDelegate {
     }
 
     @objc private func close() { dismiss(animated: true) }
+}
+
+/// v0.9 — Streaming de video por rangos: WKURLSchemeHandler del
+/// esquema personalizado «jsstream».
+///
+/// Los <video> de la capa web cargan jsstream://file/<fileId>
+/// (drive.js solo entrega esa URL para medios kind == "video" y solo
+/// cuando el WKUserScript inyectado fijó window.__JS_STREAM__). Por
+/// cada petición:
+///   1. Se pide un token de acceso válido al proveedor inyectado
+///      (ViewController.streamAccessToken: caché + renovación con el
+///      refresh token del Keychain). La petición queda ENCOLADA en su
+///      estado hasta que el token llega; si no hay token, falla y el
+///      <video> cae al camino Blob de la web.
+///   2. GET a Drive /files/<id>?alt=media con Authorization: Bearer y
+///      REENVIANDO la cabecera Range que traiga la petición del
+///      WebView (si la trae).
+///   3. Se responde al WKURLSchemeTask con un HTTPURLResponse que
+///      conserva status (200/206), Content-Length, Content-Range,
+///      Accept-Ranges: bytes y el Content-Type del origen, y los
+///      datos se entregan con didReceive A MEDIDA que URLSession los
+///      produce (streaming progresivo real: no se acumula el archivo
+///      en memoria).
+/// Hilo: TODO el estado y TODAS las llamadas a los scheme tasks
+/// pasan por una cola serie propia; los delegados de URLSession y
+/// las llamadas del WebView llegan desde hilos distintos. didStop
+/// marca el estado, cancela la descarga y libera el estado: sin
+/// fugas de tareas. LÍMITE HONESTO: que WebKit envíe Range en
+/// peticiones de esquema personalizado depende de WebKit (no se
+/// puede forzar desde aquí); si no la envía, Drive responde 200 y
+/// el streaming sigue siendo progresivo en orden, sin seek por
+/// rangos hasta que el iPhone lo ejercite.
+final class JSStreamSchemeHandler: NSObject, WKURLSchemeHandler, URLSessionDataDelegate {
+
+    static let scheme = "jsstream"
+
+    /// Proveedor de token: (completion) -> Void; completion(nil) si
+    /// no hay sesión posible.
+    typealias TokenProvider = (@escaping (String?) -> Void) -> Void
+    private let tokenProvider: TokenProvider
+
+    private let queue = DispatchQueue(label: "com.erislandy.jaredsscrolling.jsstream")
+
+    private final class State {
+        let schemeTask: WKURLSchemeTask
+        var dataTask: URLSessionDataTask?
+        var stopped = false
+        var responded = false
+        init(_ schemeTask: WKURLSchemeTask) { self.schemeTask = schemeTask }
+    }
+
+    private var states: [String: State] = [:]
+    private var keyBySchemeTask: [ObjectIdentifier: String] = [:]
+    private var keyByDataTask: [ObjectIdentifier: String] = [:]
+
+    private lazy var session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        /* Nada de caché: una respuesta 206 cacheada serviría rangos
+         * equivocados a otra petición del mismo archivo. */
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+    }()
+
+    init(tokenProvider: @escaping TokenProvider) {
+        self.tokenProvider = tokenProvider
+        super.init()
+    }
+
+    private static func isValidFileId(_ s: String) -> Bool {
+        if s.isEmpty || s.count > 128 { return false }
+        return s.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+    }
+
+    // MARK: - WKURLSchemeHandler
+
+    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        guard let url = urlSchemeTask.request.url,
+              url.host == "file",
+              let fileId = url.pathComponents.last,
+              JSStreamSchemeHandler.isValidFileId(fileId) else {
+            urlSchemeTask.didFailWithError(NSError(
+                domain: "JSStream", code: 400,
+                userInfo: [NSLocalizedDescriptionKey: "BAD_STREAM_URL"]))
+            return
+        }
+        /* La Range se lee AHORA, de la petición original del WebView:
+         * es la que pide el reproductor al hacer seek. */
+        let range = urlSchemeTask.request.value(forHTTPHeaderField: "Range")
+        let key = UUID().uuidString
+        let state = State(urlSchemeTask)
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            self.states[key] = state
+            self.keyBySchemeTask[ObjectIdentifier(urlSchemeTask as AnyObject)] = key
+        }
+        tokenProvider { [weak self] token in
+            guard let self = self else { return }
+            self.queue.async {
+                guard let state = self.states[key], !state.stopped else { return }
+                guard let token = token else {
+                    self.fail(key: key, code: 401, message: "NO_TOKEN")
+                    return
+                }
+                var req = URLRequest(url: URL(
+                    string: "https://www.googleapis.com/drive/v3/files/\(fileId)?alt=media")!)
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                if let range = range, !range.isEmpty {
+                    req.setValue(range, forHTTPHeaderField: "Range")
+                }
+                let dataTask = self.session.dataTask(with: req)
+                state.dataTask = dataTask
+                self.keyByDataTask[ObjectIdentifier(dataTask)] = key
+                dataTask.resume()
+            }
+        }
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        queue.async { [weak self] in
+            guard let self = self,
+                  let key = self.keyBySchemeTask[ObjectIdentifier(urlSchemeTask as AnyObject)],
+                  let state = self.states[key] else { return }
+            state.stopped = true
+            state.dataTask?.cancel()
+            self.remove(key: key)
+        }
+    }
+
+    // MARK: - URLSessionDataDelegate (todo se reenvía por la cola serie)
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        queue.async { [weak self] in
+            guard let self = self,
+                  let key = self.keyByDataTask[ObjectIdentifier(dataTask)],
+                  let state = self.states[key], !state.stopped,
+                  let http = response as? HTTPURLResponse,
+                  let taskURL = state.schemeTask.request.url else {
+                completionHandler(.cancel)
+                return
+            }
+            var headers: [String: String] = ["Accept-Ranges": "bytes"]
+            headers["Content-Type"] = http.value(forHTTPHeaderField: "Content-Type") ?? "video/mp4"
+            if let len = http.value(forHTTPHeaderField: "Content-Length") {
+                headers["Content-Length"] = len
+            } else if http.expectedContentLength >= 0 {
+                headers["Content-Length"] = String(http.expectedContentLength)
+            }
+            if let cr = http.value(forHTTPHeaderField: "Content-Range") {
+                headers["Content-Range"] = cr
+            }
+            guard let resp = HTTPURLResponse(url: taskURL, statusCode: http.statusCode,
+                                             httpVersion: "HTTP/1.1", headerFields: headers) else {
+                completionHandler(.cancel)
+                return
+            }
+            state.responded = true
+            state.schemeTask.didReceive(resp)
+            completionHandler(.allow)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        queue.async { [weak self] in
+            guard let self = self,
+                  let key = self.keyByDataTask[ObjectIdentifier(dataTask)],
+                  let state = self.states[key], !state.stopped, state.responded else { return }
+            /* Streaming de verdad: cada trozo se entrega al WebView
+             * en cuanto llega, sin acumular el archivo entero. */
+            state.schemeTask.didReceive(data)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        queue.async { [weak self] in
+            guard let self = self,
+                  let key = self.keyByDataTask[ObjectIdentifier(task)],
+                  let state = self.states[key] else { return }
+            let stopped = state.stopped
+            self.remove(key: key)
+            if stopped { return }
+            if let error = error {
+                state.schemeTask.didFailWithError(error)
+            } else {
+                state.schemeTask.didFinish()
+            }
+        }
+    }
+
+    // MARK: - Internos (siempre sobre `queue`)
+
+    private func fail(key: String, code: Int, message: String) {
+        guard let state = states[key], !state.stopped else {
+            remove(key: key)
+            return
+        }
+        state.stopped = true
+        remove(key: key)
+        state.schemeTask.didFailWithError(NSError(
+            domain: "JSStream", code: code,
+            userInfo: [NSLocalizedDescriptionKey: message]))
+    }
+
+    private func remove(key: String) {
+        if let state = states[key] {
+            keyBySchemeTask.removeValue(forKey: ObjectIdentifier(state.schemeTask as AnyObject))
+            if let dt = state.dataTask {
+                keyByDataTask.removeValue(forKey: ObjectIdentifier(dt))
+            }
+        }
+        states.removeValue(forKey: key)
+    }
 }

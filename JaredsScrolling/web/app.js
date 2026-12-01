@@ -159,6 +159,41 @@
       $("#modal-no").onclick = function () { $("#modal-veil").classList.remove("show"); resolve(false); };
     });
   }
+  /* v0.9: crea el <video> de un medio ya resuelto (post, reel o
+   * mensaje) y lo pone en el lugar del marcador `el`. Si la src es
+   * jsstream:// (streaming nativo por rangos), el elemento lleva un
+   * onerror que reintenta UNA vez por el camino Blob de siempre:
+   * marca el fileId como «sin streaming» en el adaptador (para que
+   * resolveMediaSrc no vuelva a entregar la URL jsstream de ese
+   * archivo) y cambia la src por la de fetchDriveFile. Si el Blob
+   * también falla, se avisa como antes. */
+  function swapForVideo(el, opts) {
+    var v = document.createElement("video");
+    v.className = opts.className;
+    if (opts.testId) v.setAttribute("data-testid", opts.testId);
+    v.controls = true;
+    v.autoplay = true;
+    v.playsInline = true;
+    if (opts.loop) v.loop = true;
+    if (opts.poster) v.poster = opts.poster;
+    var src = opts.src || "";
+    if (src.indexOf("jsstream://") === 0 && opts.fileId) {
+      v.onerror = function () {
+        v.onerror = null;
+        if (Drive.disableStreaming) Drive.disableStreaming(opts.fileId);
+        Drive.fetchDriveFile(opts.owner, opts.fileId).then(function (blobSrc) {
+          if (!blobSrc) { toast(t("videoUnavailable")); return; }
+          v.src = blobSrc;
+          var p = null;
+          try { p = v.play(); } catch (e) {}
+          if (p && p.catch) p.catch(function () {});
+        }).catch(function () { toast(t("videoUnavailable")); });
+      };
+    }
+    v.src = src;
+    el.parentNode.replaceChild(v, el);
+    return v;
+  }
   function pickPhoto(cb) { fileCb = cb; $("#filePicker").click(); }
   /* v0.8: selector de video + sonda (duración y portada). Devuelve
    * {dataUri, duration, sizeBytes, poster} o rechaza con el código
@@ -2567,7 +2602,8 @@
         if (!mediaM) break;
         Drive.resolveMediaSrc(mediaM.owner, mediaM).then(function (src) {
           if (!src) { toast(t("videoUnavailable")); return; }
-          el.outerHTML = '<video class="msg-video-el" data-testid="msg-video-el" src="' + src + '" controls autoplay playsinline></video>';
+          swapForVideo(el, { className: "msg-video-el", testId: "msg-video-el", src: src,
+                             owner: mediaM.owner, fileId: mediaM.fileId });
         }).catch(function () { toast(t("videoUnavailable")); });
         break;
       }
@@ -2617,8 +2653,9 @@
         if (!reelO || !reelO.fileId) break;
         Drive.resolveMediaSrc(reelO.author, { kind: "video", fileId: reelO.fileId, owner: reelO.author }).then(function (src) {
           if (!src) { toast(t("videoUnavailable")); return; }
-          el.outerHTML = '<video class="reel-video-el" data-testid="reel-video" src="' + src + '" controls autoplay loop playsinline poster="' +
-            esc(reelO.coverThumb || "") + '"></video>';
+          swapForVideo(el, { className: "reel-video-el", testId: "reel-video", src: src,
+                             loop: true, poster: reelO.coverThumb || "",
+                             owner: reelO.author, fileId: reelO.fileId });
         }).catch(function () { toast(t("videoUnavailable")); });
         break;
       }
@@ -2670,6 +2707,14 @@
            * se baja el reel origen y se guarda temporal vía puente. */
           toast(t("preparingSound"));
           Drive.resolveMediaSrc(ru.author, { kind: "video", fileId: ru.fileId, owner: ru.author }).then(function (src) {
+            /* v0.9: una URL jsstream:// no se puede fetch() desde JS
+             * (solo la sirve el nativo a los <video>); los bytes del
+             * sonido se piden por el camino Blob de siempre. */
+            if (src && src.indexOf("jsstream://") === 0) {
+              return Drive.fetchDriveFile(ru.author, ru.fileId);
+            }
+            return src;
+          }).then(function (src) {
             return fetch(src).then(function (r) { return r.blob(); });
           }).then(function (blob) {
             return new Promise(function (resolve) {
@@ -2745,8 +2790,8 @@
           : Promise.resolve(postV.video && postV.video.dataUri || null);
         srcJob.then(function (src) {
           if (!src) { toast(t("videoUnavailable")); return; }
-          el.outerHTML = '<video class="post-video-el" data-testid="post-video-el" src="' + src +
-            '" controls autoplay playsinline></video>';
+          swapForVideo(el, { className: "post-video-el", testId: "post-video-el", src: src,
+                             owner: postV.author, fileId: mediaV ? mediaV.fileId : null });
         }).catch(function () { toast(t("videoUnavailable")); });
         break;
       }

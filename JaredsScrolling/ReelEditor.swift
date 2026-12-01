@@ -3,6 +3,7 @@ import AVFoundation
 import PhotosUI
 import Speech
 import UniformTypeIdentifiers
+import Vision
 
 // =====================================================================
 //  Editor de reels nativo (v0.8) — AVFoundation, sin SwiftUI.
@@ -40,6 +41,16 @@ import UniformTypeIdentifiers
 //    el pre-render guarda los buffers en memoria, así que en clips
 //    largos puede consumir mucha RAM; por eso el editor avisa si el
 //    clip supera 30 s (la reversa se aplica de todos modos).
+//  - Fase 2 (v0.9, todo en el dispositivo, todo opt-in): seguimiento
+//    facial de textos/stickers (Vision en la previa vía
+//    AVPlayerItemVideoOutput y CAKeyframeAnimation al exportar desde
+//    una pasada de análisis ≤5 fps que llena `faceTimeline`), belleza
+//    (suavizado enmascarado a los rostros de `faceTimeline`), fondo
+//    por segmentación de persona (VNGeneratePersonSegmentationRequest
+//    por cuadro dentro del mismo processFrame) y beats (envolvente
+//    PCM + picos de onset; «Cortar al ritmo» reutiliza splitClip).
+//    Con todo apagado el comportamiento es el de la v0.8.1 y el
+//    payload de `finish` no cambia.
 // =====================================================================
 
 // MARK: - Modelos
@@ -75,6 +86,7 @@ struct ReelTextOverlay {
     var startSec: Double = 0
     var endSec: Double = 9999
     var animation: String = "appear" // appear | slide | zoom
+    var followFace: Bool = false     // fase 2: anclado al rostro (Vision)
 }
 
 struct ReelStroke {
@@ -97,6 +109,7 @@ struct ReelAdjustments {
     var tint: Float = 0           // -1..1
     var sharpness: Float = 0      // 0..1
     var vignette: Float = 0       // 0..1
+    var beauty: Float = 0         // 0..1 (fase 2: suavizado de piel en rostros)
 }
 
 struct ReelTemplate {
@@ -241,6 +254,28 @@ final class ReelEditorViewController: UIViewController,
     private var coverImage: UIImage?
     private var finished = false
 
+    // Fase 2 (todo en el dispositivo).
+    // Fondo por segmentación de persona: original | blur | color | image.
+    private var backgroundMode: String = "original"
+    private var backgroundColor: UIColor = UIColor(red: 0.1, green: 0.65, blue: 0.3, alpha: 1)
+    private var backgroundImage: UIImage?
+    // Tabla tiempo (composición) → rects de rostro normalizados Vision
+    // (origen abajo-izquierda), calculada en una pasada de análisis.
+    private var faceTimeline: [(time: Double, rects: [CGRect])] = []
+    private var faceTimelineKey: String = ""
+    private var faceAnalysisRunning = false
+    private var faceAnalysisCallbacks: [() -> Void] = []
+    // Seguimiento facial en la vista previa.
+    private var previewOutput: AVPlayerItemVideoOutput?
+    private var displayLink: CADisplayLink?
+    private var lastFaceCheck: CFTimeInterval = 0
+    private var faceCheckBusy = false
+    private var faceSmoothed: [String: CGPoint] = [:] // overlay id → centro suavizado (coords. editor)
+    private let faceQueue = DispatchQueue(label: "jareds.reel.face.preview")
+    // Ritmo (beats) detectado en el dispositivo.
+    private var detectedBeats: [Double] = []   // tiempos en la línea de composición
+    private var detectedBPM: Double = 0
+
     // UI.
     private let player = AVPlayer()
     private var playerLayer: AVPlayerLayer!
@@ -340,6 +375,20 @@ final class ReelEditorViewController: UIViewController,
         super.viewWillDisappear(animated)
         player.pause()
         if let obs = timeObserver { player.removeTimeObserver(obs); timeObserver = nil }
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        ensureDisplayLink()
+    }
+
+    private func ensureDisplayLink() {
+        guard displayLink == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(previewTick))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
     }
 
     private func finish(_ payload: [String: Any]) {
@@ -537,6 +586,7 @@ final class ReelEditorViewController: UIViewController,
             self.playheadLabel.text = String(format: "%.1f / %.1f s", cur, self.totalDuration)
             self.refreshOverlayVisibility(at: cur)
         }
+        ensureDisplayLink()
     }
 
     private func makeButton(_ title: String, action: Selector) -> UIButton {
@@ -611,6 +661,24 @@ final class ReelEditorViewController: UIViewController,
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
         picker.dismiss(animated: true)
         guard !results.isEmpty else { return }
+        if pickerPurpose == "background" {
+            if let provider = results.first?.itemProvider,
+               provider.canLoadObject(ofClass: UIImage.self) {
+                provider.loadObject(ofClass: UIImage.self) { [weak self] obj, _ in
+                    if let img = obj as? UIImage {
+                        DispatchQueue.main.async {
+                            guard let self = self else { return }
+                            self.backgroundImage = img
+                            self.backgroundMode = "image"
+                            self.setStatus(self.t("Fondo de imagen fijado.", "Image background set."))
+                            self.showAdjustPanel()
+                            self.rebuildPreview()
+                        }
+                    }
+                }
+            }
+            return
+        }
         if pickerPurpose == "cover" {
             if let provider = results.first?.itemProvider,
                provider.canLoadObject(ofClass: UIImage.self) {
@@ -762,26 +830,36 @@ final class ReelEditorViewController: UIViewController,
         rebuildPreview()
     }
 
-    /// Divide el clip seleccionado en el cabezal de reproducción.
-    @objc private func splitTapped() {
-        guard let clip = selectedClipRef(), !clip.isImage, let asset = clip.asset, let url = clip.url else { return }
-        var offset = 0.0
-        for c in clips[..<selectedClip] { offset += c.outputDuration }
-        let playhead = CMTimeGetSeconds(player.currentTime())
-        let local = (playhead - offset) * clip.speed + clip.startSec
-        guard local > clip.startSec + 0.1, local < clip.endSec - 0.1 else {
-            setStatus(t("Mueve el cabezal dentro del clip para dividir.",
-                        "Move the playhead inside the clip to split."))
-            return
-        }
+    /// Núcleo de división reutilizable (sin refrescos): parte el clip
+    /// `index` en el tiempo de ORIGEN `local`. Devuelve si partió.
+    @discardableResult
+    private func splitClip(at index: Int, localSourceTime local: Double) -> Bool {
+        guard clips.indices.contains(index) else { return false }
+        let clip = clips[index]
+        guard !clip.isImage, clip.asset != nil, clip.url != nil else { return false }
+        guard local > clip.startSec + 0.1, local < clip.endSec - 0.1 else { return false }
         var first = clip
         first.endSec = local
         var second = clip
         second.id = UUID().uuidString
         second.startSec = local
-        _ = asset
-        clips[selectedClip] = first
-        clips.insert(second, at: selectedClip + 1)
+        clips[index] = first
+        clips.insert(second, at: index + 1)
+        return true
+    }
+
+    /// Divide el clip seleccionado en el cabezal de reproducción.
+    @objc private func splitTapped() {
+        guard let clip = selectedClipRef(), !clip.isImage, clip.asset != nil, clip.url != nil else { return }
+        var offset = 0.0
+        for c in clips[..<selectedClip] { offset += c.outputDuration }
+        let playhead = CMTimeGetSeconds(player.currentTime())
+        let local = (playhead - offset) * clip.speed + clip.startSec
+        guard splitClip(at: selectedClip, localSourceTime: local) else {
+            setStatus(t("Mueve el cabezal dentro del clip para dividir.",
+                        "Move the playhead inside the clip to split."))
+            return
+        }
         selectedClip += 1
         refreshTimeline()
         rebuildPreview()
@@ -931,11 +1009,129 @@ final class ReelEditorViewController: UIViewController,
             (t("Tinte", "Tint"), adjustments.tint, -1, 1, #selector(adjTint)),
             (t("Nitidez", "Sharpness"), adjustments.sharpness, 0, 1, #selector(adjSharpness)),
             (t("Viñeta", "Vignette"), adjustments.vignette, 0, 1, #selector(adjVignette)),
+            (t("Belleza (piel)", "Beauty (skin)"), adjustments.beauty, 0, 1, #selector(adjBeauty)),
         ]
         for (name, value, lo, hi, sel) in defs {
             panelStack.addArrangedSubview(panelLabel(name))
             panelStack.addArrangedSubview(panelSlider(value: value, min: lo, max: hi, action: sel))
         }
+        buildBackgroundPanelSection()
+    }
+
+    @objc private func adjBeauty(_ s: UISlider) {
+        let wasOff = adjustments.beauty <= 0
+        adjustments.beauty = s.value
+        if s.value > 0 && wasOff {
+            // La máscara de piel necesita la tabla de rostros: pasada
+            // de análisis ligera y luego se reconstruye la previa.
+            ensureFaceAnalysis { [weak self] in self?.rebuildPreview() }
+        } else {
+            rebuildPreview()
+        }
+    }
+
+    // MARK: Fondo por segmentación de persona (fase 2c)
+
+    private static var personSegmentationSupported: Bool {
+        // Sin revisiones soportadas, el entorno no puede segmentar.
+        return !VNGeneratePersonSegmentationRequest.supportedRevisions.isEmpty
+    }
+
+    private func buildBackgroundPanelSection() {
+        panelStack.addArrangedSubview(panelLabel(t("Fondo (persona)", "Background (person)")))
+        let supported = ReelEditorViewController.personSegmentationSupported
+        if !supported {
+            let note = panelLabel(t("Este dispositivo no admite quitar el fondo.",
+                                    "This device cannot remove the background."))
+            note.font = UIFont.systemFont(ofSize: 12)
+            note.textColor = UIColor(white: 1, alpha: 0.7)
+            panelStack.addArrangedSubview(note)
+        }
+        let row = UIStackView()
+        row.axis = .horizontal
+        row.spacing = 8
+        let modes: [(String, String)] = [
+            ("original", t("Original", "Original")),
+            ("blur", t("Desenfocado", "Blurred")),
+            ("color", t("Color", "Color")),
+            ("image", t("Imagen", "Image")),
+        ]
+        for (mode, label) in modes {
+            let b = makeButton(label, action: #selector(bgModeChosen(_:)))
+            b.accessibilityIdentifier = mode
+            b.isEnabled = supported
+            b.alpha = supported ? 1 : 0.4
+            b.backgroundColor = (mode == backgroundMode)
+                ? UIColor(red: 0.369, green: 0.918, blue: 0.831, alpha: 0.35)
+                : UIColor(white: 1, alpha: 0.12)
+            b.layer.cornerRadius = 8
+            b.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+            row.addArrangedSubview(b)
+        }
+        panelStack.addArrangedSubview(row)
+        // Paleta de color sólido.
+        let palette: [UIColor] = [
+            UIColor(red: 0.1, green: 0.65, blue: 0.3, alpha: 1),
+            UIColor(red: 0.1, green: 0.35, blue: 0.9, alpha: 1),
+            UIColor(red: 0.85, green: 0.2, blue: 0.6, alpha: 1),
+            UIColor(white: 0, alpha: 1),
+            UIColor(white: 1, alpha: 1),
+        ]
+        let colorRow = UIStackView()
+        colorRow.axis = .horizontal
+        colorRow.spacing = 8
+        for (i, c) in palette.enumerated() {
+            let b = UIButton(type: .custom)
+            b.tag = i
+            b.backgroundColor = c
+            b.layer.cornerRadius = 14
+            b.layer.borderWidth = 2
+            b.layer.borderColor = UIColor(white: 1, alpha: 0.4).cgColor
+            b.widthAnchor.constraint(equalToConstant: 28).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 28).isActive = true
+            b.isEnabled = supported
+            b.alpha = supported ? 1 : 0.4
+            b.addTarget(self, action: #selector(bgColorChosen(_:)), for: .touchUpInside)
+            colorRow.addArrangedSubview(b)
+        }
+        panelStack.addArrangedSubview(colorRow)
+    }
+
+    private static let bgPalette: [UIColor] = [
+        UIColor(red: 0.1, green: 0.65, blue: 0.3, alpha: 1),
+        UIColor(red: 0.1, green: 0.35, blue: 0.9, alpha: 1),
+        UIColor(red: 0.85, green: 0.2, blue: 0.6, alpha: 1),
+        UIColor(white: 0, alpha: 1),
+        UIColor(white: 1, alpha: 1),
+    ]
+
+    @objc private func bgModeChosen(_ sender: UIButton) {
+        guard let mode = sender.accessibilityIdentifier else { return }
+        if mode == "image", backgroundImage == nil {
+            pickBackgroundImage()
+            return
+        }
+        backgroundMode = mode
+        showAdjustPanel()
+        rebuildPreview()
+    }
+
+    @objc private func bgColorChosen(_ sender: UIButton) {
+        guard ReelEditorViewController.bgPalette.indices.contains(sender.tag) else { return }
+        backgroundColor = ReelEditorViewController.bgPalette[sender.tag]
+        backgroundMode = "color"
+        showAdjustPanel()
+        rebuildPreview()
+    }
+
+    private func pickBackgroundImage() {
+        pickerPurpose = "background"
+        var cfg = PHPickerConfiguration()
+        cfg.filter = .images
+        cfg.selectionLimit = 1
+        let picker = PHPickerViewController(configuration: cfg)
+        picker.delegate = self
+        present(picker, animated: true)
     }
     @objc private func adjBrightness(_ s: UISlider) { adjustments.brightness = s.value; rebuildPreview() }
     @objc private func adjContrast(_ s: UISlider) { adjustments.contrast = s.value; rebuildPreview() }
@@ -1021,6 +1217,9 @@ final class ReelEditorViewController: UIViewController,
             overlays[idx].center = CGPoint(
                 x: min(1, max(0, p.x / max(1, overlayView.bounds.width))),
                 y: min(1, max(0, p.y / max(1, overlayView.bounds.height))))
+            if overlays[idx].followFace {
+                faceSmoothed[ov.id] = overlays[idx].center
+            }
         }
     }
 
@@ -1038,6 +1237,22 @@ final class ReelEditorViewController: UIViewController,
         alert.addAction(UIAlertAction(title: t("Tamaño −", "Size −"), style: .default) { [weak self] _ in
             guard let self = self, let i = self.overlays.firstIndex(where: { $0.id == ov.id }) else { return }
             self.overlays[i].fontSize = max(10, self.overlays[i].fontSize - 6)
+            self.refreshOverlays()
+        })
+        alert.addAction(UIAlertAction(
+            title: ov.followFace ? t("Seguir rostro: SÍ (toca para quitar)", "Face tracking: ON (tap to turn off)")
+                                 : t("Seguir rostro", "Track face"),
+            style: .default) { [weak self] _ in
+            guard let self = self, let i = self.overlays.firstIndex(where: { $0.id == ov.id }) else { return }
+            self.overlays[i].followFace.toggle()
+            if self.overlays[i].followFace {
+                self.faceSmoothed[ov.id] = self.overlays[i].center
+                self.setStatus(self.t("El texto seguirá al rostro en la previa y al exportar.",
+                                      "The text will follow the face in preview and export."))
+                self.ensureFaceAnalysis()
+            } else {
+                self.faceSmoothed.removeValue(forKey: ov.id)
+            }
             self.refreshOverlays()
         })
         alert.addAction(UIAlertAction(title: t("Borrar", "Delete"), style: .destructive) { [weak self] _ in
@@ -1247,6 +1462,214 @@ final class ReelEditorViewController: UIViewController,
         panelStack.addArrangedSubview(panelLabel(t("Volumen voz", "Voice volume")))
         panelStack.addArrangedSubview(panelSlider(value: voiceVolume, min: 0, max: 1,
                                                   action: #selector(voiceVolumeChanged)))
+        // Ritmo (fase 2d): detección de beats y corte automático.
+        panelStack.addArrangedSubview(panelLabel(t("Ritmo", "Beat")))
+        if !detectedBeats.isEmpty {
+            panelStack.addArrangedSubview(panelLabel(
+                String(format: t("%d beats · ~%.0f BPM", "%d beats · ~%.0f BPM"),
+                       detectedBeats.count, detectedBPM)))
+        }
+        let beatRow = UIStackView()
+        beatRow.axis = .horizontal
+        beatRow.spacing = 8
+        let bb1 = makeButton(t("Detectar ritmo", "Detect beat"), action: #selector(detectBeatsTapped))
+        let bb2 = makeButton(t("Cortar al ritmo", "Cut to beat"), action: #selector(cutToBeatsTapped))
+        for b in [bb1, bb2] {
+            b.backgroundColor = UIColor(white: 1, alpha: 0.12)
+            b.layer.cornerRadius = 8
+            beatRow.addArrangedSubview(b)
+        }
+        panelStack.addArrangedSubview(beatRow)
+    }
+
+    // MARK: - Ritmo: análisis de audio en el dispositivo (fase 2d)
+
+    @objc private func detectBeatsTapped() {
+        setStatus(t("Analizando ritmo…", "Analyzing beat…"))
+        analyzeBeats { [weak self] beats, bpm, fromMusic in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                var mapped = beats
+                if !fromMusic, let first = self.clips.first(where: { !$0.isImage }) {
+                    // Sin música: los beats vienen del audio original
+                    // del primer clip (tiempo de origen) → se pasan a
+                    // tiempo de composición de ese clip.
+                    mapped = beats.compactMap { b in
+                        let comp = (b - first.startSec) / max(0.05, first.speed)
+                        return (comp >= 0 && comp <= first.outputDuration) ? comp : nil
+                    }
+                }
+                self.detectedBeats = mapped
+                self.detectedBPM = bpm
+                if mapped.isEmpty {
+                    self.setStatus(self.t("No se detectaron beats claros.",
+                                          "No clear beats detected."))
+                } else {
+                    self.setStatus(String(format: self.t("%d beats detectados (~%.0f BPM).",
+                                                         "%d beats detected (~%.0f BPM)."),
+                                          mapped.count, bpm))
+                }
+                self.showSoundPanel()
+            }
+        }
+    }
+
+    /// Lee el PCM de la pista elegida (la música si hay; si no, el
+    /// audio original del primer clip) y detecta picos de energía
+    /// (onset) → tiempos de beat en el tiempo de ESA pista, más el
+    /// BPM estimado por el intervalo mediano entre beats.
+    private func analyzeBeats(completion: @escaping ([Double], Double, Bool) -> Void) {
+        let fromMusic = (musicURL != nil)
+        let asset: AVAsset?
+        if let m = musicURL {
+            asset = AVAsset(url: m)
+        } else {
+            asset = clips.first(where: { !$0.isImage })?.asset
+        }
+        guard let asset = asset,
+              let track = asset.tracks(withMediaType: .audio).first else {
+            completion([], 0, fromMusic)
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let reader = try? AVAssetReader(asset: asset) else {
+                completion([], 0, fromMusic)
+                return
+            }
+            let assetDur = CMTimeGetSeconds(asset.duration)
+            guard assetDur > 0 else { completion([], 0, fromMusic); return }
+            reader.timeRange = CMTimeRange(
+                start: .zero,
+                duration: CMTime(seconds: min(assetDur, 120), preferredTimescale: 600))
+            let settings: [String: Any] = [
+                AVFormatIDKey: Int(kAudioFormatLinearPCM),
+                AVLinearPCMBitDepthKey: 32,
+                AVLinearPCMIsFloatKey: true,
+                AVLinearPCMIsNonInterleaved: false,
+            ]
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+            output.alwaysCopiesSampleData = false
+            guard reader.canAdd(output) else { completion([], 0, fromMusic); return }
+            reader.add(output)
+            // Frecuencia y canales reales de la pista.
+            var sampleRate = 44100.0
+            var channels = 1
+            if let desc = track.formatDescriptions.first as? CMAudioFormatDescription,
+               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc) {
+                if asbd.pointee.mSampleRate > 0 { sampleRate = asbd.pointee.mSampleRate }
+                if asbd.pointee.mChannelsPerFrame > 0 {
+                    channels = Int(asbd.pointee.mChannelsPerFrame)
+                }
+            }
+            guard reader.startReading() else { completion([], 0, fromMusic); return }
+            // Envolvente de energía: RMS por ventanas (hop ~1024).
+            let hop = 1024
+            var energies: [Double] = []
+            var sumSq = 0.0
+            var inWindow = 0
+            while let sb = output.copyNextSampleBuffer() {
+                var blockBuffer: CMBlockBuffer?
+                var abl = AudioBufferList(
+                    mNumberBuffers: 1,
+                    mBuffers: AudioBuffer(mNumberChannels: UInt32(channels),
+                                          mDataByteSize: 0, mData: nil))
+                let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+                    sb, bufferListSizeNeededOut: nil, bufferListOut: &abl,
+                    bufferListSize: MemoryLayout<AudioBufferList>.size,
+                    blockBufferAllocator: nil, blockBufferFlags: 0,
+                    blockBufferOut: &blockBuffer)
+                guard status == noErr, let data = abl.mBuffers.mData else { continue }
+                let totalFloats = Int(abl.mBuffers.mDataByteSize) / MemoryLayout<Float>.size
+                guard totalFloats >= channels, channels >= 1 else { continue }
+                let ptr = data.bindMemory(to: Float.self, capacity: totalFloats)
+                var i = 0
+                while i + channels <= totalFloats {
+                    var mono = 0.0
+                    for ch in 0..<channels { mono += Double(ptr[i + ch]) }
+                    mono /= Double(channels)
+                    sumSq += mono * mono
+                    inWindow += 1
+                    if inWindow >= hop {
+                        energies.append((sumSq / Double(hop)).squareRoot())
+                        sumSq = 0
+                        inWindow = 0
+                    }
+                    i += channels
+                }
+            }
+            guard energies.count > 8 else { completion([], 0, fromMusic); return }
+            // Flujo de onset y selección de picos.
+            var flux: [Double] = [0]
+            for i in 1..<energies.count {
+                flux.append(max(0, energies[i] - energies[i - 1]))
+            }
+            let mean = flux.reduce(0, +) / Double(flux.count)
+            let variance = flux.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(flux.count)
+            let threshold = mean + variance.squareRoot()
+            let hopSec = Double(hop) / sampleRate
+            var beats: [Double] = []
+            var lastBeat = -1.0
+            if flux.count > 2 {
+                for i in 1..<(flux.count - 1) {
+                    let tt = Double(i) * hopSec
+                    if flux[i] > threshold, flux[i] >= flux[i - 1],
+                       flux[i] >= flux[i + 1], tt - lastBeat >= 0.3 {
+                        beats.append(tt)
+                        lastBeat = tt
+                    }
+                }
+            }
+            // BPM: 60 / intervalo mediano entre beats consecutivos.
+            var bpm = 0.0
+            if beats.count > 2 {
+                var intervals: [Double] = []
+                for i in 1..<beats.count { intervals.append(beats[i] - beats[i - 1]) }
+                intervals.sort()
+                let median = intervals[intervals.count / 2]
+                if median > 0 {
+                    let est = 60 / median
+                    if est >= 40, est <= 220 { bpm = est }
+                }
+            }
+            completion(beats, bpm, fromMusic)
+        }
+    }
+
+    /// Divide los clips en los beats que caen dentro de cada uno
+    /// (reutiliza `splitClip(at:localSourceTime:)`).
+    @objc private func cutToBeatsTapped() {
+        guard !detectedBeats.isEmpty else {
+            setStatus(t("Detecta el ritmo primero.", "Detect the beat first."))
+            return
+        }
+        guard !clips.isEmpty else { return }
+        // Plan: clip → tiempos de origen donde partir.
+        var plan: [Int: [Double]] = [:]
+        var offset = 0.0
+        for (i, clip) in clips.enumerated() {
+            if !clip.isImage {
+                for b in detectedBeats {
+                    let local = clip.startSec + (b - offset) * clip.speed
+                    if local > clip.startSec + 0.15, local < clip.endSec - 0.15 {
+                        plan[i, default: []].append(local)
+                    }
+                }
+            }
+            offset += clip.outputDuration
+        }
+        var splits = 0
+        // De atrás hacia delante y, dentro de cada clip, de mayor a
+        // menor: los índices y tramos ya partidos no se mueven.
+        for i in plan.keys.sorted(by: >) {
+            guard let locals = plan[i] else { continue }
+            for local in locals.sorted(by: >) {
+                if splitClip(at: i, localSourceTime: local) { splits += 1 }
+            }
+        }
+        selectedClip = max(0, min(selectedClip, clips.count - 1))
+        refreshTimeline()
+        rebuildPreview()
+        setStatus(String(format: t("%d cortes al ritmo.", "%d beat cuts."), splits))
     }
     @objc private func originalVolumeChanged(_ s: UISlider) { originalVolume = s.value; rebuildPreview() }
     @objc private func musicVolumeChanged(_ s: UISlider) { musicVolume = s.value; rebuildPreview() }
@@ -1702,6 +2125,15 @@ final class ReelEditorViewController: UIViewController,
         let snapTD = transitionDuration
         let snapSize = renderSize
         let snapSegments = segments
+        // Fase 2: tabla de rostros, fondo por segmentación.
+        let snapFaceTable = faceTimeline
+        let snapBgMode = backgroundMode
+        let snapBgColor = CIColor(color: backgroundColor)
+        let snapBgImage: CIImage? = (backgroundMode == "image")
+            ? backgroundImage.flatMap {
+                ReelEditorViewController.coverCIImage($0, size: snapSize)
+            }
+            : nil
         // Composición MUTABLE creada directamente con el handler
         // CIFilter (el inicializador es de clase y devuelve la
         // subclase pedida): así se puede fijar el tamaño de render
@@ -1711,13 +2143,23 @@ final class ReelEditorViewController: UIViewController,
         let videoComp = AVMutableVideoComposition(
             asset: comp,
             applyingCIFiltersWithHandler: { request in
+                let tNow = CMTimeGetSeconds(request.compositionTime)
+                // Rostros del instante (muestra más cercana, ±0,3 s).
+                var faceRects: [CGRect] = []
+                if snapAdj.beauty > 0, !snapFaceTable.isEmpty,
+                   let nearest = snapFaceTable.min(by: { abs($0.time - tNow) < abs($1.time - tNow) }),
+                   abs(nearest.time - tNow) <= 0.3 {
+                    faceRects = nearest.rects
+                }
                 let out = ReelEditorViewController.processFrame(
                     source: request.sourceImage,
-                    time: CMTimeGetSeconds(request.compositionTime),
+                    time: tNow,
                     segments: snapSegments, renderSize: snapSize,
                     filterName: snapFilter, intensity: snapIntensity,
                     adjustments: snapAdj, transition: snapTransition,
-                    transitionDuration: snapTD)
+                    transitionDuration: snapTD,
+                    faceRects: faceRects, bgMode: snapBgMode,
+                    bgColor: snapBgColor, bgImage: snapBgImage)
                 request.finish(with: out, context: nil)
             })
         videoComp.renderSize = snapSize
@@ -1735,7 +2177,11 @@ final class ReelEditorViewController: UIViewController,
                                      segments: [SegmentInfo], renderSize: CGSize,
                                      filterName: String, intensity: Float,
                                      adjustments: ReelAdjustments,
-                                     transition: String, transitionDuration: Double) -> CIImage {
+                                     transition: String, transitionDuration: Double,
+                                     faceRects: [CGRect] = [],
+                                     bgMode: String = "original",
+                                     bgColor: CIColor = CIColor(red: 0, green: 0, blue: 0),
+                                     bgImage: CIImage? = nil) -> CIImage {
         let renderRect = CGRect(origin: .zero, size: renderSize)
         var img = source
         let seg = segments.first(where: { time >= $0.start && time < $0.end }) ?? segments.last
@@ -1776,8 +2222,14 @@ final class ReelEditorViewController: UIViewController,
         } else {
             img = filtered
         }
-        // Ajustes manuales.
-        img = applyAdjustments(adjustments, image: img, renderRect: renderRect)
+        // Ajustes manuales (la belleza usa los rects de rostro).
+        img = applyAdjustments(adjustments, image: img, renderRect: renderRect,
+                               faceRects: faceRects)
+        // Fondo por segmentación de persona (fase 2c).
+        if bgMode != "original" {
+            img = applyPersonBackground(img, renderRect: renderRect, mode: bgMode,
+                                        color: bgColor, bgImage: bgImage)
+        }
         // Transición en los bordes del segmento.
         if let seg = seg, transition != "none", segments.count > 1 {
             let td = transitionDuration
@@ -1868,7 +2320,8 @@ final class ReelEditorViewController: UIViewController,
     }
 
     private static func applyAdjustments(_ adj: ReelAdjustments, image: CIImage,
-                                         renderRect: CGRect) -> CIImage {
+                                         renderRect: CGRect,
+                                         faceRects: [CGRect] = []) -> CIImage {
         var img = applyColorControls(image, brightness: adj.brightness,
                                      contrast: adj.contrast, saturation: adj.saturation)
         if adj.temperature != 0 || adj.tint != 0 {
@@ -1895,7 +2348,133 @@ final class ReelEditorViewController: UIViewController,
                 img = f.outputImage ?? img
             }
         }
+        // Belleza (fase 2b): copia suavizada mezclada SOLO dentro de
+        // las zonas de rostro (máscara con borde difuminado). Sin
+        // rects para este instante, no hay efecto.
+        if adj.beauty > 0, !faceRects.isEmpty {
+            img = applyBeauty(img, renderRect: renderRect,
+                              faceRects: faceRects, amount: adj.beauty)
+        }
         return img.cropped(to: renderRect)
+    }
+
+    /// Suavizado de piel enmascarado a los rostros. Los rects llegan
+    /// normalizados de Vision (origen abajo-izquierda), el mismo
+    /// espacio que el CIImage del cuadro ya encuadrado.
+    private static func applyBeauty(_ image: CIImage, renderRect: CGRect,
+                                    faceRects: [CGRect], amount: Float) -> CIImage {
+        // Copia desenfocada (clamp para no oscurecer los bordes).
+        var blurred = image.clampedToExtent()
+        if let bf = CIFilter(name: "CIGaussianBlur") {
+            bf.setValue(blurred, forKey: kCIInputImageKey)
+            bf.setValue(4 + amount * 10, forKey: "inputRadius")
+            blurred = (bf.outputImage ?? image).cropped(to: renderRect)
+        } else {
+            return image
+        }
+        // La intensidad también modula la copia suavizada: se mezcla
+        // antes con el original según `amount`.
+        var soft = blurred
+        if amount < 0.999, let mix = CIFilter(name: "CIDissolveTransition") {
+            mix.setValue(image, forKey: kCIInputImageKey)
+            mix.setValue(blurred, forKey: "inputTargetImage")
+            mix.setValue(amount, forKey: "inputTime")
+            soft = (mix.outputImage ?? blurred).cropped(to: renderRect)
+        }
+        // Máscara: blanco sobre los rostros (expandidos ~35 %),
+        // negro en el resto, con feather por desenfoque.
+        var mask = CIImage(color: CIColor(red: 0, green: 0, blue: 0)).cropped(to: renderRect)
+        let white = CIImage(color: CIColor(red: 1, green: 1, blue: 1))
+        for r in faceRects {
+            let rect = CGRect(x: r.minX * renderRect.width,
+                              y: r.minY * renderRect.height,
+                              width: r.width * renderRect.width,
+                              height: r.height * renderRect.height)
+            let grown = rect.insetBy(dx: -rect.width * 0.18, dy: -rect.height * 0.18)
+            mask = white.cropped(to: grown).composited(over: mask)
+        }
+        if let mf = CIFilter(name: "CIGaussianBlur") {
+            mf.setValue(mask.clampedToExtent(), forKey: kCIInputImageKey)
+            mf.setValue(max(4, renderRect.width * 0.03), forKey: "inputRadius")
+            mask = (mf.outputImage ?? mask).cropped(to: renderRect)
+        }
+        guard let blend = CIFilter(name: "CIBlendWithMask") else { return image }
+        blend.setValue(soft, forKey: kCIInputImageKey)
+        blend.setValue(image, forKey: kCIInputBackgroundImageKey)
+        blend.setValue(mask, forKey: kCIInputMaskImageKey)
+        return (blend.outputImage ?? image).cropped(to: renderRect)
+    }
+
+    // MARK: Fondo por segmentación de persona (fase 2c)
+
+    /// Imagen UIImage encuadrada «cover» al tamaño de render como CIImage.
+    private static func coverCIImage(_ image: UIImage, size: CGSize) -> CIImage? {
+        guard let cg = image.cgImage else { return nil }
+        var img = CIImage(cgImage: cg)
+        let ext = img.extent
+        guard ext.width > 0, ext.height > 0 else { return nil }
+        let scale = max(size.width / ext.width, size.height / ext.height)
+        img = img.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let se = img.extent
+        img = img.transformed(by: CGAffineTransform(
+            translationX: -se.origin.x - (se.width - size.width) / 2,
+            y: -se.origin.y - (se.height - size.height) / 2))
+        return img.cropped(to: CGRect(origin: .zero, size: size))
+    }
+
+    /// Sustituye el fondo tras la persona segmentada. Cualquier fallo
+    /// (sin soporte, sin observación, error de Vision) devuelve el
+    /// cuadro intacto: nunca pantalla rara.
+    private static func applyPersonBackground(_ image: CIImage, renderRect: CGRect,
+                                              mode: String, color: CIColor,
+                                              bgImage: CIImage?) -> CIImage {
+        guard personSegmentationSupported else { return image }
+        let background: CIImage
+        switch mode {
+        case "blur":
+            var b = image.clampedToExtent()
+            if let bf = CIFilter(name: "CIGaussianBlur") {
+                bf.setValue(b, forKey: kCIInputImageKey)
+                bf.setValue(20, forKey: "inputRadius")
+                b = (bf.outputImage ?? image).cropped(to: renderRect)
+            }
+            background = b
+        case "color":
+            background = CIImage(color: color).cropped(to: renderRect)
+        case "image":
+            guard let bgImage = bgImage else { return image }
+            background = bgImage.cropped(to: renderRect)
+        default:
+            return image
+        }
+        // Segmentación a resolución reducida (máx. ~512 px de ancho).
+        let req = VNGeneratePersonSegmentationRequest()
+        req.qualityLevel = .fast
+        req.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        let down = renderRect.width > 0 ? min(1, 512 / renderRect.width) : 1
+        let small = image.transformed(by: CGAffineTransform(scaleX: down, y: down))
+        let handler = VNImageRequestHandler(ciImage: small, options: [:])
+        do { try handler.perform([req]) } catch { return image }
+        guard let obs = req.results?.first else { return image }
+        var mask = CIImage(cvPixelBuffer: obs.pixelBuffer)
+        let me = mask.extent
+        guard me.width > 0, me.height > 0 else { return image }
+        mask = mask.transformed(by: CGAffineTransform(scaleX: renderRect.width / me.width,
+                                                      y: renderRect.height / me.height))
+        let mExt = mask.extent
+        mask = mask.transformed(by: CGAffineTransform(translationX: -mExt.origin.x,
+                                                      y: -mExt.origin.y))
+        // Feather ligero de la máscara.
+        if let mf = CIFilter(name: "CIGaussianBlur") {
+            mf.setValue(mask.clampedToExtent(), forKey: kCIInputImageKey)
+            mf.setValue(2, forKey: "inputRadius")
+            mask = (mf.outputImage ?? mask).cropped(to: renderRect)
+        }
+        guard let blend = CIFilter(name: "CIBlendWithMask") else { return image }
+        blend.setValue(image, forKey: kCIInputImageKey)
+        blend.setValue(background, forKey: kCIInputBackgroundImageKey)
+        blend.setValue(mask, forKey: kCIInputMaskImageKey)
+        return (blend.outputImage ?? image).cropped(to: renderRect)
     }
 
     // MARK: - Capas para la exportación (textos / stickers / dibujo / subtítulos)
@@ -1912,7 +2491,8 @@ final class ReelEditorViewController: UIViewController,
 
         func addTextLayer(text: String, fontSize: CGFloat, bold: Bool, color: UIColor,
                           center: CGPoint, start: Double, end: Double,
-                          animation: String, background: Bool) {
+                          animation: String, background: Bool,
+                          track: [(time: Double, center: CGPoint)]? = nil) {
             let font = UIFont.systemFont(ofSize: fontSize * scale, weight: bold ? .bold : .regular)
             let textSize = (text as NSString).size(withAttributes: [.font: font])
             let layer = CATextLayer()
@@ -1940,6 +2520,42 @@ final class ReelEditorViewController: UIViewController,
             fade.isRemovedOnCompletion = false
             fade.fillMode = .forwards
             layer.add(fade, forKey: "reelVisible")
+            // Seguimiento facial (fase 2a): animación de posición por
+            // fotogramas clave desde las muestras de rostro; fuera de
+            // las muestras se mantiene la última posición conocida
+            // (extremos anclados al primer/último centro detectado).
+            if let track = track, let firstS = track.first, let lastS = track.last {
+                var times: [Double] = []
+                var points: [CGPoint] = []
+                if firstS.time > start + 0.001 {
+                    times.append(start)
+                    points.append(firstS.center)
+                }
+                for s in track {
+                    times.append(s.time)
+                    points.append(s.center)
+                }
+                if lastS.time < end - 0.001 {
+                    times.append(end)
+                    points.append(lastS.center)
+                }
+                if times.count >= 2 {
+                    let pos = CAKeyframeAnimation(keyPath: "position")
+                    // Centro editor (origen arriba-izquierda) → posición
+                    // de capa (origen abajo-izquierda): y se invierte.
+                    pos.values = points.map {
+                        NSValue(cgPoint: CGPoint(x: $0.x * size.width,
+                                                 y: (1 - $0.y) * size.height))
+                    }
+                    pos.keyTimes = times.map { NSNumber(value: ($0 - start) / dur) }
+                    pos.beginTime = AVCoreAnimationBeginTimeAtZero + start
+                    pos.duration = dur
+                    pos.calculationMode = .linear
+                    pos.isRemovedOnCompletion = false
+                    pos.fillMode = .forwards
+                    layer.add(pos, forKey: "reelFaceTrack")
+                }
+            }
             if animation == "zoom" {
                 let z = CABasicAnimation(keyPath: "transform.scale")
                 z.fromValue = 0.3
@@ -1947,7 +2563,7 @@ final class ReelEditorViewController: UIViewController,
                 z.beginTime = AVCoreAnimationBeginTimeAtZero + start
                 z.duration = 0.35
                 layer.add(z, forKey: "reelZoomIn")
-            } else if animation == "slide" {
+            } else if animation == "slide", track == nil {
                 let s = CABasicAnimation(keyPath: "position.x")
                 s.fromValue = layer.position.x - 120 * scale
                 s.toValue = layer.position.x
@@ -1962,7 +2578,8 @@ final class ReelEditorViewController: UIViewController,
             addTextLayer(text: ov.text, fontSize: ov.fontSize, bold: ov.bold, color: ov.color,
                          center: ov.center, start: ov.startSec,
                          end: min(ov.endSec, totalDuration), animation: ov.animation,
-                         background: false)
+                         background: false,
+                         track: ov.followFace ? faceSamples(for: ov) : nil)
         }
         for sub in subtitles {
             addTextLayer(text: sub.text, fontSize: 17, bold: true, color: .white,
@@ -1997,14 +2614,150 @@ final class ReelEditorViewController: UIViewController,
             guard let self = self else { return }
             guard let built = self.buildComposition() else {
                 self.player.replaceCurrentItem(with: nil)
+                self.previewOutput = nil
                 return
             }
             let item = AVPlayerItem(asset: built.composition)
             item.videoComposition = built.videoComposition
             item.audioMix = built.audioMix
+            // Salida de cuadros para el seguimiento facial en vivo.
+            let out = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+            ])
+            item.add(out)
+            self.previewOutput = out
             self.player.replaceCurrentItem(with: item)
+            self.ensureDisplayLink()
             self.updatePlayheadLabel()
             self.refreshOverlays()
+        }
+    }
+
+    // MARK: - Vision: detección de rostros y análisis de la línea (fase 2a/2b)
+
+    /// Rects normalizados de Vision (origen abajo-izquierda) de un buffer.
+    private static func detectFaceRects(in pixelBuffer: CVPixelBuffer) -> [CGRect] {
+        let request = VNDetectFaceRectanglesRequest()
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, options: [:])
+        do { try handler.perform([request]) } catch { return [] }
+        return (request.results ?? []).map { $0.boundingBox }
+    }
+
+    /// Rects normalizados de Vision de una imagen CG.
+    private static func detectFaceRects(in cgImage: CGImage) -> [CGRect] {
+        let request = VNDetectFaceRectanglesRequest()
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        do { try handler.perform([request]) } catch { return [] }
+        return (request.results ?? []).map { $0.boundingBox }
+    }
+
+    private func faceTimelineKeyNow() -> String {
+        let clipsKey = clips.map {
+            "\($0.id):\(Int($0.startSec * 10)):\(Int($0.endSec * 10)):\(Int($0.speed * 100)):\($0.reversed ? 1 : 0)"
+        }.joined(separator: "|")
+        return clipsKey + "@" + aspect
+    }
+
+    /// Pasada de análisis ligera (≤5 fps de muestreo, cuadros reducidos)
+    /// que llena `faceTimeline` para la belleza y el seguimiento al
+    /// exportar. Si la línea no cambió desde la última pasada, no hace
+    /// nada. Los callbacks se ejecutan en el hilo principal.
+    private func ensureFaceAnalysis(completion: (() -> Void)? = nil) {
+        if let completion = completion { faceAnalysisCallbacks.append(completion) }
+        let key = faceTimelineKeyNow()
+        if key == faceTimelineKey && !faceTimeline.isEmpty {
+            runFaceAnalysisCallbacks()
+            return
+        }
+        guard !faceAnalysisRunning else { return }
+        guard let built = buildComposition() else {
+            runFaceAnalysisCallbacks()
+            return
+        }
+        faceAnalysisRunning = true
+        let total = built.duration
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let gen = AVAssetImageGenerator(asset: built.composition)
+            gen.videoComposition = built.videoComposition
+            gen.appliesPreferredTrackTransform = true
+            gen.maximumSize = CGSize(width: 360, height: 640)
+            let tol = CMTime(seconds: 0.05, preferredTimescale: 600)
+            gen.requestedTimeToleranceBefore = tol
+            gen.requestedTimeToleranceAfter = tol
+            var table: [(time: Double, rects: [CGRect])] = []
+            var tt = 0.0
+            var guardCount = 0
+            while tt <= total && guardCount < 400 {
+                guardCount += 1
+                let when = CMTime(seconds: tt, preferredTimescale: 600)
+                if let cg = try? gen.copyCGImage(at: when, actualTime: nil) {
+                    table.append((time: tt, rects: ReelEditorViewController.detectFaceRects(in: cg)))
+                }
+                tt += 0.2
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.faceTimeline = table
+                self.faceTimelineKey = key
+                self.faceAnalysisRunning = false
+                self.runFaceAnalysisCallbacks()
+            }
+        }
+    }
+
+    private func runFaceAnalysisCallbacks() {
+        let cbs = faceAnalysisCallbacks
+        faceAnalysisCallbacks.removeAll()
+        for cb in cbs { cb() }
+    }
+
+    /// Muestras (tiempo de composición, centro en coords. de editor:
+    /// origen arriba-izquierda) del primer rostro para un overlay.
+    private func faceSamples(for ov: ReelTextOverlay) -> [(time: Double, center: CGPoint)] {
+        let end = min(ov.endSec, totalDuration)
+        return faceTimeline.compactMap { entry in
+            guard entry.time >= ov.startSec, entry.time <= end,
+                  let r = entry.rects.first else { return nil }
+            return (time: entry.time, center: CGPoint(x: r.midX, y: 1 - r.midY))
+        }
+    }
+
+    /// Tick de la previa: si hay overlays con «seguir rostro» visibles,
+    /// detecta el rostro en el cuadro actual (≤10 fps, en segundo
+    /// plano) y mueve su vista al centro del rostro con suavizado.
+    @objc private func previewTick() {
+        guard player.rate > 0, let out = previewOutput else { return }
+        let cur = CMTimeGetSeconds(player.currentTime())
+        let tracked = overlays.filter { $0.followFace && cur >= $0.startSec && cur <= $0.endSec }
+        guard !tracked.isEmpty, !faceCheckBusy else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastFaceCheck >= 0.1 else { return }
+        let itemTime = out.itemTime(forHostTime: now)
+        guard itemTime.isValid, itemTime.isNumeric,
+              out.hasNewPixelBuffer(forItemTime: itemTime) else { return }
+        var displayTime = CMTime.zero
+        guard let pb = out.copyPixelBuffer(forItemTime: itemTime,
+                                           itemTimeForDisplay: &displayTime) else { return }
+        lastFaceCheck = now
+        faceCheckBusy = true
+        faceQueue.async { [weak self] in
+            let rects = ReelEditorViewController.detectFaceRects(in: pb)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.faceCheckBusy = false
+                guard let rect = rects.first else { return }
+                let center = CGPoint(x: rect.midX, y: 1 - rect.midY)
+                for ov in tracked {
+                    let prev = self.faceSmoothed[ov.id] ?? ov.center
+                    let sm = CGPoint(x: prev.x + (center.x - prev.x) * 0.35,
+                                     y: prev.y + (center.y - prev.y) * 0.35)
+                    self.faceSmoothed[ov.id] = sm
+                    if let v = self.overlayView.subviews.first(where: { $0.tag == ov.id.hashValue }) {
+                        v.center = CGPoint(x: sm.x * self.overlayView.bounds.width,
+                                           y: sm.y * self.overlayView.bounds.height)
+                    }
+                }
+            }
         }
     }
 
@@ -2094,6 +2847,24 @@ final class ReelEditorViewController: UIViewController,
     // MARK: - Exportación
 
     @objc private func exportTapped() {
+        guard !clips.isEmpty else {
+            setStatus(t("Añade al menos un clip.", "Add at least one clip."))
+            return
+        }
+        // Fase 2: si la belleza o el seguimiento facial están activos
+        // y la tabla de rostros no está al día, primero la pasada de
+        // análisis; la exportación en sí no cambia de forma.
+        let needsFaces = adjustments.beauty > 0 || overlays.contains { $0.followFace }
+        if needsFaces && (faceTimelineKey != faceTimelineKeyNow() || faceTimeline.isEmpty) {
+            setStatus(t("Analizando rostros…", "Analyzing faces…"))
+            player.pause()
+            ensureFaceAnalysis { [weak self] in self?.performExport() }
+            return
+        }
+        performExport()
+    }
+
+    private func performExport() {
         guard !clips.isEmpty else {
             setStatus(t("Añade al menos un clip.", "Add at least one clip."))
             return

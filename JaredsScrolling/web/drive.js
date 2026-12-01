@@ -146,6 +146,26 @@
     };
   })();
 
+  /* ================= v0.9: streaming de video (jsstream) ==============
+   * En la carcasa iOS, ViewController registra un WKURLSchemeHandler
+   * para el esquema «jsstream» e inyecta window.__JS_STREAM__ = true a
+   * document start (WKUserScript). Con la bandera activa, un VIDEO se
+   * resuelve SIN fetch ni Blob: la URL jsstream://file/<fileId> la
+   * sirve el nativo desde Drive con Authorization y Range, en
+   * streaming progresivo. Sin bandera (Chrome de escritorio, suites)
+   * todo sigue por el camino Blob de siempre. Si un <video> jsstream
+   * falla al reproducirse, la vista (app.js) marca el fileId aquí con
+   * disableStreaming y reintenta UNA vez por fetchDriveFile: la marca
+   * hace que resolveMediaSrc no vuelva a entregar la URL de streaming
+   * para ese archivo (sin bucles). Las FOTOS nunca van por streaming. */
+  var _streamOff = {};
+  function streamUrlFor(media) {
+    if (!media || media.kind !== "video" || !media.fileId) return null;
+    if (!window.__JS_STREAM__) return null;
+    if (_streamOff[media.fileId]) return null;
+    return "jsstream://file/" + encodeURIComponent(media.fileId);
+  }
+
   /* ============================ MockDrive ============================== */
   var LS_NET = "js_network_v1";
   var LS_SESSION = "js_session";
@@ -1049,7 +1069,14 @@
   };
   MockDrive.prototype.resolveMediaSrc = function (owner, media) {
     if (!media || !media.fileId) return Promise.resolve(null);
+    var stream = streamUrlFor(media);
+    if (stream) return Promise.resolve(stream);
     return this.fetchDriveFile(owner, media.fileId);
+  };
+  /* v0.9: la vista marca un fileId cuyo <video> jsstream falló, para
+   * que no se le vuelva a entregar la URL de streaming (ver app.js). */
+  MockDrive.prototype.disableStreaming = function (fileId) {
+    if (fileId) _streamOff[fileId] = true;
   };
   MockDrive.prototype.maybeMigrateV8 = function () { return Promise.resolve(false); };
   MockDrive.prototype.createReel = function (me, data) {
@@ -2642,6 +2669,37 @@
              }),
              _fs: true };
   };
+  /* v0.9 («todo reparado»): privacidad POR ÁLBUM y POR FOTO también
+   * al servir álbumes de Firestore. Hasta la v0.8.1 el adaptador real
+   * entregaba el álbum completo a cualquier miembro: las reglas de
+   * Firestore dejan leer el documento a toda la red y _fsAlbumToApp
+   * no filtraba (la regla solo existía en MockDrive y en el portero
+   * legado). Aquí se aplica la MISMA semántica que MockDrive: la
+   * privacidad efectiva del álbum = la suya o el ajuste global del
+   * perfil del dueño; la de la foto = la suya o la efectiva del
+   * álbum; el dueño y el admin lo ven todo; 'network' lo ve toda la
+   * red; 'friends' solo los amigos del dueño (campo friends de SU
+   * documento de miembro). Devuelve null si el álbum entero no es
+   * visible para este visitante. */
+  GoogleDriveAdapter.prototype._fsAlbumForViewer = function (doc, me, owner) {
+    var app = this._fsAlbumToApp(doc);
+    if (me === owner || me === window.JS_CONFIG.ADMIN_EMAIL) return app;
+    var ownerDoc = (this._membersRt || {})[owner] || {};
+    var globalSetting = (ownerDoc.privacy && ownerDoc.privacy.albums) || "friends";
+    var friends = ownerDoc.friends || [];
+    var allows = function (setting) {
+      if (setting === "network") return true;
+      if (setting === "onlyme" || setting === "nobody") return false;
+      return friends.indexOf(me) >= 0; // 'friends'
+    };
+    var effAlbum = doc.privacy || globalSetting;
+    if (!allows(effAlbum)) return null;
+    app.photos = app.photos.filter(function (ph) {
+      var effPhoto = (ph.privacy && ph.privacy !== "inherit") ? ph.privacy : effAlbum;
+      return allows(effPhoto);
+    });
+    return app;
+  };
   GoogleDriveAdapter.prototype.getAlbums = function (me, owner) {
     var self = this;
     var legacy = this._gatekeeper("albums", { email: owner })
@@ -2651,7 +2709,10 @@
     return Promise.all([legacy, this._albumsFor(owner)]).then(function (res) {
       var byId = {};
       (res[0] || []).forEach(function (a) { byId[a.id] = a; });
-      (res[1] || []).forEach(function (d) { byId[d.id] = self._fsAlbumToApp(d); });
+      (res[1] || []).forEach(function (d) {
+        var app = self._fsAlbumForViewer(d, me, owner);
+        if (app) byId[d.id] = app;
+      });
       return Object.keys(byId).map(function (k) { return byId[k]; });
     });
   };
@@ -3533,7 +3594,16 @@
    * medio (post/mensaje/reel) desde el Drive de su autor. */
   GoogleDriveAdapter.prototype.resolveMediaSrc = function (owner, media) {
     if (!media || !media.fileId) return Promise.resolve(null);
+    /* v0.9: video + carcasa con handler jsstream → URL de streaming
+     * directa, sin descargar el archivo entero como Blob. */
+    var stream = streamUrlFor(media);
+    if (stream) return Promise.resolve(stream);
     return this.fetchDriveFile(owner, media.fileId);
+  };
+  /* v0.9: la vista marca un fileId cuyo <video> jsstream falló, para
+   * que no se le vuelva a entregar la URL de streaming (ver app.js). */
+  GoogleDriveAdapter.prototype.disableStreaming = function (fileId) {
+    if (fileId) _streamOff[fileId] = true;
   };
   /* Migración v0.8 (los 2 miembros actuales): al primer arranque,
    * la app crea mi carpeta, la comparte según el directorio y COPIA
