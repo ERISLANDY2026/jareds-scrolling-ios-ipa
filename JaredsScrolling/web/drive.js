@@ -3198,6 +3198,15 @@
   GoogleDriveAdapter.prototype._mergeMessages = function (me, other, gkMsgs) {
     var convId = window.JSRealtime.convId(me, other);
     var byId = {};
+    /* v0.9.1: el histórico del portero CACHEADO entra SIEMPRE en la
+     * fusión, también cuando el llamante pasa [] (getMessagesLive,
+     * que es lo que pinta paintChatMessages al repintar en vivo):
+     * antes el repintado descartaba el histórico y los mensajes
+     * anteriores «desaparecían» de la vista aunque seguían guardados
+     * en el portero. El argumento, si viene, manda sobre la caché
+     * (es la copia fresca recién traída); la deduplicación es por
+     * id, como ya hacía la fusión. */
+    (this._gkMsgCache[convId] || []).forEach(function (m) { byId[m.id] = m; });
     (gkMsgs || []).forEach(function (m) { byId[m.id] = m; });
     (this._msgCache[convId] || []).forEach(function (m) { byId[m.id] = m; });
     var out = Object.keys(byId).map(function (k) { return byId[k]; });
@@ -3258,8 +3267,21 @@
       self._flushOutbox();
     }).catch(function (err) {
       var code = String((err && err.message) || "");
+      /* v0.9.1: el SDK real de Firestore NUNCA pone «PERMISSION_DENIED»
+       * en err.message (dice «Missing or insufficient permissions»);
+       * la señal fiable es err.code. Sin clasificar por code, una
+       * denegación real se trataba como transitoria: reintento con
+       * espera creciente PARA SIEMPRE y la burbuja clavada en
+       * «Sending...». Permanentes por code: permission-denied (las
+       * reglas no van a cambiar reintentando), not-found e
+       * invalid-argument (el documento/la petición no se arreglan
+       * solos). Se conservan los textos propios del adaptador y del
+       * doble (PERMISSION_DENIED, NOT_FRIENDS, MEMBER_NOT_FOUND,
+       * BLOCKED), que llegan en err.message. */
+      var sdkCode = String((err && err.code) || "");
       var permanent = ["PERMISSION_DENIED", "NOT_FRIENDS", "MEMBER_NOT_FOUND", "BLOCKED"]
-        .indexOf(code) >= 0;
+        .indexOf(code) >= 0 ||
+        ["permission-denied", "not-found", "invalid-argument"].indexOf(sdkCode) >= 0;
       var cur = self._loadOutbox(self._me);
       cur.forEach(function (e) {
         if (e.msg.id === head.msg.id) {

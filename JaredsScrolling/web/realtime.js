@@ -165,10 +165,24 @@
     var self = this;
     var parts = id.split("__");
     if (parts.indexOf(this.email) < 0) throw new Error("PERMISSION_DENIED");
-    var un = this._convRef(id).collection("messages").orderBy("ts")
+    /* v0.9.1 — LA TRAMPA QUE MATÓ LOS MENSAJES EN PRODUCCIÓN: la
+     * regla de lectura de messages exige myEmail() ∈
+     * resource.data.participants POR DOCUMENTO, y en Firestore las
+     * reglas NO son filtros: una consulta list sin el where que la
+     * regla puede probar se deniega ENTERA (permission-denied), el
+     * error caía en el callback vacío de onSnapshot y la suscripción
+     * moría en silencio → la caché de mensajes quedaba [] para
+     * siempre y los mensajes «desaparecían» al enviar. La consulta
+     * lleva ahora el where de participants (los documentos YA traen
+     * participants[]: la regla de creación lo exige) y SIN orderBy:
+     * basta el índice automático de un campo, sin índice compuesto;
+     * el orden por ts se hace aquí, en el callback. */
+    var un = this._convRef(id).collection("messages")
+      .where("participants", "array-contains", this.email)
       .onSnapshot(function (snap) {
         var out = [];
         snap.forEach(function (d) { out.push(d.data()); });
+        out.sort(function (a, b) { return (a.ts || 0) - (b.ts || 0); });
         cb(out);
       }, function () {});
     return this._track(un);
@@ -261,7 +275,14 @@
   };
   FirestoreTransport.prototype.onPosts = function (spec, cb) {
     var q = this.db.collection("posts");
-    if (spec.all) { /* colección entera (panel del admin) */ }
+    /* v0.9.1 — la variante {all} (panel del admin) era otra consulta
+     * SIN where contra una regla que depende de resource.data
+     * (deleted == false y canSeePost): lleva el where de deleted,
+     * que es la parte de la regla que un where puede probar (para el
+     * admin, canSeePost se cumple por isAdmin()). Las variantes
+     * author/authors ya llevaban su where; su resto de regla pasa
+     * por areFriends() con get(), fuera de este patrón mínimo. */
+    if (spec.all) { q = q.where("deleted", "==", false); }
     else if (spec.author) q = q.where("author", "==", spec.author);
     else if (spec.authors && spec.authors.length) q = q.where("author", "in", spec.authors.slice(0, 30));
     else { cb([]); return function () {}; }
@@ -299,10 +320,16 @@
    * Álbumes: colección `albums` por dueño; los originales viven en
    * el Drive del dueño y el documento lleva miniaturas + fileIds. */
   FirestoreTransport.prototype.onReels = function (cb) {
-    var un = this.db.collection("reels").orderBy("ts", "desc").limit(100)
+    /* v0.9.1 — misma trampa que onMessages: la regla de lectura de
+     * reels exige resource.data.deleted == false y la consulta no
+     * llevaba NINGÚN where → denegada entera en producción. Lleva el
+     * where de deleted y el orden por ts (desc) se hace en el
+     * callback, sin orderBy (sin índice compuesto). */
+    var un = this.db.collection("reels").where("deleted", "==", false).limit(100)
       .onSnapshot(function (snap) {
         var out = [];
         snap.forEach(function (d) { out.push(d.data()); });
+        out.sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); });
         cb(out);
       }, function () {});
     return this._track(un);
