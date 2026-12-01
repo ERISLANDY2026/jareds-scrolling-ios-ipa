@@ -96,7 +96,13 @@ service cloud.firestore {
     // ---------- conversaciones y mensajes ----------
     match /conversations/{convId} {
       // Solo los dos participantes. SIN excepción para el admin.
-      allow read: if isMember() && myEmail() in resource.data.participants;
+      // El get admite el documento aún inexistente: es el primer paso de
+      // la transacción que crea la conversación al enviar el primer
+      // mensaje (sobre un doc inexistente resource es null y el get se
+      // denegaría, matando la transacción). El list sigue exigiendo
+      // participación sobre documentos reales.
+      allow get: if isMember() && (!exists(/databases/$(database)/documents/conversations/$(convId)) || myEmail() in resource.data.participants);
+      allow list: if isMember() && myEmail() in resource.data.participants;
       allow create, update: if isMember()
         && myEmail() in request.resource.data.participants
         && request.resource.data.participants.size() == 2;
