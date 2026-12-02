@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		606060606060606060606060 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 101010101010101010101010 /* AppDelegate.swift */; };
+		F3F3F3F3F3F3F3F3F3F3F3F3 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2E2E2E2E2E2E2E2E2E2E2E2 /* SceneDelegate.swift */; };
 		707070707070707070707070 /* ViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 202020202020202020202020 /* ViewController.swift */; };
 		C1C1C1C1C1C1C1C1C1C1C1C1 /* ReelEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1D1D1D1D1D1D1D1D1D1D1D1 /* ReelEditor.swift */; };
 		808080808080808080808080 /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 404040404040404040404040 /* LaunchScreen.storyboard */; };
@@ -17,6 +18,7 @@
 
 /* Begin PBXFileReference section */
 		101010101010101010101010 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		E2E2E2E2E2E2E2E2E2E2E2E2 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		202020202020202020202020 /* ViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewController.swift; sourceTree = "<group>"; };
 		D1D1D1D1D1D1D1D1D1D1D1D1 /* ReelEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReelEditor.swift; sourceTree = "<group>"; };
 		303030303030303030303030 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -57,6 +59,7 @@
 			isa = PBXGroup;
 			children = (
 				101010101010101010101010 /* AppDelegate.swift */,
+				E2E2E2E2E2E2E2E2E2E2E2E2 /* SceneDelegate.swift */,
 				202020202020202020202020 /* ViewController.swift */,
 				D1D1D1D1D1D1D1D1D1D1D1D1 /* ReelEditor.swift */,
 				404040404040404040404040 /* LaunchScreen.storyboard */,
@@ -138,6 +141,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				606060606060606060606060 /* AppDelegate.swift in Sources */,
+				F3F3F3F3F3F3F3F3F3F3F3F3 /* SceneDelegate.swift in Sources */,
 				707070707070707070707070 /* ViewController.swift in Sources */,
 				C1C1C1C1C1C1C1C1C1C1C1C1 /* ReelEditor.swift in Sources */,
 			);
