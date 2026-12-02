@@ -49,6 +49,11 @@
  *   onPosts(spec, cb) -> unsub   spec {authors:[..]}|{author}|{all:1}
  *   putPost(doc) -> Promise
  *   mutatePost(id, fn) -> Promise<doc>   fn(doc, myEmail) -> doc|null
+ *   --- v0.9.4 build 18 ---
+ *   addPostComment(postId, comment) -> Promise   comentario como
+ *     documento de la subcolección posts/{id}/comments (confirmar
+ *     un comentario ya NO reescribe el documento del post)
+ *   onPostComments(postId, cb) -> unsub   cb([comentarios por ts])
  *   setPresence(email, ts) / deletePresence(email) -> Promise
  *   onPresence(cb) -> unsub            cb({email: ts})
  *   putMember(doc) / deleteMemberDeep(email) -> Promise
@@ -393,6 +398,34 @@
         return next;
       });
     });
+  };
+  /* ================= v0.9.4 build 18: comentarios FUERA del post ===
+   * Los comentarios nuevos viven como documentos de la subcolección
+   * posts/{id}/comments: confirmar uno ya no lee ni reescribe el
+   * documento entero del post (que crecía con cada comentario y
+   * lleva las miniaturas). Los comentarios antiguos siguen dentro
+   * del array `comments` del post y el adaptador fusiona ambas
+   * fuentes al pintar — ninguno se pierde. Sin orderBy (el orden
+   * por ts se hace aquí, sin índices compuestos; misma lección de
+   * la v0.9.1). La regla de la subcolección vive en firestore.rules
+   * (pendiente de publicar: mientras tanto el adaptador cae al
+   * array de siempre si la escritura se deniega). */
+  FirestoreTransport.prototype.addPostComment = function (postId, comment) {
+    if (!comment || comment.author !== this.email) {
+      return Promise.reject(new Error("PERMISSION_DENIED"));
+    }
+    return this.db.collection("posts").doc(postId).collection("comments")
+      .doc(comment.id).set(comment).then(function () { return comment; });
+  };
+  FirestoreTransport.prototype.onPostComments = function (postId, cb) {
+    var un = this.db.collection("posts").doc(postId).collection("comments")
+      .onSnapshot(function (snap) {
+        var out = [];
+        snap.forEach(function (d) { out.push(d.data()); });
+        out.sort(function (a, b) { return (a.ts || 0) - (b.ts || 0); });
+        cb(out);
+      }, function () {});
+    return this._track(un);
   };
   /* ================= v0.8: REELS y ÁLBUMES =================
    * Reels: colección `reels`, PÚBLICA para todos los miembros de la

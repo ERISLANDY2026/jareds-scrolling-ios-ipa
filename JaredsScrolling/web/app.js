@@ -1408,7 +1408,15 @@
         scheduleRepaint("feed", function () {
           shieldedPaint("feed",
             function () { renderFeed(); },
-            function () { syncAllPostChips(feedPostsMerged()); });
+            function () {
+              var posts = feedPostsMerged();
+              syncAllPostChips(posts);
+              /* Build 18: con la caja activa, las zonas de
+               * comentarios también se parchean por tarjeta —
+               * la lista no es la caja: ni el foco, ni el texto,
+               * ni el scroll se mueven. */
+              syncAllPostComments(posts);
+            });
         });
       }
     } else if (evt.kind === "directory") {
@@ -1591,6 +1599,43 @@
       patchPollBlock(node.getAttribute("data-poll-for"));
     });
   }
+  /* ¿Puedo comentar este post? Autor o amigo del autor (nº 3). */
+  function canCommentOn(p) { return p.author === ME.email || !!MY_FRIENDS[p.author]; }
+  /* El hilo de comentarios de un post (recursivo por parentId).
+   * Vive fuera de postCard desde el build 18: el parcheo por
+   * tarjeta regenera SOLO esta pieza para una tarjeta. */
+  function commentThreadHtml(p) {
+    var canComment = canCommentOn(p);
+    function threadHtml(parentId, depth) {
+      return (p.comments || []).filter(function (c) { return (c.parentId || null) === parentId; }).map(function (c) {
+        var cm = memberOf(c.author);
+        var html = '<div class="comment" data-testid="comment" data-comment-id="' + c.id + '" style="margin-left:' + (Math.min(depth, 3) * 16) + 'px">' +
+          '<img src="' + cm.photo + '" alt=""><div><span class="who">' + esc(cm.name) + "</span>" + esc(c.text) +
+          (c.photo ? '<img class="comment-photo" data-testid="comment-photo" src="' + c.photo + '" alt="">' : "") +
+          (c.failed ? '<span class="msg-status failed" data-testid="comment-failed">' + esc(t("commentFailed")) + '</span> <button class="reply-btn" data-action="comment-retry" data-comment-id="' + c.id + '">' + esc(t("retry")) + "</button>"
+                    : (c.pending ? '<span class="msg-status" data-testid="comment-pending">' + esc(t("sendingMsg")) + "</span>" : "")) +
+          (canComment ? '<br><button class="reply-btn" data-action="comment-reply" data-comment-id="' + c.id + '" data-name="' + esc(cm.name) + '">' + esc(t("reply")) + "</button>" : "") +
+          "</div></div>";
+        return html + threadHtml(c.id, depth + 1);
+      }).join("");
+    }
+    return threadHtml(null, 0);
+  }
+  /* Los bits del borrador de comentario de un post (chip de
+   * respuesta y miniatura de la foto): pieza aparte de la lista
+   * para parchearla sin tocar ni la lista ni la caja. */
+  function commentDraftBitsHtml(postId) {
+    var bits = "";
+    if (commentDraft.postId === postId && commentDraft.parentId) {
+      bits += '<div style="margin-top:8px"><span class="chip">' + icon("comment") + " " + esc(commentDraft.replyName) +
+        ' <button class="rm-inline" data-action="comment-reply-cancel">×</button></span></div>';
+    }
+    if (commentDraft.postId === postId && commentDraft.photo) {
+      bits += '<div style="margin-top:8px"><img data-testid="comment-photo-preview" src="' + commentDraft.photo + '" style="width:74px;height:56px;object-fit:cover;border-radius:8px;vertical-align:middle"> ' +
+        '<button class="chip" data-action="comment-photo-remove">×</button></div>';
+    }
+    return bits;
+  }
   function postCard(p) {
     POST_CACHE[p.id] = p;
     var a = memberOf(p.author);
@@ -1605,35 +1650,19 @@
     }).join("");
     /* Comentarios CON HILO y con foto (Batería 3 nº 1/2). Comentar:
      * SOLO los amigos del autor (nº 3) — la capa de datos lo exige
-     * (COMMENT_NOT_ALLOWED) y aquí se refleja en la interfaz. */
-    var canComment = p.author === ME.email || !!MY_FRIENDS[p.author];
-    function threadHtml(parentId, depth) {
-      return p.comments.filter(function (c) { return (c.parentId || null) === parentId; }).map(function (c) {
-        var cm = memberOf(c.author);
-        var html = '<div class="comment" data-testid="comment" data-comment-id="' + c.id + '" style="margin-left:' + (Math.min(depth, 3) * 16) + 'px">' +
-          '<img src="' + cm.photo + '" alt=""><div><span class="who">' + esc(cm.name) + "</span>" + esc(c.text) +
-          (c.photo ? '<img class="comment-photo" data-testid="comment-photo" src="' + c.photo + '" alt="">' : "") +
-          (c.failed ? '<span class="msg-status failed" data-testid="comment-failed">' + esc(t("commentFailed")) + '</span> <button class="reply-btn" data-action="comment-retry" data-comment-id="' + c.id + '">' + esc(t("retry")) + "</button>"
-                    : (c.pending ? '<span class="msg-status" data-testid="comment-pending">' + esc(t("sendingMsg")) + "</span>" : "")) +
-          (canComment ? '<br><button class="reply-btn" data-action="comment-reply" data-comment-id="' + c.id + '" data-name="' + esc(cm.name) + '">' + esc(t("reply")) + "</button>" : "") +
-          "</div></div>";
-        return html + threadHtml(c.id, depth + 1);
-      }).join("");
-    }
+     * (COMMENT_NOT_ALLOWED) y aquí se refleja en la interfaz.
+     * Build 18: la zona de comentarios tiene TRES piezas con
+     * nombre — la lista (comments-list), los bits del borrador
+     * (comments-draft) y la caja (row-input) — para que el parcheo
+     * por tarjeta repinte la lista o los bits SIN tocar la caja. */
+    var canComment = canCommentOn(p);
     var commentsHtml = "";
     if (OPEN_COMMENTS[p.id]) {
-      var draftBits = "";
-      if (commentDraft.postId === p.id && commentDraft.parentId) {
-        draftBits += '<div style="margin-top:8px"><span class="chip">' + icon("comment") + " " + esc(commentDraft.replyName) +
-          ' <button class="rm-inline" data-action="comment-reply-cancel">×</button></span></div>';
-      }
-      if (commentDraft.postId === p.id && commentDraft.photo) {
-        draftBits += '<div style="margin-top:8px"><img data-testid="comment-photo-preview" src="' + commentDraft.photo + '" style="width:74px;height:56px;object-fit:cover;border-radius:8px;vertical-align:middle"> ' +
-          '<button class="chip" data-action="comment-photo-remove">×</button></div>';
-      }
-      commentsHtml = '<div class="comments" data-testid="comments">' + threadHtml(null, 0) +
+      commentsHtml = '<div class="comments" data-testid="comments">' +
+        '<div class="comments-list" data-testid="comments-list">' + commentThreadHtml(p) + "</div>" +
+        '<div class="comments-draft">' + commentDraftBitsHtml(p.id) + "</div>" +
         (canComment ?
-          draftBits + '<div class="row-input"><input data-testid="comment-input" placeholder="' + esc(t("writeComment")) + '" value="' + esc(draftGet("comment", p.id)) + '">' +
+          '<div class="row-input"><input data-testid="comment-input" placeholder="' + esc(t("writeComment")) + '" value="' + esc(draftGet("comment", p.id)) + '">' +
           '<button class="chip icon-chip" data-action="comment-photo" title="' + esc(t("sendPhoto")) + '">' + icon("camera") + '</button>' +
           '<button class="btn small" data-action="comment-send">' + esc(t("send")) + "</button></div>" :
           '<div class="empty" data-testid="comment-locked">' + icon("lock") + " " + esc(t("onlyFriendsComment")) + "</div>") +
@@ -1944,14 +1973,17 @@
   function feedSig(posts, groups) {
     return JSON.stringify([
       posts.map(function (p) {
-        var lastC = p.comments && p.comments.length ? p.comments[p.comments.length - 1] : null;
+        /* Build 18: los comentarios ya NO forman parte de la
+         * firma global — ni su conteo, ni el último, ni su estado
+         * pendiente, ni el borrador de la caja. Un comentario
+         * (mío o entrante, al enviar o al confirmar) jamás
+         * reconstruye el feed: se parchea por tarjeta con
+         * syncPostComments, que la pasada de chips invoca siempre. */
         return [p.id, p.edited ? 1 : 0, p.pending ? 1 : 0, p.failed ? 1 : 0, p.text || "",
                 (p.photos || []).length,
                 (p.media || []).map(function (m) { return m.kind + ":" + (m.fileId || ""); }).join(","),
                 p.videoPoster ? 1 : 0, p.location || "",
-                (p.comments || []).length, lastC ? lastC.id : "",
-                OPEN_COMMENTS[p.id] ? 1 : 0, EDIT_POST_ID === p.id ? 1 : 0,
-                commentDraft.postId === p.id ? (commentDraft.parentId || "") + "|" + (commentDraft.photo ? "1" : "") : ""];
+                OPEN_COMMENTS[p.id] ? 1 : 0, EDIT_POST_ID === p.id ? 1 : 0];
       }),
       (groups || []).map(function (g) { return [g.email, g.latest, (g.items || []).length]; })
     ]);
@@ -1998,6 +2030,70 @@
     });
   }
   function syncAllPostChips(posts) { (posts || []).forEach(syncPostChips); }
+  /* ============ build 18: parcheo de comentarios POR TARJETA ====
+   * Hasta el build 17, comentar reconstruía el feed ENTERO (la
+   * firma global llevaba el conteo y el último comentario) y el
+   * estado pendiente ni siquiera entraba en la firma: el rótulo
+   * «Enviando» quedaba colgado tras confirmar (diagnóstico de
+   * comentarios 2026-12-02). Desde este build los comentarios
+   * están FUERA de la firma global y se parchean por tarjeta:
+   * enviar, confirmar o fallar un comentario repinta SOLO la
+   * lista de comentarios de esa tarjeta y su chip de conteo —
+   * la foto no se re-crea, la caja no se destruye (conserva nodo,
+   * foco y texto) y el resto del feed ni se toca. */
+  function syncPostComments(post) {
+    if (!post || !ME) return;
+    POST_CACHE[post.id] = post;
+    var content = $("#content");
+    if (!content) return;
+    var card = content.querySelector('[data-testid="post"][data-post-id="' + post.id + '"]');
+    if (!card) return;
+    var chip = card.querySelector('[data-action="comments-toggle"]');
+    if (chip) {
+      var want = icon("comment") + " " + esc(t("comments")) + " (" + (post.comments || []).length + ")";
+      if (chip.innerHTML !== want) chip.innerHTML = want;
+    }
+    if (!OPEN_COMMENTS[post.id]) return;
+    var list = card.querySelector('[data-testid="comments-list"]');
+    if (!list) return;
+    var html = commentThreadHtml(post);
+    if (list.innerHTML !== html) list.innerHTML = html;
+  }
+  function syncAllPostComments(posts) { (posts || []).forEach(syncPostComments); }
+  /* La copia más fresca de un post para parchear: la del
+   * adaptador (con ecos y comentarios de la subcolección ya
+   * fusionados), la del feed o la última pintada. */
+  function postForPatch(postId) {
+    var p = null;
+    try { p = Drive.getPostCached ? Drive.getPostCached(postId) : null; } catch (e) { p = null; }
+    if (!p) p = freshPost(postId);
+    return p || POST_CACHE[postId] || null;
+  }
+  function patchPostComments(postId) {
+    var p = postForPatch(postId);
+    if (p) syncPostComments(p);
+  }
+  /* Pasada completa de zonas de comentarios del feed: las listas
+   * por tarjeta y los bits del borrador en curso (el HTML
+   * restaurado puede traerlos de una foto anterior). */
+  function syncFeedCommentZones(posts) {
+    syncAllPostComments(posts);
+    if (commentDraft.postId) patchCommentDraft(commentDraft.postId);
+  }
+  /* Parchea SOLO los bits del borrador (respuesta/foto) de una
+   * tarjeta. Devuelve false si la tarjeta no está en pantalla
+   * (el llamante decide si repinta la vista como antes). */
+  function patchCommentDraft(postId) {
+    var content = $("#content");
+    if (!content) return false;
+    var card = content.querySelector('[data-testid="post"][data-post-id="' + postId + '"]');
+    if (!card) return false;
+    var zone = card.querySelector(".comments-draft");
+    if (!zone) return false;
+    var html = commentDraftBitsHtml(postId);
+    if (zone.innerHTML !== html) zone.innerHTML = html;
+    return true;
+  }
   /* Volteo LOCAL e inmediato de un like/reacción: primero el dato
    * de mi copia (POST_CACHE) y al instante el chip en el DOM. La
    * confirmación posterior solo repinta si difiere (syncPostChips
@@ -2057,9 +2153,12 @@
     if (sig === FEED_SIG) {
       if (content.querySelector("[data-testid='stories']")) {
         /* Ya en pantalla y sin cambios estructurales: SOLO se
-         * parchean los chips de likes/reacciones que difieran. */
+         * parchean los chips de likes/reacciones que difieran y,
+         * desde el build 18, las zonas de comentarios por tarjeta
+         * (la lista y el conteo; la caja jamás se toca). */
         PS.feedChipSyncs++;
         syncAllPostChips(posts);
+        syncFeedCommentZones(posts);
         refreshBell();
         return;
       }
@@ -2068,6 +2167,7 @@
         PS.feedRestores++;
         content.innerHTML = VIEW_HTML.feed;
         syncAllPostChips(posts);
+        syncFeedCommentZones(posts);
         observeMore("#feed-more", appendFeedChunk);
         refreshBell();
         return;
@@ -4139,26 +4239,32 @@
         commentDraft.postId = pidR;
         commentDraft.parentId = el.getAttribute("data-comment-id");
         commentDraft.replyName = el.getAttribute("data-name") || "";
-        rerenderCurrent();
+        /* Build 18: solo cambian los bits del borrador de ESA
+         * tarjeta; si no está en pantalla, como antes. */
+        if (!patchCommentDraft(pidR)) rerenderCurrent();
         break;
       }
-      case "comment-reply-cancel":
+      case "comment-reply-cancel": {
+        var pidX = currentPostId(el);
         commentDraft.parentId = null; commentDraft.replyName = "";
-        rerenderCurrent();
+        if (!patchCommentDraft(pidX)) rerenderCurrent();
         break;
+      }
       case "comment-photo": {
         var pidP = currentPostId(el);
         pickPhoto(function (dataUrl) {
           commentDraft.postId = pidP;
           commentDraft.photo = dataUrl;
-          rerenderCurrent();
+          if (!patchCommentDraft(pidP)) rerenderCurrent();
         });
         break;
       }
-      case "comment-photo-remove":
+      case "comment-photo-remove": {
+        var pidQ = currentPostId(el);
         commentDraft.photo = null;
-        rerenderCurrent();
+        if (!patchCommentDraft(pidQ)) rerenderCurrent();
         break;
+      }
       case "comment-send": {
         var card = el.closest("[data-post-id]");
         var pidC = card.getAttribute("data-post-id");
@@ -4174,21 +4280,30 @@
          * borra y la háptica marca el envío. */
         draftSet("comment", pidC, "");
         haptic("light");
-        /* v0.6: pintado optimista al instante (eco del adaptador);
-         * la confirmación llega en segundo plano. */
         commentDraft = { postId: null, parentId: null, replyName: "", photo: null };
+        /* Build 18 (parcheo por tarjeta): la caja NO se destruye —
+         * su texto se vacía en el mismo nodo y el foco se queda
+         * donde estaba; los bits del borrador se parchean y el eco
+         * entra SOLO en la lista de esta tarjeta. La confirmación
+         * (o el fallo) vuelve a parchear la misma lista: el
+         * rótulo «Enviando» cae en ese momento. */
+        if (input) input.value = "";
+        patchCommentDraft(pidC);
         Drive.addComment(ME.email, pidC, text, opts).then(function () {
-          rerenderCurrent();
+          patchPostComments(pidC);
         }).catch(function (err) {
           if (String(err.message).indexOf("COMMENT_NOT_ALLOWED") >= 0) toast(t("onlyFriendsComment"));
-          rerenderCurrent();
+          patchPostComments(pidC);
         });
-        rerenderCurrent();
+        patchPostComments(pidC);
         break;
       }
       case "comment-retry": {
-        Drive.retryComment(ME.email, currentPostId(el), el.getAttribute("data-comment-id"))
-          .then(rerenderCurrent, rerenderCurrent);
+        var pidT = currentPostId(el);
+        Drive.retryComment(ME.email, pidT, el.getAttribute("data-comment-id"))
+          .then(function () { patchPostComments(pidT); },
+                function () { patchPostComments(pidT); });
+        patchPostComments(pidT);
         break;
       }
       case "delete-post": {

@@ -131,6 +131,33 @@ service cloud.firestore {
         (isAdmin() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deleted']))
       );
       allow delete: if false; // borrado lógico con deleted:true
+
+      // ---------- build 18: comentarios como subcolección ----------
+      // Los comentarios NUEVOS viven aquí, un documento por
+      // comentario: confirmar uno ya no reescribe el documento
+      // entero del post. Los antiguos quedan en el array `comments`
+      // del post (la rama de update de arriba se conserva para los
+      // builds ≤17 y como respaldo) y el cliente fusiona ambas
+      // fuentes al pintar. PENDIENTE DE PUBLICAR (build 18): hasta
+      // que estas reglas se publiquen, la escritura aquí se deniega
+      // y el adaptador cae al array de siempre — nadie pierde un
+      // comentario por el camino.
+      match /comments/{commentId} {
+        allow read: if isMember()
+          && get(/databases/$(database)/documents/posts/$(postId)).data.deleted == false
+          && canSeePost(get(/databases/$(database)/documents/posts/$(postId)).data);
+        allow create: if isMember()
+          && request.resource.data.author == myEmail()
+          && request.resource.data.id == commentId
+          && get(/databases/$(database)/documents/posts/$(postId)).data.deleted == false
+          && canSeePost(get(/databases/$(database)/documents/posts/$(postId)).data)
+          && (get(/databases/$(database)/documents/posts/$(postId)).data.author == myEmail()
+              || areFriends(myEmail(),
+                   get(/databases/$(database)/documents/posts/$(postId)).data.author))
+          && !blockedEither(myEmail(),
+               get(/databases/$(database)/documents/posts/$(postId)).data.author);
+        allow update, delete: if false; // comentarios inmutables, como hasta hoy
+      }
     }
 
     // ---------- conversaciones y mensajes ----------

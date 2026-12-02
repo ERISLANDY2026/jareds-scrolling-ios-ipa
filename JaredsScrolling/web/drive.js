@@ -861,6 +861,13 @@
     this._save();
     return Promise.resolve(p);
   };
+  /* Build 18 (demo): la copia cacheada de un post, para el
+   * parcheo por tarjeta de la zona de comentarios. */
+  MockDrive.prototype.getPostCached = function (postId) {
+    var p = null;
+    this.state.posts.forEach(function (x) { if (x.id === postId) p = x; });
+    return p;
+  };
 
   /* mensajes */
   MockDrive.prototype.getConversations = function (me) {
@@ -1730,6 +1737,14 @@
     this._gkMsgCache = {};        // convId -> mensajes del portero (sin RT)
     this._echoMsgs = {};          // convId -> [mensajes míos en vuelo, vía portero]
     this._echoComments = {};      // postId -> [comentarios míos en vuelo]
+    /* v0.9.4 build 18 — comentarios fuera del documento del post:
+     * los de la subcolección posts/{id}/comments que el listener
+     * ya trajo, las suscripciones vivas por post, y los comentarios
+     * legados (portero) confirmados en ESTE aparato que la copia
+     * cacheada del post aún no trae. */
+    this._postComments = {};      // postId -> [comentarios de la subcolección]
+    this._postCommentSubs = {};   // postId -> unsub del listener de comentarios
+    this._localComments = {};     // postId -> [legados confirmados localmente]
     this._callCache = {};         // callId -> documento de llamada
     this._myBlocked = null;       // [emails] bloqueados por mí (espejo)
     /* Arreglo build 16: mi documento privado (memberPrivate) y la
@@ -2569,7 +2584,7 @@
         .map(function (d) { return self._fsToAppPost(d); });
       return this._withEchoComments(posts);
     }
-    return this._withEchoComments(this._feedCacheGk || []);
+    return this._withEchoComments(this._mergeExtraComments(this._feedCacheGk || []));
   };
   /* Fusiona en cada post los comentarios míos que aún vuelan (eco):
    * se pintan al instante como pendientes; cuando el comentario real
@@ -2591,6 +2606,84 @@
       p.comments = base.concat(kept);
     });
     return posts;
+  };
+  /* v0.9.4 build 18 — ¿dos comentarios son «el mismo»? Por id, o
+   * por la heurística de fusión de siempre (autor + texto + ts en
+   * 30 s): el portero legado acuña su propio id al confirmar. */
+  GoogleDriveAdapter.prototype._sameComment = function (a, b) {
+    return !!a && !!b && (a.id === b.id ||
+      (a.author === b.author && a.text === b.text &&
+       Math.abs((a.ts || 0) - (b.ts || 0)) < 30000));
+  };
+  /* v0.9.4 build 18 — fusiona en cada post las fuentes de
+   * comentarios que NO viven en su documento: los de la
+   * subcolección de Firestore ya escuchados y los legados
+   * confirmados en este aparato. La lista resultante es un array
+   * NUEVO ordenado por ts (estable): la copia cacheada del post
+   * nunca se contamina y ningún comentario se duplica ni se
+   * pierde — los viejos del array `comments` se siguen viendo. */
+  GoogleDriveAdapter.prototype._mergeExtraComments = function (posts) {
+    var self = this;
+    (posts || []).forEach(function (p) {
+      var extra = (self._postComments[p.id] || []).concat(self._localComments[p.id] || []);
+      if (!extra.length) return;
+      var merged = (p.comments || []).slice();
+      extra.forEach(function (c) {
+        var dup = merged.some(function (b) { return self._sameComment(b, c); });
+        if (!dup) merged.push(c);
+      });
+      var indexed = merged.map(function (c, i) { return { c: c, i: i }; });
+      indexed.sort(function (x, y) {
+        return ((x.c.ts || 0) - (y.c.ts || 0)) || (x.i - y.i);
+      });
+      p.comments = indexed.map(function (x) { return x.c; });
+    });
+    return posts;
+  };
+  /* v0.9.4 build 18 — listener de la subcolección de comentarios
+   * de UN post: lo que llega se guarda y se emite como evento de
+   * feed; la app parchea SOLO la zona de comentarios de esa
+   * tarjeta (el rótulo «Enviando» cae aquí, no en una
+   * reconstrucción global). Sin transporte nuevo (build mezclado
+   * en la suite), no hay suscripción y manda el array de siempre. */
+  GoogleDriveAdapter.prototype._ensurePostComments = function (postId) {
+    if (!this._rt || !postId || this._postCommentSubs[postId]) return;
+    var tr = this._rt.transport;
+    if (!tr || typeof tr.onPostComments !== "function") return;
+    var self = this;
+    try {
+      this._postCommentSubs[postId] = tr.onPostComments(postId, function (comments) {
+        self._postComments[postId] = comments || [];
+        self._emit({ kind: "feed" });
+      });
+    } catch (e) { /* post ilegible para mí: sin listener */ }
+  };
+  GoogleDriveAdapter.prototype._ensureCommentsForPosts = function (list) {
+    var self = this;
+    (list || []).forEach(function (d) { if (d && d.id) self._ensurePostComments(d.id); });
+  };
+  /* v0.9.4 build 18 — el post en forma de app desde CUALQUIER
+   * caché conocida (feed, muros, panel, legados del portero), con
+   * los comentarios extra y mis ecos ya fusionados: es la copia
+   * que la app usa para parchear la zona de comentarios de una
+   * tarjeta sin reconstruir la vista. */
+  GoogleDriveAdapter.prototype.getPostCached = function (postId) {
+    var doc = this._fsPost(postId);
+    if (doc) return this._withEchoComments([this._fsToAppPost(doc)])[0];
+    var pools = [this._feedCacheGk].concat(
+      Object.keys(this._wallGkCache).map(function (k) { return this._wallGkCache[k]; }),
+      [this._allPostsGkCache]);
+    for (var i = 0; i < pools.length; i++) {
+      var list = pools[i] || [];
+      for (var j = 0; j < list.length; j++) {
+        if (list[j] && list[j].id === postId) {
+          var cp = Object.assign({}, list[j]);
+          cp.comments = (list[j].comments || []).slice();
+          return this._withEchoComments(this._mergeExtraComments([cp]))[0];
+        }
+      }
+    }
+    return null;
   };
   /* El muro y el panel de posts fusionan los posts de Firestore
    * con los LEGADOS (pre-Firestore), cuya ÚNICA fuente sigue
@@ -2764,20 +2857,78 @@
       throw err;
     };
     if (this._rt && this._fsPost(postId)) {
-      return this._rt.transport.mutatePost(postId, function (doc) {
-        doc.comments.push({ id: comment.id, author: me, text: comment.text,
-                            photo: comment.photo, parentId: comment.parentId, ts: comment.ts });
-        return doc;
-      }).then(function (doc) {
-        if (doc.author !== me) {
-          self._rtNotify(doc.author, { type: "comment", from: me, postId: postId, text: comment.text.slice(0, 80) });
+      /* v0.9.4 build 18: el comentario se escribe como documento
+       * de la subcolección posts/{id}/comments — confirmar ya NO
+       * lee ni reescribe el documento entero del post. La
+       * notificación al autor sale en segundo plano (ya era
+       * «fire-and-forget» por dentro): no espera en serie tras la
+       * escritura. Si la escritura se DENIEGA (las reglas de la
+       * subcolección están escritas en el repo pero aún no
+       * publicadas), se cae al array `comments` de siempre, que
+       * las reglas publicadas sí permiten: el comentario llega
+       * igual y la fusión al pintar desduplica por id. */
+      var author = this._fsPost(postId).author;
+      var cdoc = { id: comment.id, author: me, text: comment.text,
+                   photo: comment.photo, parentId: comment.parentId, ts: comment.ts };
+      this._ensurePostComments(postId);
+      var tr = this._rt.transport;
+      var write = (typeof tr.addPostComment === "function")
+        ? tr.addPostComment(postId, cdoc)
+        : Promise.reject(new Error("PERMISSION_DENIED"));
+      return write.catch(function (err) {
+        var denied = /permission|denied/i.test(String((err && (err.code || err.message)) || err));
+        if (!denied) throw err;
+        return tr.mutatePost(postId, function (doc) {
+          if (!doc.comments.some(function (c) { return c.id === cdoc.id; })) doc.comments.push(cdoc);
+          return doc;
+        }).then(function () { return cdoc; });
+      }).then(function () {
+        if (author !== me) {
+          self._rtNotify(author, { type: "comment", from: me, postId: postId, text: comment.text.slice(0, 80) });
         }
-        return self._fsToAppPost(doc);
+        var cur = self._fsPost(postId);
+        return cur ? self._fsToAppPost(cur) : null;
       }).catch(fail);
     }
     return this._gatekeeper("addComment", { postId: postId, text: comment.text,
       parentId: comment.parentId || null, photo: comment.photo || null })
-      .then(function (res) { return res.post; }).catch(fail);
+      .then(function (res) {
+        /* Build 18: la respuesta del portero es pesada (el post
+         * entero con las fotos re-codificadas) y NO hace falta
+         * para confirmar en pantalla: de ella solo se toma la
+         * lista de comentarios, se jubila el eco en local y la app
+         * parchea la zona de comentarios de la tarjeta — la foto
+         * ni se toca. El eco y su resolución de estado funcionan
+         * como en los posts de Firestore. */
+        self._confirmLegacyComment(postId, comment, res && res.post);
+        return res && res.post;
+      }).catch(fail);
+  };
+  /* v0.9.4 build 18 — confirmación LOCAL de un comentario legado:
+   * el comentario real que el portero guardó (su id puede ser otro:
+   * lo acuña el servidor) entra en _localComments y el eco se
+   * retira al momento; cuando una lectura posterior del portero
+   * traiga el post con ese comentario, la fusión lo desduplica.
+   * Si la respuesta no trajera el post, el propio eco confirmado
+   * (sin marcas) hace de copia local: el rótulo cae igual. */
+  GoogleDriveAdapter.prototype._confirmLegacyComment = function (postId, echo, serverPost) {
+    var real = null;
+    if (serverPost && serverPost.comments) {
+      var cands = serverPost.comments.filter(function (c) { return this._sameComment(c, echo); }.bind(this));
+      cands.sort(function (a, b) {
+        return Math.abs((a.ts || 0) - echo.ts) - Math.abs((b.ts || 0) - echo.ts);
+      });
+      real = cands[0] || null;
+    }
+    if (!real) {
+      real = { id: echo.id, author: echo.author, text: echo.text,
+               photo: echo.photo, parentId: echo.parentId, ts: echo.ts };
+    }
+    var pool = this._echoComments[postId] || [];
+    this._echoComments[postId] = pool.filter(function (c) { return c.id !== echo.id; });
+    var local = this._localComments[postId] = this._localComments[postId] || [];
+    if (!local.some(function (c) { return this._sameComment(c, real); }.bind(this))) local.push(real);
+    this._emit({ kind: "feed" });
   };
   GoogleDriveAdapter.prototype.retryComment = function (me, postId, commentId) {
     var echoes = this._echoComments[postId] || [];
@@ -3920,6 +4071,10 @@
     this._feedCacheGk = null; this._storiesCache = null;
     this._storiesDocs = null; this._storiesKey = ""; this._gkMsgCache = {};
     this._echoMsgs = {}; this._echoComments = {}; this._callCache = {};
+    /* Build 18: las suscripciones de comentarios se sueltan con la
+     * sesión (el close() del transporte ya mató los listeners; aquí
+     * se olvida el registro para resuscribir al volver a entrar). */
+    this._postComments = {}; this._postCommentSubs = {}; this._localComments = {};
     this._membersRt = null; this._requestsRt = null;
     this._reelsDocs = null; this._reelsListening = false;
     /* v0.9.2: las cachés de sesión de la fuente legada se reinician
@@ -4239,6 +4394,7 @@
     try {
       this._rt.transport.onPosts({ authors: authors }, function (posts) {
         self._feedCache = posts || [];
+        self._ensureCommentsForPosts(self._feedCache);
         self._emit({ kind: "feed" });
       });
     } catch (e) {}
@@ -4249,6 +4405,7 @@
     try {
       this._wallListeners[owner] = this._rt.transport.onPosts({ author: owner }, function (posts) {
         self._wallCache[owner] = posts || [];
+        self._ensureCommentsForPosts(self._wallCache[owner]);
         self._emit({ kind: "wall", email: owner });
       });
     } catch (e) {}
@@ -4259,6 +4416,7 @@
     try {
       this._rt.transport.onPosts({ all: true }, function (posts) {
         self._allPostsCache = posts || [];
+        self._ensureCommentsForPosts(self._allPostsCache);
         self._emit({ kind: "feed" });
       });
     } catch (e) {}
@@ -4277,7 +4435,7 @@
   /* Documento de Firestore → forma de la app: photos = miniaturas
    * (la original se trae al abrirla, getOriginalPhoto). */
   GoogleDriveAdapter.prototype._fsToAppPost = function (doc) {
-    return { id: doc.id, author: doc.author, text: doc.text || "",
+    var out = { id: doc.id, author: doc.author, text: doc.text || "",
              location: doc.location || null, ts: doc.ts,
              photos: (doc.thumbs || []).slice(), photoCount: doc.photoCount || (doc.thumbs || []).length,
              media: doc.media || null, videoPoster: doc.videoPoster || null,
@@ -4285,6 +4443,10 @@
              likes: doc.likes || [], reactions: doc.reactions || {},
              comments: doc.comments || [], edited: !!doc.edited, deleted: !!doc.deleted,
              _thumbs: true };
+    /* Build 18: la forma de app SIEMPRE lleva fusionados los
+     * comentarios de la subcolección (y los legados confirmados
+     * localmente) junto a los viejos del array del documento. */
+    return this._mergeExtraComments([out])[0];
   };
   GoogleDriveAdapter.prototype._mergePosts = function (gkPosts, fsDocs) {
     var byId = {};
@@ -4293,9 +4455,12 @@
       if (d.deleted) { delete byId[d.id]; return; }
       byId[d.id] = this._fsToAppPost(d);
     }.bind(this));
-    return Object.keys(byId).map(function (k) { return byId[k]; })
+    var out = Object.keys(byId).map(function (k) { return byId[k]; })
       .filter(function (p) { return !p.deleted; })
       .sort(function (a, b) { return b.ts - a.ts; });
+    /* Build 18: el muro y el panel fusionan igual que el feed —
+     * comentarios extra y mis ecos en vuelo también aquí. */
+    return this._withEchoComments(this._mergeExtraComments(out));
   };
   GoogleDriveAdapter.prototype._mergeMessages = function (me, other, gkMsgs) {
     var convId = window.JSRealtime.convId(me, other);
