@@ -209,11 +209,40 @@ service cloud.firestore {
     match /notifications/{email} {
       // Leer y marcar leídos: solo el dueño del buzón.
       allow read: if signedIn() && myEmail() == email;
-      // Crear el buzón o añadir avisos: cualquier miembro (un aviso
-      // siempre nace de un evento real de otro miembro); el dueño
-      // además puede reescribirlo al marcar leídos.
-      allow create, update: if isMember();
+      // v0.9.4 build 19 (A8 de la auditoría completa) — CIERRE del
+      // agujero del buzón: hasta el build 18, `create, update` sobre
+      // este DOCUMENTO era de cualquier miembro: cualquiera podía
+      // REESCRIBIR ENTERO el buzón de otro (borrar sus avisos,
+      // inyectar falsos, falsear el contador de no leídos). Ahora el
+      // documento solo lo escribe su dueño (marcar leídos); dejar un
+      // aviso es CREAR un documento suelto en items/ (abajo).
+      allow create, update: if signedIn() && myEmail() == email;
       allow delete: if isAdmin() || (signedIn() && myEmail() == email);
+
+      // Avisos como documentos sueltos (build 19): un aviso nuevo ya
+      // no exige tocar el buzón entero de otro. Crear exige ser
+      // miembro, firmar el aviso como uno mismo (from == mi correo)
+      // y que nazca sin leer. El dueño lee los suyos, marca el suyo
+      // tocando SOLO el campo `read`, y borra los suyos.
+      // COMPATIBILIDAD (leer antes de publicar): los builds ≤18
+      // dejan los avisos con la transacción sobre el documento y
+      // solo leen el documento; publicar esta regla con builds
+      // viejos en la red hace que SUS avisos nuevos dejen de llegar
+      // (su escritura se deniega). Publicar cuando toda la red esté
+      // en el build 19 o posterior: el build 19 escribe en items/ y
+      // solo cae al documento si items/ se deniega (con la regla
+      // publicada no se deniega; sin publicarla, el respaldo de
+      // siempre sigue abierto), y su lectura fusiona ambas fuentes
+      // — ningún aviso viejo se pierde.
+      match /items/{itemId} {
+        allow read: if signedIn() && myEmail() == email;
+        allow create: if isMember()
+          && request.resource.data.from == myEmail()
+          && request.resource.data.read == false;
+        allow update: if signedIn() && myEmail() == email
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+        allow delete: if signedIn() && myEmail() == email;
+      }
     }
 
     // ---------- presencia ----------
@@ -309,6 +338,25 @@ service cloud.firestore {
           && request.resource.data.comments[request.resource.data.comments.size() - 1].author == myEmail())
       );
       allow delete: if isAdmin() || (signedIn() && resource.data.author == myEmail());
+
+      // ---------- build 19: comentarios de reel como subcolección ----------
+      // Gemela de la de posts (build 18): los comentarios NUEVOS de
+      // un reel viven aquí, un documento por comentario — confirmar
+      // uno ya no lee ni reescribe el documento entero del reel.
+      // Los antiguos quedan en el array `comments` del reel (la rama
+      // de update de arriba se conserva para los builds ≤18 y como
+      // respaldo) y el cliente fusiona ambas fuentes. PENDIENTE DE
+      // PUBLICAR: hasta que se publique, la escritura aquí se
+      // deniega y el adaptador cae al array de siempre.
+      match /comments/{commentId} {
+        allow read: if isMember()
+          && get(/databases/$(database)/documents/reels/$(reelId)).data.deleted == false;
+        allow create: if isMember()
+          && request.resource.data.author == myEmail()
+          && request.resource.data.id == commentId
+          && get(/databases/$(database)/documents/reels/$(reelId)).data.deleted == false;
+        allow update, delete: if false; // comentarios inmutables, como hasta hoy
+      }
     }
 
     // ---------- álbumes (v0.8: metadatos en Firestore) ----------
@@ -317,8 +365,44 @@ service cloud.firestore {
     // miniaturas. La privacidad fina (álbum/foto, amigos o red) la
     // aplica la app sobre estos metadatos, como manda la Batería 2;
     // el acceso a los archivos lo acota el ACL de Drive.
+    // ¿Puede este miembro ver este álbum según su privacidad
+    // efectiva (la del álbum o, sin ella, el ajuste global de
+    // álbumes del dueño)? Espejo de _fsAlbumForViewer en la app.
+    function albumSettingAllows(setting, owner) {
+      return setting == 'network' ||
+             (setting == 'friends' && areFriends(myEmail(), owner));
+    }
+    function canSeeAlbum(album) {
+      return album.owner == myEmail() || isAdmin() ||
+        albumSettingAllows(
+          album.get('privacy',
+            (memberExists(album.owner)
+              ? friendsDoc(album.owner).get('privacy', {}).get('albums', 'friends')
+              : 'friends')),
+          album.owner);
+    }
+
     match /albums/{albumId} {
-      allow read: if isMember();
+      // v0.9.4 build 19 (A9 de la auditoría completa) — cierre
+      // PARCIAL y seguro, con el límite declarado: la lectura
+      // INDIVIDUAL (get) de un álbum «solo yo» queda denegada a
+      // quien no sea su dueño o el admin. La lectura en LISTA
+      // (list) NO se endurece: la app escucha los álbumes de cada
+      // dueño con una consulta por dueño, y Firestore deniega la
+      // consulta ENTERA si algún documento del resultado no es
+      // legible — endurecer list dejaría a los amigos SIN NINGÚN
+      // álbum de ese dueño. Consecuencia honesta: los metadatos
+      // (miniaturas y fileIds) de un álbum «solo yo» siguen
+      // pudiendo llegar por la vía de lista a un miembro técnico;
+      // el cierre operativo hoy es el de la app (_fsAlbumForViewer
+      // filtra álbum y foto antes de servirlos, y la vista nunca
+      // los pinta a no-dueños) y los ORIGINALES siguen protegidos
+      // por el ACL de la carpeta de Drive del dueño, que es donde
+      // vive el archivo de verdad. El cierre total en reglas
+      // exige partir los metadatos privados a otra colección —
+      // cambio de modelo, queda como pendiente de piso servidor.
+      allow get: if isMember() && canSeeAlbum(resource.data);
+      allow list: if isMember();
       allow create: if isMember() && request.resource.data.owner == myEmail();
       allow update: if isMember() && resource.data.owner == myEmail()
                     && request.resource.data.owner == resource.data.owner;

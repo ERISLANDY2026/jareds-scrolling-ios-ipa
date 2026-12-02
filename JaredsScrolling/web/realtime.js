@@ -330,30 +330,70 @@
       }, function () {});
     return this._track(un);
   };
+  /* v0.9.4 build 19 (A8) — los avisos NUEVOS viven como
+   * documentos sueltos de notifications/{email}/items/{id}: un
+   * aviso ya no exige reescribir el buzón entero de otro (y la
+   * regla nueva, en el repo, ya no lo permite: pendiente de
+   * publicar). El buzón-documento sigue existiendo para los
+   * avisos viejos y como RESPALDO: si la escritura en la
+   * subcolección se deniega (reglas aún sin publicar), se cae a
+   * la transacción de siempre. La lectura fusiona ambas fuentes
+   * sin duplicar (por id); los builds ≤18 solo leen el
+   * documento — ver la nota de compatibilidad en firestore.rules. */
   FirestoreTransport.prototype.onNotifications = function (email, cb) {
     if (email !== this.email) throw new Error("PERMISSION_DENIED");
-    var un = this.db.collection("notifications").doc(email)
+    var state = { doc: { items: [], unread: 0 }, subs: [] };
+    var deliver = function () {
+      var byId = {};
+      (state.doc.items || []).forEach(function (n) { byId[n.id] = n; });
+      state.subs.forEach(function (n) { byId[n.id] = n; });
+      var items = Object.keys(byId).map(function (k) { return byId[k]; });
+      cb({ items: items,
+           unread: items.filter(function (n) { return !n.read; }).length });
+    };
+    var un1 = this.db.collection("notifications").doc(email)
       .onSnapshot(function (snap) {
         var v = snap.exists ? snap.data() : { items: [], unread: 0 };
-        cb({ items: v.items || [], unread: v.unread || 0 });
+        state.doc = { items: v.items || [], unread: v.unread || 0 };
+        deliver();
       }, function () {});
-    return this._track(un);
+    var un2 = this.db.collection("notifications").doc(email).collection("items")
+      .onSnapshot(function (snap) {
+        var out = [];
+        snap.forEach(function (d) { out.push(d.data()); });
+        state.subs = out;
+        deliver();
+      }, function () {});
+    var self = this;
+    var un = function () { un1(); un2(); };
+    self._track(un1); self._track(un2);
+    return un;
   };
   FirestoreTransport.prototype.addNotification = function (email, item) {
-    var ref = this.db.collection("notifications").doc(email);
-    return this.db.runTransaction(function (tx) {
-      return tx.get(ref).then(function (snap) {
-        var v = snap.exists ? snap.data() : { items: [], unread: 0 };
-        var items = (v.items || []).concat([item]);
-        if (items.length > 100) items = items.slice(items.length - 100);
-        tx.set(ref, { items: items, unread: (v.unread || 0) + 1 });
+    var self = this;
+    var ref = this.db.collection("notifications").doc(email)
+      .collection("items").doc(item.id);
+    return ref.set(item).catch(function (err) {
+      var denied = /permission|denied/i.test(String((err && (err.code || err.message)) || err));
+      if (!denied) throw err;
+      /* Respaldo (reglas de la subcolección sin publicar): la
+       * transacción sobre el buzón-documento de siempre. */
+      var docRef = self.db.collection("notifications").doc(email);
+      return self.db.runTransaction(function (tx) {
+        return tx.get(docRef).then(function (snap) {
+          var v = snap.exists ? snap.data() : { items: [], unread: 0 };
+          var items = (v.items || []).concat([item]);
+          if (items.length > 100) items = items.slice(items.length - 100);
+          tx.set(docRef, { items: items, unread: (v.unread || 0) + 1 });
+        });
       });
     });
   };
   FirestoreTransport.prototype.markNotificationsRead = function (email) {
     if (email !== this.email) return Promise.reject(new Error("PERMISSION_DENIED"));
+    var self = this;
     var ref = this.db.collection("notifications").doc(email);
-    return this.db.runTransaction(function (tx) {
+    var docJob = this.db.runTransaction(function (tx) {
       return tx.get(ref).then(function (snap) {
         if (!snap.exists) return;
         var items = (snap.data().items || []).map(function (n) {
@@ -362,6 +402,18 @@
         tx.set(ref, { items: items, unread: 0 });
       });
     });
+    /* Build 19: los avisos de la subcolección se marcan en su
+     * propio documento (solo el campo read, como manda la regla
+     * escrita); un fallo aquí no tumba el marcado del buzón. */
+    var subsJob = this.db.collection("notifications").doc(email).collection("items")
+      .get().then(function (snap) {
+        var jobs = [];
+        snap.forEach(function (d) {
+          if (d.data() && !d.data().read) jobs.push(d.ref.update({ read: true }));
+        });
+        return Promise.all(jobs);
+      }).catch(function () {});
+    return Promise.all([docJob, subsJob]).then(function () { return true; });
   };
   FirestoreTransport.prototype.onPosts = function (spec, cb) {
     var q = this.db.collection("posts");
@@ -466,6 +518,39 @@
         tx.set(ref, next);
         return next;
       });
+    });
+  };
+  /* ================= v0.9.4 build 19: comentarios de reel FUERA
+   * del documento (A5) — la subcolección reels/{id}/comments,
+   * gemela de la de posts del build 18: confirmar un comentario
+   * ya no lee ni reescribe el documento entero del reel. Los
+   * antiguos quedan en el array `comments` del reel y el
+   * adaptador fusiona ambas fuentes. La regla vive en
+   * firestore.rules (PENDIENTE DE PUBLICAR: mientras tanto el
+   * adaptador cae al array de siempre si la escritura se
+   * deniega, igual que en posts). */
+  FirestoreTransport.prototype.addReelComment = function (reelId, comment) {
+    if (!comment || comment.author !== this.email) {
+      return Promise.reject(new Error("PERMISSION_DENIED"));
+    }
+    return this.db.collection("reels").doc(reelId).collection("comments")
+      .doc(comment.id).set(comment).then(function () { return comment; });
+  };
+  FirestoreTransport.prototype.onReelComments = function (reelId, cb) {
+    var un = this.db.collection("reels").doc(reelId).collection("comments")
+      .onSnapshot(function (snap) {
+        var out = [];
+        snap.forEach(function (d) { out.push(d.data()); });
+        out.sort(function (a, b) { return (a.ts || 0) - (b.ts || 0); });
+        cb(out);
+      }, function () {});
+    return this._track(un);
+  };
+  /* v0.9.4 build 19 (A15): un post suelto por id — para resolver
+   * Guardados cuyo autor ya no está en las piscinas cargadas. */
+  FirestoreTransport.prototype.getPost = function (id) {
+    return this.db.collection("posts").doc(id).get().then(function (snap) {
+      return snap.exists ? snap.data() : null;
     });
   };
   FirestoreTransport.prototype.onAlbums = function (owner, cb) {

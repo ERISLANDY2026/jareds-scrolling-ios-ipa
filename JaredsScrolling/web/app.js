@@ -369,6 +369,24 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { el.classList.remove("show"); }, 2200);
   }
+  /* v0.9.4 build 19 (A12 de la auditoría completa) — NINGÚN error
+   * en crudo llega al usuario: los códigos internos (GK_*,
+   * PERMISSION_DENIED, textos del SDK…) se traducen a un mensaje
+   * humano según su clase; el detalle técnico queda en consola
+   * para diagnóstico. Antes varias acciones enseñaban el
+   * err.message tal cual: el usuario veía el código en crudo. */
+  function humanError(err) {
+    var code = String((err && (err.code || err.message)) || err || "");
+    try { console.warn("[js] error:", code); } catch (e) {}
+    if (/GK_OFFLINE|NETWORK|Failed to fetch|Load failed|ERR_INTERNET|offline/i.test(code)) return t("errNoConnection");
+    if (/NOT_FRIENDS/.test(code)) return t("errNotFriends");
+    if (/BLOCKED/.test(code)) return t("errBlocked");
+    if (/MEMBER_NOT_FOUND|NOT_FOUND|GK_NO_MEMBER/.test(code)) return t("errMemberGone");
+    if (/TOO_LARGE|PAYLOAD|413|VIDEO_TOO_LONG|PHOTO_TOO/.test(code)) return t("errPhotoTooBig");
+    if (/DRIVE_DENIED|PERMISSION_DENIED|permission-denied/.test(code)) return t("errDriveDenied");
+    if (/UPLOAD|DRIVE_/.test(code)) return t("errUploadFailed");
+    return t("errGeneric");
+  }
   function confirmModal(text) {
     return new Promise(function (resolve) {
       $("#modal-text").textContent = text;
@@ -1400,8 +1418,40 @@
         scheduleRepaint("reels", function () {
           shieldedPaint("reels",
             function () { paintReels(Drive.getReelsCached()); },
-            function () { syncAllReelChips(Drive.getReelsCached()); });
+            function () {
+              syncAllReelChips(Drive.getReelsCached());
+              /* Build 19 (A5): con una caja activa (p. ej. la de
+               * comentar un reel, con el foco dentro), el escudo
+               * también parchea las zonas de comentarios por
+               * tarjeta — sin esto, el eco del comentario enviado
+               * no se pintaba nunca mientras la caja tuviera el
+               * foco (el mismo fallo que el build 18 corrigió en
+               * el feed, presente aún en reels). */
+              syncAllReelComments(Drive.getReelsCached());
+            });
         });
+      }
+    } else if (evt.kind === "wall") {
+      /* Build 19 (A7): si el perfil de ese miembro está abierto,
+       * su sección de muro se corrige al llegar cualquiera de las
+       * dos fuentes (la viva de Firestore o la legada del
+       * portero, candado incluido) — solo si la sección sigue en
+       * esqueleto, enseña el vacío o el candado manda: una caja
+       * de comentario abierta dentro del muro jamás se destruye
+       * por un refresco. */
+      var pHead = $("[data-testid='profile-page']");
+      if (pHead && evt.email && pHead.getAttribute("data-email") === evt.email) {
+        var z = $("[data-testid='profile-wall']");
+        if (z) {
+          var wNow = null;
+          try { wNow = Drive.getWallCached ? Drive.getWallCached(ME.email, evt.email) : null; } catch (e) { wNow = null; }
+          var stillLoading = !!z.querySelector("[data-testid='profile-loading']");
+          var showsEmpty = !!z.querySelector("p.empty");
+          if (wNow === null || stillLoading || (showsEmpty && wNow && wNow.length)) {
+            z.outerHTML = profileWallSection(wNow, false);
+            paintPresenceBulbs();
+          }
+        }
       }
     } else if (evt.kind === "feed") {
       if (TAB === "feed" && !NAV.length && !EDIT_POST_ID) {
@@ -1720,11 +1770,53 @@
    * la pestaña al instante. */
   var REELS_SIG = "";
   function reelsSig(reels) {
+    /* Build 19 (A5): el conteo de comentarios SALE de la firma —
+     * como en el feed del build 18, un comentario nuevo ya no
+     * reconstruye todos los reels: su lista se parchea por
+     * tarjeta (syncReelComments) y el chip se actualiza en sitio. */
     return JSON.stringify(reels.map(function (r) {
-      return [r.id, r.caption || "", r.coverThumb ? 1 : 0, (r.comments || []).length,
+      return [r.id, r.caption || "", r.coverThumb ? 1 : 0,
               OPEN_REEL_COMMENTS[r.id] ? 1 : 0, r.templateId || "",
               (r.sound && r.sound.title) || "", r.author];
     }));
+  }
+  /* Build 19 (A5): la lista de comentarios de UN reel, como
+   * fragmento reutilizable (tarjeta y parche comparten forma). */
+  function reelCommentsListHtml(r) {
+    return (r.comments || []).map(function (c) {
+      var cm = memberOf(c.author);
+      return '<div class="comment"><img src="' + cm.photo + '" alt=""><div><span class="who">' + esc(cm.name) + "</span>" + esc(c.text) +
+        (c.pending ? ' <span class="msg-status" data-testid="reel-comment-pending">' + esc(t("sendingMsg")) + "</span>" : "") + "</div></div>";
+    }).join("");
+  }
+  /* Parchea SOLO la zona de comentarios de la tarjeta de un reel
+   * (gemelo de syncPostComments del build 18): el chip de conteo
+   * y, si la zona está abierta, la lista con nombre propio — la
+   * caja de escribir vive FUERA de la lista y no se toca: ni su
+   * nodo, ni su foco, ni su texto. */
+  function syncReelComments(reelId) {
+    var reel = null;
+    try { reel = (Drive.getReelsCached() || []).filter(function (r) { return r.id === reelId; })[0] || null; } catch (e) { reel = null; }
+    if (!reel) reel = REEL_CACHE[reelId] || null;
+    if (!reel || !ME) return;
+    REEL_CACHE[reel.id] = reel;
+    var content = $("#content");
+    if (!content) return;
+    var card = content.querySelector('[data-testid="reel"][data-reel-id="' + reel.id + '"]');
+    if (!card) return;
+    var chip = card.querySelector('[data-action="reel-comments-toggle"]');
+    if (chip) {
+      var want = icon("comment") + " " + esc(t("comments")) + " (" + (reel.comments || []).length + ")";
+      if (chip.innerHTML !== want) chip.innerHTML = want;
+    }
+    if (!OPEN_REEL_COMMENTS[reel.id]) return;
+    var list = card.querySelector('[data-testid="reel-comments-list"]');
+    if (!list) return;
+    var html = reelCommentsListHtml(reel);
+    if (list.innerHTML !== html) list.innerHTML = html;
+  }
+  function syncAllReelComments(reels) {
+    (reels || []).forEach(function (r) { syncReelComments(r.id); });
   }
   function syncReelChips(reel) {
     if (!reel || !ME) return;
@@ -1754,11 +1846,13 @@
     if (sig === REELS_SIG) {
       if (content.querySelector("[data-testid='reel'], [data-testid='reels-empty']")) {
         syncAllReelChips(reels);
+        syncAllReelComments(reels);
         return;
       }
       if (VIEW_HTML.reels) {
         content.innerHTML = VIEW_HTML.reels;
         syncAllReelChips(reels);
+        syncAllReelComments(reels);
         preloadReelCovers(reels);
         return;
       }
@@ -1796,11 +1890,11 @@
     }).join("");
     var commentsHtml = "";
     if (OPEN_REEL_COMMENTS[r.id]) {
+      /* Build 19 (A5): la lista tiene contenedor con nombre
+       * propio y la caja de escribir vive FUERA de él — el parche
+       * por tarjeta (syncReelComments) repinta solo la lista. */
       commentsHtml = '<div class="comments" data-testid="reel-comments">' +
-        (r.comments || []).map(function (c) {
-          var cm = memberOf(c.author);
-          return '<div class="comment"><img src="' + cm.photo + '" alt=""><div><span class="who">' + esc(cm.name) + "</span>" + esc(c.text) + "</div></div>";
-        }).join("") +
+        '<div class="reel-comments-list" data-testid="reel-comments-list">' + reelCommentsListHtml(r) + "</div>" +
         '<div class="row-input"><input data-testid="reel-comment-input" placeholder="' + esc(t("writeComment")) + '">' +
         '<button class="btn small" data-action="reel-comment-send" data-reel-id="' + r.id + '">' + esc(t("send")) + "</button></div></div>";
     }
@@ -1883,7 +1977,7 @@
       REEL_UPLOADING = false;
       var box = $("[data-testid='reel-upload-progress']");
       if (box) box.style.display = "none";
-      toast(String(err.message));
+      toast(humanError(err));
     });
   }
 
@@ -1894,7 +1988,17 @@
       '<button class="story" data-action="story-add" data-testid="story-add"><span class="ring plus"><img src="' + ME.photo + '" alt="">' +
       '<span class="plus-badge">+</span></span><span class="nm">' + esc(t("yourStory")) + "</span></button>" +
       (mine ? '<button class="story" data-action="story-open" data-email="' + esc(ME.email) + '" data-testid="story-circle" data-story-email="' + esc(ME.email) + '">' +
-        '<span class="ring"><img src="' + ME.photo + '" alt=""></span><span class="nm">' + esc(t("stories")) + "</span></button>" : "");
+        '<span class="ring"><img src="' + ME.photo + '" alt=""></span><span class="nm">' + esc(t("stories")) + "</span>" +
+        /* Build 19 (A2): mi historia en vuelo o FALLIDA se marca
+         * sobre mi círculo; la fallida lleva su propio botón de
+         * reintento (data-action propio: el closest del delegado
+         * lo encuentra antes que el de abrir). */
+        (function () {
+          var failed = (mine.items || []).filter(function (s) { return s.failed; })[0];
+          if (failed) return '<span class="story-state failed" data-action="story-retry" data-story-id="' + esc(failed.id) + '" data-testid="story-failed" title="' + esc(t("storyFailed")) + '">⚠</span>';
+          if ((mine.items || []).some(function (s) { return s.pending; })) return '<span class="story-state" data-testid="story-pending">…</span>';
+          return "";
+        })() + "</button>" : "");
     html += groups.filter(function (g) { return g.email !== ME.email; }).map(function (g) {
       var m = memberOf(g.email);
       /* build 15: anillo VERDE si el grupo trae historias de
@@ -1985,7 +2089,15 @@
                 p.videoPoster ? 1 : 0, p.location || "",
                 OPEN_COMMENTS[p.id] ? 1 : 0, EDIT_POST_ID === p.id ? 1 : 0];
       }),
-      (groups || []).map(function (g) { return [g.email, g.latest, (g.items || []).length]; })
+      /* Build 19 (A2): el ESTADO de mis historias (pendiente/
+       * fallida) entra en la firma — sin esto, la transición a
+       * fallida no repintaba la tira y el distintivo de error con
+       * su reintento nunca aparecía (el mismo patrón que el
+       * «Enviando» colgado del build 17, ahora en historias). */
+      (groups || []).map(function (g) {
+        return [g.email, g.latest, (g.items || []).length,
+                (g.items || []).map(function (s) { return (s.pending ? "p" : "") + (s.failed ? "f" : ""); }).join("")];
+      })
     ]);
   }
   /* Pone un chip (like o reacción) en el estado dado tocando SOLO
@@ -2184,6 +2296,14 @@
     content.innerHTML = html;
     VIEW_HTML.feed = html;
     FEED_SIG = sig;
+    /* Build 19 (A13): las fotos del feed (y las miniaturas de
+     * historias) se calientan tras pintar: decodificadas una vez,
+     * no se re-decodifican en cada reconstrucción. */
+    warmImages(posts.slice(0, FEED_LIMIT).reduce(function (acc, p) {
+      return acc.concat(p.photos || []);
+    }, []).concat(lastStoryGroups.reduce(function (acc, g) {
+      return acc.concat((g.items || []).map(function (s) { return s.photo; }));
+    }, [])));
     observeMore("#feed-more", appendFeedChunk);
     /* Al repintar de verdad (dato nuevo), el scroll se conserva. */
     if (y && Math.abs((window.scrollY || 0) - y) > 2) window.scrollTo(0, y);
@@ -2747,7 +2867,13 @@
       if (x.text) inner += esc(x.text);
       if (x.failed) inner += '<span class="msg-status failed" data-testid="msg-failed">' + esc(t("msgFailed")) +
         ' <button class="retry-btn" data-action="msg-retry" data-msg-id="' + esc(x.id) + '" data-email="' + esc(x.to) + '">' + esc(t("retry")) + "</button></span>";
-      else if (x.pending) inner += '<span class="msg-status" data-testid="msg-status">' + esc(t("sendingMsg")) + "</span>";
+      /* Build 19 (A4): un adjunto SUBIENDO enseña su progreso
+       * dentro de la burbuja (antes el mensaje ni existía hasta
+       * que la subida terminaba). */
+      else if (x.pending) inner += '<span class="msg-status" data-testid="msg-status">' +
+        (typeof x.progress === "number" && (x.media || x.photo)
+          ? esc(t("uploadingMsg", { n: Math.round(Math.max(0, Math.min(1, x.progress)) * 100) }))
+          : esc(t("sendingMsg"))) + "</span>";
       return '<div class="bubble ' + (x.from === ME.email ? "me" : "them") + (x.pending ? " pending" : "") + (x.failed ? " failed" : "") + '"' +
         ' data-msg-id="' + esc(x.id) + '"' +
         (x.failed ? ' data-testid="msg-failed-bubble"' : (x.pending ? ' data-testid="msg-pending"' : ' data-testid="msg"')) + ">" + inner + msgReactionsHtml(x) + "</div>" +
@@ -2817,6 +2943,61 @@
     var s = Math.round((ms || 0) / 1000);
     return Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2);
   }
+  /* v0.9.4 build 19 (A6 de la auditoría completa) — parcheo POR
+   * BURBUJA: hasta el build 18 cada evento del chat reconstruía
+   * TODAS las burbujas de la ventana (60 nodos nuevos por un
+   * mensaje que llega: medido). Ahora cada mensaje es una UNIDAD
+   * (su burbuja + su «visto» si lo lleva; las entradas de llamada
+   * se identifican por su propio HTML, inmutable) y solo se
+   * reemplazan las unidades cuyo HTML cambió y se añaden las
+   * nuevas al final. Cualquier otra diferencia (orden distinto,
+   * ventana distinta, botón «anteriores» que aparece o
+   * desaparece, salto a una cita) cae a la reconstrucción de
+   * siempre: el parche es una vía rápida, no un riesgo. */
+  function chatUnitsOf(box) {
+    var units = [];
+    var nodes = Array.prototype.slice.call(box.childNodes);
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      if (n.nodeType !== 1) continue;
+      if (n.classList.contains("chat-earlier")) { units.push({ key: "__earlier", nodes: [n], html: n.outerHTML }); continue; }
+      if (n.classList.contains("bubble")) {
+        var grp = [n];
+        var nx = nodes[i + 1];
+        if (nx && nx.nodeType === 1 && nx.classList.contains("msg-seen")) { grp.push(nx); i++; }
+        units.push({ key: "msg:" + n.getAttribute("data-msg-id"), nodes: grp,
+                     html: grp.map(function (x) { return x.outerHTML; }).join("") });
+        continue;
+      }
+      if (n.classList.contains("msg-call")) { units.push({ key: "html:" + n.outerHTML, nodes: [n], html: n.outerHTML }); continue; }
+      return null;
+    }
+    return units;
+  }
+  function tryPatchChatUnits(box, units) {
+    var cur = chatUnitsOf(box);
+    if (!cur) return false;
+    if (cur.length > units.length) return false;
+    for (var i = 0; i < cur.length; i++) {
+      if (cur[i].key !== units[i].key) return false;
+    }
+    /* Prefijo idéntico en claves: se parchean las unidades con
+     * HTML distinto y se añaden las nuevas al final. */
+    for (var j = 0; j < cur.length; j++) {
+      if (cur[j].html === units[j].html) continue;
+      var tmp = document.createElement("div");
+      tmp.innerHTML = units[j].html;
+      var first = cur[j].nodes[0];
+      while (tmp.firstChild) box.insertBefore(tmp.firstChild, first);
+      cur[j].nodes.forEach(function (n) { if (n.parentNode === box) box.removeChild(n); });
+    }
+    if (units.length > cur.length) {
+      var tmp2 = document.createElement("div");
+      tmp2.innerHTML = units.slice(cur.length).map(function (u) { return u.html; }).join("");
+      while (tmp2.firstChild) box.appendChild(tmp2.firstChild);
+    }
+    return true;
+  }
   /* Repinta SOLO la zona de mensajes del chat abierto (v0.5): así un
    * mensaje que llega en vivo no destruye lo que el usuario está
    * escribiendo en la caja. */
@@ -2834,6 +3015,26 @@
        * mensaje nuevo nunca queda fuera. */
       var shown = CHAT_SHOWN[other] || 60;
       var slice = msgs.slice(Math.max(0, msgs.length - shown));
+      /* Build 19 (A13): las miniaturas de la ventana se calientan
+       * en segundo plano (decodificadas una sola vez). */
+      warmImages(slice.map(function (m) { return m.photo; }));
+      /* Build 19 (A6): vía rápida por burbuja — si la estructura
+       * es la misma y solo cambian/crecen las unidades, no se
+       * reconstruye nada más (el salto a cita usa la vía de
+       * siempre). */
+      if (!CHAT_JUMP_ID && box2.childNodes.length) {
+        var units = [];
+        if (msgs.length > slice.length) units.push({ key: "__earlier", html: '<button class="chat-earlier" data-action="chat-earlier" data-testid="chat-earlier">' + esc(t("loadEarlier")) + "</button>" });
+        slice.forEach(function (m) {
+          units.push({ key: m.call ? ("html:" + chatMsgsHtml([m])) : ("msg:" + m.id), html: chatMsgsHtml([m]) });
+        });
+        if (tryPatchChatUnits(box2, units)) {
+          var inp2 = $("input[data-testid='chat-input']");
+          var typing2 = !!(inp2 && document.activeElement === inp2 && (inp2.value || "").length > 0);
+          if (nearBottom && !typing2) window.scrollTo(0, document.body.scrollHeight);
+          return;
+        }
+      }
       var html = (msgs.length > slice.length
         ? '<button class="chat-earlier" data-action="chat-earlier" data-testid="chat-earlier">' + esc(t("loadEarlier")) + "</button>" : "") +
         chatMsgsHtml(slice);
@@ -3428,51 +3629,130 @@
         /* Bloqueo total (Batería 2): desde el perfil de cualquiera. */
         if (!loading) acts += '<button class="btn danger small" data-action="block-user" data-email="' + esc(email) + '" data-testid="block-btn">' + icon("ban") + " " + esc(t("blockUser")) + "</button>";
         var html = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
-          '<div class="card profile-head" data-testid="profile-page" data-email="' + esc(email) + '">' +
-          '<div class="profile-cover" data-testid="profile-cover">' + (m.cover ? '<img src="' + m.cover + '" alt="">' : "") + "</div>" +
-          '<img class="big" src="' + m.photo + '" alt=""><div class="nm">' + esc(m.name) + presenceSlot(email) +
-          (email === ADMIN ? adminBadge() : "") + "</div>" +
-          (m.username ? '<div class="un">@' + esc(m.username) + "</div>" : "") +
-          '<div class="ph">' + esc(m.phrase || "") + "</div>" +
-          (emailVisible(m, relation) ? '<div class="em">' + esc(m.email) + "</div>" : "") +
-          '<div class="acts">' + acts + "</div></div>";
-        var loadingHtml = '<div data-testid="profile-loading"><div class="card skel-card"><div class="skel-row"><span class="skel skel-av"></span><span class="skel skel-line w40"></span></div><span class="skel skel-line w80"></span><span class="skel skel-line w60"></span></div></div>';
-        html += '<h2 class="sec">' + esc(t("myWall")) + "</h2>";
-        html += loading ? loadingHtml : (wall === null ? lockCard("posts") : (wall.length ? wall.map(postCard).join("") : '<p class="empty">' + esc(t("noPostsYet")) + "</p>"));
-        html += '<h2 class="sec">' + esc(t("albums")) + "</h2>";
-        html += loading ? loadingHtml : (albums === null ? lockCard("albums") : albumsGrid(email, albums));
-        html += '<h2 class="sec">' + esc(t("myFriends")) + "</h2>";
-        html += loading ? loadingHtml : (friends === null ? lockCard("friends") : friendsStrip(friends));
+          profileHeadHtml(email, m, acts, relation);
+        html += profileWallSection(wall, loading);
+        html += profileAlbumsSection(email, albums, loading);
+        html += profileFriendsSection(friends, loading);
         return html;
+  }
+  /* Build 19 (A7): el perfil de otro miembro se pinta y se
+   * parchea POR SECCIONES — cabecera, muro, álbumes y amigos son
+   * piezas con nombre propio que renderProfile rellena según
+   * llega CADA fuente, sin esperar a que vuelvan todas (antes un
+   * Promise.all con dos viajes al portero dejaba las secciones en
+   * esqueleto hasta el final: 1,5–3 s medidos). */
+  function profileHeadHtml(email, m, acts, relation) {
+    return '<div class="card profile-head" data-testid="profile-page" data-email="' + esc(email) + '">' +
+      '<div class="profile-cover" data-testid="profile-cover">' + (m.cover ? '<img src="' + m.cover + '" alt="">' : "") + "</div>" +
+      '<img class="big" src="' + m.photo + '" alt=""><div class="nm">' + esc(m.name) + presenceSlot(email) +
+      (email === ADMIN ? adminBadge() : "") + "</div>" +
+      (m.username ? '<div class="un">@' + esc(m.username) + "</div>" : "") +
+      '<div class="ph">' + esc(m.phrase || "") + "</div>" +
+      (emailVisible(m, relation || "none") ? '<div class="em">' + esc(m.email) + "</div>" : "") +
+      '<div class="acts">' + acts + "</div></div>";
+  }
+  /* Los botones de acción de la cabecera, con la MISMA lógica de
+   * relación/privacidad de siempre (extraídos de profileHtml para
+   * que el parcheo de cabecera los regenere idénticos). */
+  function profileActsHtml(email, m, relation, incoming, loading) {
+    var acts = "";
+    if (loading) {
+      acts = '<span class="chip">…</span>';
+    } else if (relation === "friend") {
+      acts = '<span class="chip on">' + icon("check") + " " + esc(t("friendsNow")) + "</span>" +
+        '<button class="btn small" data-action="open-chat" data-email="' + esc(email) + '">' + icon("chat") + " " + esc(t("message")) + "</button>" +
+        '<button class="btn ghost small" data-action="call-voice" data-email="' + esc(email) + '" data-testid="call-voice-btn">' + icon("phone") + " " + esc(t("callVoice")) + "</button>" +
+        '<button class="btn ghost small" data-action="call-video" data-email="' + esc(email) + '" data-testid="call-video-btn">' + icon("video") + " " + esc(t("callVideo")) + "</button>";
+    } else if (relation === "outgoing") {
+      acts = '<span class="chip">' + esc(t("requestSent")) + "</span>";
+    } else if (relation === "incoming" && incoming) {
+      acts = '<button class="btn small" data-action="req-accept" data-request-id="' + incoming.id + '">' + esc(t("accept")) + "</button>" +
+        '<button class="btn ghost small" data-action="req-reject" data-request-id="' + incoming.id + '">' + esc(t("reject")) + "</button>";
+    } else if (m.privacy && m.privacy.requests === "none") {
+      acts = '<span class="chip">' + icon("lock") + " " + esc(t("requestsPaused")) + "</span>";
+    } else {
+      acts = '<button class="btn small" data-action="friend-add" data-email="' + esc(email) + '">' + esc(t("addFriend")) + "</button>";
+    }
+    if (!loading && email === ADMIN) {
+      acts += '<button class="btn ghost small" data-action="open-chat" data-email="' + esc(email) + '">' + icon("shield") + " " + esc(t("contactAdmin")) + "</button>" +
+        '<button class="btn ghost small" data-action="call-voice" data-email="' + esc(email) + '" data-testid="call-voice-btn">' + icon("phone") + " " + esc(t("callVoice")) + "</button>" +
+        '<button class="btn ghost small" data-action="call-video" data-email="' + esc(email) + '" data-testid="call-video-btn">' + icon("video") + " " + esc(t("callVideo")) + "</button>";
+    }
+    if (!loading) acts += '<button class="btn danger small" data-action="block-user" data-email="' + esc(email) + '" data-testid="block-btn">' + icon("ban") + " " + esc(t("blockUser")) + "</button>";
+    return acts;
+  }
+  function profileLoadingHtml() {
+    return '<div data-testid="profile-loading"><div class="card skel-card"><div class="skel-row"><span class="skel skel-av"></span><span class="skel skel-line w40"></span></div><span class="skel skel-line w80"></span><span class="skel skel-line w60"></span></div></div>';
+  }
+  function profileWallSection(wall, loading) {
+    return '<div data-testid="profile-wall"><h2 class="sec">' + esc(t("myWall")) + "</h2>" +
+      (wall == null ? (loading ? profileLoadingHtml() : lockCard("posts"))
+        : (wall.length ? wall.map(postCard).join("") : '<p class="empty">' + esc(t("noPostsYet")) + "</p>")) + "</div>";
+  }
+  function profileAlbumsSection(email, albums, loading) {
+    return '<div data-testid="profile-albums"><h2 class="sec">' + esc(t("albums")) + "</h2>" +
+      (albums == null ? (loading ? profileLoadingHtml() : lockCard("albums")) : albumsGrid(email, albums)) + "</div>";
+  }
+  function profileFriendsSection(friends, loading) {
+    return '<div data-testid="profile-friends"><h2 class="sec">' + esc(t("myFriends")) + "</h2>" +
+      (friends == null ? (loading ? profileLoadingHtml() : lockCard("friends")) : friendsStrip(friends)) + "</div>";
   }
   function renderProfile(email, freshNav) {
     if (email === ME.email) { renderMyProfile(true); return; }
     NOTIF_OPEN = false;
     LAST_VIEW = function () { renderProfile(email, false); };
     if (freshNav !== false) NAV.push(function () { showTab(TAB); });
-    /* Fase 1 (v0.9.2): cabecera al instante desde el directorio. */
+    /* Build 19 (A7): pintado POR SECCIONES desde caché y parcheo
+     * al llegar cada fuente — la cabecera sale del directorio al
+     * instante, el muro y los álbumes de las cachés del adaptador
+     * si ya están, y cada sección se rellena cuando SU llamada
+     * vuelve, sin esperar al resto (fuera el Promise.all que
+     * dejaba todo en esqueleto hasta que el portero contestaba
+     * la última). Si el miembro ni siquiera está en el
+     * directorio, se pinta la cabecera mínima con esqueleto y la
+     * llegada de getMember decide (antes: pantalla en blanco). */
     var cached = DIR[email] || null;
-    if (cached) {
-      $("#content").innerHTML = profileHtml(email, cached, cached.relation || "none", null, null, null, null, true);
+    var wall0 = null, alb0 = null;
+    try { wall0 = Drive.getWallCached ? Drive.getWallCached(ME.email, email) : null; } catch (e) { wall0 = null; }
+    try { alb0 = Drive.getAlbumsCached ? Drive.getAlbumsCached(ME.email, email) : null; } catch (e) { alb0 = null; }
+    var base = cached || memberOf(email);
+    $("#content").innerHTML = profileHtml(email, base, cached ? (cached.relation || "none") : "none",
+                                          wall0, alb0, null, null, true);
+    paintPresenceBulbs();
+    window.scrollTo(0, 0);
+    var onProfile = function () {
+      var head = $("[data-testid='profile-page']");
+      return !!head && head.getAttribute("data-email") === email;
+    };
+    var patchSection = function (testid, html) {
+      if (!onProfile()) return;
+      var z = $("[data-testid='" + testid + "']");
+      if (z) z.outerHTML = html;
       paintPresenceBulbs();
-      window.scrollTo(0, 0);
-    }
-    Promise.all([soft(Drive.getMember(email), null), directoryList(""), soft(Drive.getWall(ME.email, email), null),
-                 soft(Drive.getAlbums(ME.email, email), null), soft(Drive.getProfileFriends(ME.email, email), null),
+    };
+    soft(Drive.getWall(ME.email, email), null).then(function (wall) {
+      patchSection("profile-wall", profileWallSection(wall, false));
+    });
+    soft(Drive.getAlbums(ME.email, email), null).then(function (albums) {
+      patchSection("profile-albums", profileAlbumsSection(email, albums, false));
+    });
+    soft(Drive.getProfileFriends(ME.email, email), null).then(function (friends) {
+      patchSection("profile-friends", profileFriendsSection(friends, false));
+    });
+    Promise.all([soft(Drive.getMember(email), null), directoryList(""),
                  soft(Drive.getIncomingRequests(ME.email), [])])
       .then(function (res) {
-        var m = res[0]; if (!m) { if (!cached) showTab(TAB); return; }
+        var m = res[0];
+        if (!m) { if (!cached) showTab(TAB); return; }
+        if (!onProfile()) return;
         var dirEntry = DIR[email] || m;
         var relation = dirEntry.relation || "none";
-        var wall = res[2], albums = res[3], friends = res[4];
-        var incoming = res[5].filter(function (r) { return r.from === email; })[0];
-        /* Si el usuario ya navegó a otro sitio, no se repinta. */
+        var incoming = res[2].filter(function (r) { return r.from === email; })[0];
         var head = $("[data-testid='profile-page']");
-        if (cached && (!head || head.getAttribute("data-email") !== email)) return;
-        if (!cached && TAB !== "profile" && !NAV.length) { /* vista inicial */ }
-        $("#content").innerHTML = profileHtml(email, m, relation, wall, albums, friends, incoming, false);
+        var tmp = document.createElement("div");
+        tmp.innerHTML = profileHeadHtml(email, m, profileActsHtml(email, m, relation, incoming, false), relation);
+        head.parentNode.replaceChild(tmp.firstChild, head);
         paintPresenceBulbs();
-        if (!cached) window.scrollTo(0, 0);
       });
   }
   function privacyRow(key, labelKey, options) {
@@ -3704,11 +3984,13 @@
     cv.getContext("2d").drawImage(ce.img, ce.dx * k, ce.dy * k, ce.dispW * k, ce.dispH * k);
     var dataUrl = cv.toDataURL("image/jpeg", 0.85);
     closeCoverEditor();
+    /* Build 19 (A3/A12): la portada se guarda local primero en el
+     * adaptador (sin esperar al portero) y un fallo se avisa. */
     Drive.updateProfile(ME.email, { cover: dataUrl }).then(function (m) {
       if (m) { ME = m; DIR[ME.email] = m; }
       toast(t("profileSaved"));
       rerenderCurrent();
-    });
+    }).catch(function (err) { toast(humanError(err)); });
   }
 
   function renderEditProfile() {
@@ -4181,8 +4463,23 @@
       case "refresh": renderFeed(); break;
       case "theme-set": applyTheme(el.getAttribute("data-value")); rerenderCurrent(); break;
       case "story-add":
-        pickPhoto(function (dataUrl) { Drive.addStory(ME.email, dataUrl).then(function () { renderFeed(); }); });
+        /* Build 19 (A2): el eco del adaptador pinta la historia al
+         * instante (el evento de feed la trae); si la subida FALLA,
+         * el fallo se VE (aviso humano + distintivo en mi círculo
+         * con reintento) — fuera el éxito fingido en silencio. */
+        pickPhoto(function (dataUrl) {
+          Drive.addStory(ME.email, dataUrl).then(function () { renderFeed(); })
+            .catch(function (err) { toast(t("storyFailed") + " — " + humanError(err)); renderFeed(); });
+        });
         break;
+      case "story-retry": {
+        var stId = el.getAttribute("data-story-id");
+        if (Drive.retryStory) {
+          Drive.retryStory(ME.email, stId).then(function () { renderFeed(); })
+            .catch(function (err) { toast(t("storyFailed") + " — " + humanError(err)); renderFeed(); });
+        }
+        break;
+      }
       case "story-open": openStoryViewer(el.getAttribute("data-email"), lastStoryGroups); break;
       case "story-close": $("#story-viewer").classList.remove("show"); break;
       case "story-reply-send": {
@@ -4387,7 +4684,7 @@
            * vista prohibido. Solo se repinta el feed si sigue
            * abierto, como hace onPostEcho. */
           if (TAB === "feed" && !NAV.length) paintFeed();
-        }).catch(function (err) { toast(String(err.message)); });
+        }).catch(function (err) { toast(humanError(err)); });
         showTab("feed");
         break;
       }
@@ -4541,17 +4838,30 @@
       case "reel-comments-toggle": {
         var rcId = el.getAttribute("data-reel-id");
         OPEN_REEL_COMMENTS[rcId] = !OPEN_REEL_COMMENTS[rcId];
+        /* Build 19 (A5): al abrir, la subcolección de comentarios
+         * de este reel se escucha (los de otros ya llegan solos). */
+        if (OPEN_REEL_COMMENTS[rcId] && Drive.ensureReelComments) Drive.ensureReelComments(rcId);
         paintReels(Drive.getReelsCached());
         break;
       }
       case "reel-comment-send": {
+        /* Build 19 (A1 de la auditoría): el botón MISMO lleva
+         * data-reel-id — el closest('[data-reel-id]') viejo se
+         * encontraba a sí mismo, el input quedaba fuera y comentar
+         * un reel no hacía NADA (medido: el adaptador jamás era
+         * llamado). La tarjeta es el <article data-testid="reel">.
+         * Y el envío ya no repinta los reels: el eco del adaptador
+         * entra por syncReelComments parcheando SOLO la lista de
+         * esta tarjeta; la caja se limpia en el sitio y conserva
+         * el foco, como en los posts del build 18. */
         var rsId = el.getAttribute("data-reel-id");
-        var card = el.closest("[data-reel-id]");
+        var card = el.closest('[data-testid="reel"]');
         var inp = card ? card.querySelector("[data-testid='reel-comment-input']") : null;
         var txt = inp ? (inp.value || "").trim() : "";
         if (!txt) break;
-        Drive.addReelComment(ME.email, rsId, txt).then(function () { paintReels(Drive.getReelsCached()); })
-          .catch(function (err) { toast(String(err.message)); });
+        if (inp) inp.value = "";
+        Drive.addReelComment(ME.email, rsId, txt).then(function () { syncReelComments(rsId); })
+          .catch(function (err) { toast(humanError(err)); syncReelComments(rsId); });
         break;
       }
       case "reel-delete": {
@@ -4559,7 +4869,7 @@
         confirmModal(t("confirmDeleteReel")).then(function (ok) {
           if (!ok) return;
           Drive.deleteReel(ME.email, rdId).then(function () { paintReels(Drive.getReelsCached()); })
-            .catch(function (err) { toast(String(err.message)); });
+            .catch(function (err) { toast(humanError(err)); });
         });
         break;
       }
@@ -4658,7 +4968,7 @@
               REEL_UPLOADING = false;
               var box = $("[data-testid='reel-upload-progress']");
               if (box) box.style.display = "none";
-              toast(String(err.message));
+              toast(humanError(err));
             });
           });
         });
@@ -4739,7 +5049,8 @@
         var aud = action === "story-aud-close" ? "close" : "friends";
         closeSheet();
         pickPhoto(function (dataUrl) {
-          Drive.addStory(ME.email, dataUrl, { audience: aud }).then(function () { renderFeed(); });
+          Drive.addStory(ME.email, dataUrl, { audience: aud }).then(function () { renderFeed(); })
+            .catch(function (err) { toast(t("storyFailed") + " — " + humanError(err)); renderFeed(); });
         });
         break;
       }
@@ -4835,9 +5146,14 @@
         var pidV = cardV.getAttribute("data-post-id");
         var idxV = parseInt(el.getAttribute("data-idx"), 10);
         haptic("light");
+        /* Build 19 (A11): el adaptador aplica el voto y los
+         * conteos EN LOCAL en este mismo tick (optimista): el
+         * bloque se parchea ya, y la confirmación/reversión
+         * vuelven a parchearlo cuando el transporte contesta. */
         Drive.votePoll(ME.email, pidV, idxV).then(function () {
           patchPollBlock(pidV);
-        }).catch(function () { toast(t("genericError")); });
+        }).catch(function (err) { patchPollBlock(pidV); toast(humanError(err)); });
+        patchPollBlock(pidV);
         break;
       }
       case "saved-open": renderSaved(true); break;
@@ -4885,7 +5201,8 @@
       case "profile-cancel": renderMyProfile(); break;
       case "avatar-change":
         pickPhoto(function (dataUrl) {
-          Drive.updateProfile(ME.email, { photo: dataUrl }).then(function (m) { ME = m; DIR[ME.email] = m; rerenderCurrent(); });
+          Drive.updateProfile(ME.email, { photo: dataUrl }).then(function (m) { if (m) { ME = m; DIR[ME.email] = m; } rerenderCurrent(); })
+            .catch(function (err) { toast(humanError(err)); });
         });
         break;
       case "cover-change":
@@ -4900,11 +5217,15 @@
       case "profile-save": {
         var nm = $("[data-testid='edit-name']").value;
         var ph = $("[data-testid='edit-phrase']").value;
+        /* Build 19 (A3/A12): guardar el perfil ya no espera al
+         * portero (el adaptador guarda local primero) y un fallo
+         * se AVISA con mensaje humano — antes la promesa sin
+         * .catch dejaba el fallo en silencio absoluto. */
         Drive.updateProfile(ME.email, { name: nm, phrase: ph }).then(function (m) {
-          ME = m; DIR[ME.email] = m;
+          if (m) { ME = m; DIR[ME.email] = m; }
           toast(t("profileSaved"));
           renderMyProfile();
-        });
+        }).catch(function (err) { toast(humanError(err)); });
         break;
       }
       case "privacy-set": {
@@ -4913,10 +5234,10 @@
         var priv = JSON.parse(JSON.stringify(ME.privacy || {}));
         priv[key] = val;
         Drive.updatePrivacy(ME.email, priv).then(function (m) {
-          ME = m; DIR[ME.email] = m;
+          if (m) { ME = m; DIR[ME.email] = m; }
           toast(t("privacySaved"));
           rerenderCurrent();
-        });
+        }).catch(function (err) { toast(humanError(err)); });
         break;
       }
       case "album-create": {
@@ -4933,10 +5254,13 @@
       case "album-add-photo": {
         var albId = el.getAttribute("data-album-id");
         pickPhoto(function (dataUrl) {
+          /* Build 19 (A9/A12): la foto entra como eco «subiendo»
+           * en el álbum (el evento de álbumes la pinta); un fallo
+           * se avisa y el eco queda marcado — nada en silencio. */
           Drive.addPhotoToAlbum(ME.email, albId, dataUrl).then(function () {
             NAV.pop();
             renderAlbum(ME.email, albId);
-          });
+          }).catch(function (err) { toast(humanError(err)); });
         });
         break;
       }
@@ -4945,7 +5269,7 @@
         Drive.setAlbumCover(ME.email, albId2, parseInt(el.getAttribute("data-idx"), 10)).then(function () {
           NAV.pop();
           renderAlbum(ME.email, albId2);
-        });
+        }).catch(function (err) { toast(humanError(err)); });
         break;
       }
       case "album-privacy-set": {
@@ -4954,7 +5278,7 @@
         Drive.setAlbumPrivacy(ME.email, albId3, v === "inherit" ? null : v).then(function () {
           NAV.pop();
           renderAlbum(ME.email, albId3);
-        });
+        }).catch(function (err) { toast(humanError(err)); });
         break;
       }
       case "photo-privacy": {
@@ -4965,7 +5289,7 @@
         Drive.setPhotoPrivacy(ME.email, albId4, idx4, next4).then(function () {
           NAV.pop();
           renderAlbum(ME.email, albId4);
-        });
+        }).catch(function (err) { toast(humanError(err)); });
         break;
       }
       case "admin-expel": {
@@ -5123,11 +5447,13 @@
       case "settings-save-profile": {
         var snm = $("[data-testid='set-name']").value;
         var sph = $("[data-testid='set-phrase']").value;
+        /* Build 19 (A3/A12): local primero en el adaptador y
+         * fallo VISIBLE con mensaje humano (antes, sin .catch). */
         Drive.updateProfile(ME.email, { name: snm, phrase: sph }).then(function (m) {
-          ME = m; DIR[ME.email] = m;
+          if (m) { ME = m; DIR[ME.email] = m; }
           toast(t("profileSaved"));
           renderSettings();
-        });
+        }).catch(function (err) { toast(humanError(err)); });
         break;
       }
       case "notif-pref": case "chat-pref": {
@@ -5136,8 +5462,8 @@
         var patch = {};
         patch[pKey] = pOn;
         Drive.updatePrefs(ME.email, action === "notif-pref" ? { notifPrefs: patch } : { chatPrefs: patch })
-          .then(function (m) { ME = m; DIR[ME.email] = m; renderSettings(); })
-          .catch(function () { toast(t("genericError")); });
+          .then(function (m) { if (m) { ME = m; DIR[ME.email] = m; } renderSettings(); })
+          .catch(function (err) { toast(humanError(err)); });
         break;
       }
       case "block-user": {
@@ -5172,6 +5498,14 @@
         ["js_firebase_config", "js_gatekeeper_url", "js_livekit_config"].forEach(function (k) {
           try { localStorage.removeItem(k); } catch (e) {}
         });
+        /* Build 19 (A14): ahora limpia TAMBIÉN las cachés de
+         * contenido de verdad (instantáneas, extras servidos y
+         * URLs de medios del adaptador, y la caché de imágenes
+         * decodificadas de la vista) — antes solo tocaba las
+         * claves de configuración y todo el contenido cacheado
+         * sobrevivía al «Limpiar caché». */
+        IMG_DECODED = {}; IMG_DECODED_KEYS = [];
+        if (Drive.clearLocalCaches) Drive.clearLocalCaches();
         toast(t("cacheCleared"));
         break;
       case "delete-account":
