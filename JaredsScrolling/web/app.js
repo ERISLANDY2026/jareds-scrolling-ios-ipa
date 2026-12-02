@@ -1135,6 +1135,28 @@
     $("#tabbar").innerHTML = html;
     $("#app-demo-badge").innerHTML = window.JS_IS_DEMO ? '<span class="badge-demo">' + esc(t("demoBadge")) + "</span>" : "";
   }
+  /* v0.9.4 b17 (diagnóstico de demoras): cambiar de pestaña ya NO
+   * reconstruye la barra entera — solo mueve la clase activa y el
+   * planeador sobre los botones que ya existen. La reconstrucción
+   * completa queda para buildTabbar (entrada e idioma). */
+  function paintTabbarActive() {
+    var bar = $("#tabbar");
+    if (!bar || !bar.querySelector("[data-action='tab']")) { buildTabbar(); return; }
+    /* El rótulo de la activa aparece AL INSTANTE (como cuando la
+     * barra se reconstruía): durante el cambio se apaga su
+     * transición de 0,18 s para que no se quede a mitad de fundido. */
+    bar.classList.add("no-anim");
+    var idx = 0;
+    $$("#tabbar [data-action='tab']").forEach(function (b, i) {
+      var on = b.getAttribute("data-tab") === TAB;
+      if (on) idx = i;
+      if (b.classList.contains("active") !== on) b.classList.toggle("active", on);
+    });
+    var gl = bar.querySelector(".tab-glider");
+    if (gl) gl.style.transform = "translateX(" + (idx * 100) + "%)";
+    void bar.offsetWidth;
+    bar.classList.remove("no-anim");
+  }
   /* Fusiona un directorio recién traído con la caché: entra lo
    * nuevo y SALE lo que ya no está (expulsados y bloqueados no
    * pueden quedar fantasmas en la caché local). */
@@ -1168,6 +1190,9 @@
      * no aparecía nunca.) Dentro de la sesión, las firmas siguen
      * evitando reconstrucciones como manda el Frente 2. */
     FEED_SIG = ""; REELS_SIG = ""; MSGS_SIG = ""; VIEW_HTML = {}; POST_CACHE = {}; FEED_WARM = false;
+    /* v0.9.4 b17: las firmas del pintado instantáneo también son
+     * por sesión y por usuario. */
+    PROFILE_SIG = ""; PUBLISH_ALBUMS_SIG = "__none__"; ADMIN_SIGS = {}; FRIENDS_SIG = "";
     /* v0.9.4: el estado de las funciones nuevas también es por
      * sesión y por usuario. */
     MY_EXTRAS = null; FEED_LIMIT = 15; MSGS_LIMIT = 25;
@@ -1204,6 +1229,18 @@
        * sin esperar ningún evento. */
       presenceUiTimer = setInterval(function () { if (ME) paintPresenceBulbs(); }, 15000);
     }
+    /* v0.9.4 b17 (diagnóstico de demoras): PRECALENTAR en segundo
+     * plano lo que Perfil y Publicar pintan — muro y álbumes se
+     * piden al ENTRAR, no al tocar la pestaña, para que al llegar
+     * allí ya estén en caché y el pintado sea el instantáneo. */
+    setTimeout(function () {
+      if (!ME) return;
+      if (Drive.bgPaused && Drive.bgPaused()) return;
+      soft(Drive.getWall(ME.email, ME.email), null);
+      soft(Drive.getAlbums(ME.email, ME.email), null);
+      if (ME.email === ADMIN && Drive.adminGetMembers) soft(Drive.adminGetMembers(ME.email), null);
+      if (ME.email === ADMIN && Drive.getAllPosts) soft(Drive.getAllPosts(), null);
+    }, 1200);
     showTab("feed");
     refreshBell();
     /* v0.9.4: mis datos propios (guardados, listas de chats, votos,
@@ -1391,6 +1428,13 @@
       refreshBell();
     } else if (evt.kind === "postEcho") {
       onPostEcho(evt);
+    } else if (evt.kind === "admin-stories" || evt.kind === "albums" || evt.kind === "stories") {
+      /* v0.9.4 b17: si el panel admin está abierto, sus secciones
+       * se parchean desde la caché al llegar datos nuevos. */
+      if ($("#admin-members")) patchAdminSections();
+      if (evt.kind === "stories" && TAB === "feed" && !NAV.length) {
+        scheduleRepaint("feed", function () { renderFeed(); });
+      }
     } else if (evt.kind === "calls") {
       onCallsEvent(evt.calls || []);
     } else if (evt.kind === "presence") {
@@ -1404,10 +1448,13 @@
   }
   function showTab(tab) {
     TAB = tab; NAV = []; CHAT_OPEN = null; NOTIF_OPEN = false; SAVED_OPEN = false; CF_OPEN = false;
+    /* v0.9.4 b17 (carriles de prioridad): el gesto manda — el
+     * trabajo de fondo se aparta tras cada toque de pestaña. */
+    if (Drive.noteInteraction) Drive.noteInteraction();
     /* v0.9.2: al salir del área de chats, el «visto» automático
      * se apaga (si no, marcaba leído lo que nadie estaba viendo). */
     if (Drive.setOpenConv) Drive.setOpenConv(null);
-    buildTabbar();
+    paintTabbarActive();
     if (tab === "feed") renderFeed();
     else if (tab === "reels") renderReels();
     else if (tab === "publish") renderPublish();
@@ -1417,12 +1464,11 @@
     else if (tab === "settings") renderSettings();
     else if (tab === "admin") renderAdmin();
     window.scrollTo(0, 0);
-    /* v0.9.3: transición de entrada de la vista (solo transform/
-     * opacity; con «Reducir movimiento» el CSS la apaga). Se aplica
-     * al CONTENEDOR una sola vez por cambio de pestaña: los parcheos
-     * por tarjeta posteriores no la re-disparan. */
-    var c = $("#content");
-    if (c) { c.classList.remove("view-enter"); void c.offsetWidth; c.classList.add("view-enter"); }
+    /* v0.9.4 b17 (diagnóstico de demoras): la animación de entrada
+     * de 0,24 s al cambiar de pestaña se RETIRA — forzaba un
+     * repintado síncrono (void offsetWidth) y sumaba su duración a
+     * CADA cambio, que es justo la demora que el dueño reporta. El
+     * cambio de pestaña ahora es instantáneo. */
   }
   function goBack() { var f = NAV.pop(); if (f) f(); else showTab(TAB); }
 
@@ -1444,6 +1490,29 @@
    * gesto del usuario (nunca desde un parcheo del listener). */
   function reducedMotion() {
     try { return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches); } catch (e) { return false; }
+  }
+  /* v0.9.4 b17 (espec, idea aprobada 1 — caché de medios): las
+   * fotos ya vistas se DECODIFICAN una vez y se guardan (tope LRU
+   * de 80); al repintar una vista con las mismas fotos el navegador
+   * reutiliza la imagen decodificada en vez de re-decodificarla en
+   * cada reconstrucción. Es calentamiento en segundo plano: nunca
+   * bloquea el pintado. */
+  var IMG_DECODED = {};
+  var IMG_DECODED_KEYS = [];
+  function warmImages(srcs) {
+    (srcs || []).forEach(function (src) {
+      if (!src || typeof src !== "string" || src.indexOf("data:") !== 0 && src.indexOf("http") !== 0) return;
+      if (IMG_DECODED[src]) return;
+      var img = new Image();
+      IMG_DECODED[src] = img;
+      IMG_DECODED_KEYS.push(src);
+      if (IMG_DECODED_KEYS.length > 80) {
+        var old = IMG_DECODED_KEYS.shift();
+        delete IMG_DECODED[old];
+      }
+      img.src = src;
+      if (img.decode) img.decode().catch(function () {});
+    });
   }
   function chipPop(btn, emoji) {
     if (!btn || reducedMotion()) return;
@@ -2116,68 +2185,94 @@
     });
   }
 
-  /* ---------------- publicar ---------------- */
+  /* ---------------- publicar ----------------
+   * v0.9.4 b17 (diagnóstico de demoras): Publicar pintaba NADA
+   * hasta que getAlbums volvía del portero. Ahora pinta AL
+   * INSTANTE desde la caché de álbumes y el refresco en segundo
+   * plano solo toca la zona de álbumes (o repinta si nadie está
+   * escribiendo y la firma cambió). */
+  var PUBLISH_ALBUMS_SIG = "__none__";
+  function publishAlbumsSig(albums) {
+    return (albums || []).map(function (a) {
+      return a.id + ":" + (a.photos || []).length + ":" + (publishDraft.albumId === a.id ? 1 : 0);
+    }).join(",");
+  }
+  function publishAlbumsHtml(albums) {
+    albums = albums || [];
+    if (!albums.length) return "";
+    var albumBtns = albums.map(function (a) {
+      return '<button class="chip' + (publishDraft.albumId === a.id ? " on" : "") +
+        '" data-action="publish-album" data-album-id="' + a.id + '">' + esc(a.name) + "</button>";
+    }).join("");
+    var albumPhotos = "";
+    var sel = albums.filter(function (a) { return a.id === publishDraft.albumId; })[0];
+    if (sel) {
+      albumPhotos = '<p class="empty">' + esc(t("tapPhotoToPublish")) + '</p><div class="pick-photos">' +
+        sel.photos.map(function (ph) {
+          return '<img src="' + ph.src + '" data-action="publish-album-photo" data-photo="' + encodeURIComponent(ph.src) +
+            '" class="' + (publishDraft.photos.indexOf(ph.src) >= 0 ? "sel" : "") + '">';
+        }).join("") + "</div>";
+    }
+    return '<div style="margin-top:14px"><div class="empty" style="padding:0 0 6px">' + esc(t("fromAlbum")) +
+      ' · ' + esc(t("chooseFromAlbum")) + '</div><div style="display:flex;gap:6px;flex-wrap:wrap">' + albumBtns + "</div>" + albumPhotos + "</div>";
+  }
+  function paintPublish(albums) {
+    albums = albums || [];
+    PUBLISH_ALBUMS_SIG = publishAlbumsSig(albums);
+    var previews = publishDraft.photos.length ?
+      '<div class="previews">' + publishDraft.photos.map(function (src, i) {
+        return '<figure><img data-testid="post-photo-preview" src="' + src + '" alt="">' +
+          '<button class="rm" data-action="photo-remove" data-idx="' + i + '">×</button></figure>';
+      }).join("") + "</div>" : "";
+    $("#content").innerHTML =
+      '<h2 class="sec">' + esc(t("whatsNew")) + "</h2>" +
+      '<div class="card"><textarea class="ta" data-testid="post-text" maxlength="' + MAX_TEXT + '" placeholder="' + esc(t("writePost")) + '"></textarea>' +
+      '<div class="char-count" data-testid="char-count">' + t("charCount", { n: (publishDraft.text || "").length }) + " · " + esc(t("photosMax")) + "</div>" +
+      '<input class="search-input" style="margin:10px 0 0" data-testid="post-location" placeholder="' + esc(t("addLocation")) + '">' +
+      previews +
+      (publishDraft.video ?
+        '<div class="previews"><figure>' + (publishDraft.video.poster ? '<img data-testid="post-video-preview" src="' + publishDraft.video.poster + '" alt="">' : "") +
+        '<button class="rm" data-action="video-remove">×</button></figure>' +
+        '<span class="char-count">' + esc(t("videoAttached", { s: publishDraft.video.duration || 0 })) + "</span></div>" : "") +
+      /* v0.9.4: editor de encuesta (2–4 opciones; el texto del
+       * post es la pregunta). */
+      (publishDraft.pollOn ? pollEditorHtml() :
+        '<div style="margin-top:12px"><button class="btn ghost small" data-action="poll-toggle" data-testid="poll-toggle">' + icon("article") + " " + esc(t("pollAdd")) + "</button></div>") +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">' +
+      '<button class="btn ghost small" data-action="photo-new">' + icon("camera") + " " + esc(t("addPhoto")) + "</button>" +
+      '<button class="btn ghost small" data-action="photo-video" data-testid="post-video-btn">' + icon("video") + " " + esc(t("addVideo")) + "</button>" +
+      '<button class="btn" data-action="publish-submit" data-testid="publish-btn" style="margin-left:auto">' + esc(t("post")) + "</button></div>" +
+      '<div id="publish-albums">' + publishAlbumsHtml(albums) + "</div>" +
+      "</div>";
+    var ta = $("[data-testid='post-text']");
+    ta.value = publishDraft.text || "";
+    var locInp = $("[data-testid='post-location']");
+    if (locInp) locInp.value = publishDraft.location || "";
+    ta.addEventListener("input", function () {
+      if (ta.value.length > MAX_TEXT) ta.value = ta.value.slice(0, MAX_TEXT);
+      publishDraft.text = ta.value;
+      $("[data-testid='char-count']").textContent = t("charCount", { n: ta.value.length }) + " · " + t("photosMax");
+    });
+    /* v0.9.4: las opciones de la encuesta viven en el borrador
+     * de publicación (sobreviven a los repintados de la vista). */
+    $$(".poll-opt-input").forEach(function (inp) {
+      inp.addEventListener("input", function () {
+        var idx = parseInt(inp.getAttribute("data-idx"), 10);
+        publishDraft.pollOptions = publishDraft.pollOptions || ["", ""];
+        publishDraft.pollOptions[idx] = inp.value;
+      });
+    });
+  }
   function renderPublish() {
     LAST_VIEW = renderPublish;
+    paintPublish(Drive.getAlbumsCached ? (Drive.getAlbumsCached(ME.email, ME.email) || []) : []);
     soft(Drive.getAlbums(ME.email, ME.email), []).then(function (albums) {
       albums = albums || [];
-      var albumBtns = albums.map(function (a) {
-        return '<button class="chip' + (publishDraft.albumId === a.id ? " on" : "") +
-          '" data-action="publish-album" data-album-id="' + a.id + '">' + esc(a.name) + "</button>";
-      }).join("");
-      var albumPhotos = "";
-      var sel = albums.filter(function (a) { return a.id === publishDraft.albumId; })[0];
-      if (sel) {
-        albumPhotos = '<p class="empty">' + esc(t("tapPhotoToPublish")) + '</p><div class="pick-photos">' +
-          sel.photos.map(function (ph) {
-            return '<img src="' + ph.src + '" data-action="publish-album-photo" data-photo="' + encodeURIComponent(ph.src) +
-              '" class="' + (publishDraft.photos.indexOf(ph.src) >= 0 ? "sel" : "") + '">';
-          }).join("") + "</div>";
-      }
-      var previews = publishDraft.photos.length ?
-        '<div class="previews">' + publishDraft.photos.map(function (src, i) {
-          return '<figure><img data-testid="post-photo-preview" src="' + src + '" alt="">' +
-            '<button class="rm" data-action="photo-remove" data-idx="' + i + '">×</button></figure>';
-        }).join("") + "</div>" : "";
-      $("#content").innerHTML =
-        '<h2 class="sec">' + esc(t("whatsNew")) + "</h2>" +
-        '<div class="card"><textarea class="ta" data-testid="post-text" maxlength="' + MAX_TEXT + '" placeholder="' + esc(t("writePost")) + '"></textarea>' +
-        '<div class="char-count" data-testid="char-count">' + t("charCount", { n: (publishDraft.text || "").length }) + " · " + esc(t("photosMax")) + "</div>" +
-        '<input class="search-input" style="margin:10px 0 0" data-testid="post-location" placeholder="' + esc(t("addLocation")) + '">' +
-        previews +
-        (publishDraft.video ?
-          '<div class="previews"><figure>' + (publishDraft.video.poster ? '<img data-testid="post-video-preview" src="' + publishDraft.video.poster + '" alt="">' : "") +
-          '<button class="rm" data-action="video-remove">×</button></figure>' +
-          '<span class="char-count">' + esc(t("videoAttached", { s: publishDraft.video.duration || 0 })) + "</span></div>" : "") +
-        /* v0.9.4: editor de encuesta (2–4 opciones; el texto del
-         * post es la pregunta). */
-        (publishDraft.pollOn ? pollEditorHtml() :
-          '<div style="margin-top:12px"><button class="btn ghost small" data-action="poll-toggle" data-testid="poll-toggle">' + icon("article") + " " + esc(t("pollAdd")) + "</button></div>") +
-        '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">' +
-        '<button class="btn ghost small" data-action="photo-new">' + icon("camera") + " " + esc(t("addPhoto")) + "</button>" +
-        '<button class="btn ghost small" data-action="photo-video" data-testid="post-video-btn">' + icon("video") + " " + esc(t("addVideo")) + "</button>" +
-        '<button class="btn" data-action="publish-submit" data-testid="publish-btn" style="margin-left:auto">' + esc(t("post")) + "</button></div>" +
-        (albums.length ? '<div style="margin-top:14px"><div class="empty" style="padding:0 0 6px">' + esc(t("fromAlbum")) +
-          ' · ' + esc(t("chooseFromAlbum")) + '</div><div style="display:flex;gap:6px;flex-wrap:wrap">' + albumBtns + "</div>" + albumPhotos + "</div>" : "") +
-        "</div>";
-      var ta = $("[data-testid='post-text']");
-      ta.value = publishDraft.text || "";
-      var locInp = $("[data-testid='post-location']");
-      if (locInp) locInp.value = publishDraft.location || "";
-      ta.addEventListener("input", function () {
-        if (ta.value.length > MAX_TEXT) ta.value = ta.value.slice(0, MAX_TEXT);
-        publishDraft.text = ta.value;
-        $("[data-testid='char-count']").textContent = t("charCount", { n: ta.value.length }) + " · " + t("photosMax");
-      });
-      /* v0.9.4: las opciones de la encuesta viven en el borrador
-       * de publicación (sobreviven a los repintados de la vista). */
-      $$(".poll-opt-input").forEach(function (inp) {
-        inp.addEventListener("input", function () {
-          var idx = parseInt(inp.getAttribute("data-idx"), 10);
-          publishDraft.pollOptions = publishDraft.pollOptions || ["", ""];
-          publishDraft.pollOptions[idx] = inp.value;
-        });
-      });
+      if (TAB !== "publish" || NAV.length) return;
+      if (publishAlbumsSig(albums) === PUBLISH_ALBUMS_SIG) return;
+      PUBLISH_ALBUMS_SIG = publishAlbumsSig(albums);
+      var zone = $("#publish-albums");
+      if (zone) zone.innerHTML = publishAlbumsHtml(albums);
     });
   }
   /* v0.9.4: editor de encuesta de la vista Publicar. */
@@ -3342,53 +3437,180 @@
         window.scrollTo(0, 0);
       });
   }
+  /* v0.9.4 b17 (diagnóstico de demoras): Mi Perfil pintaba NADA
+   * hasta que volvían juntas las 4 llamadas (muro y álbumes por el
+   * portero). Ahora pinta AL INSTANTE desde las cachés del
+   * adaptador y refresca en segundo plano SOLO si la firma de lo
+   * pintado cambió — y nunca encima de la caja de edición abierta. */
+  var PROFILE_SIG = "";
+  function profileSig(wall, albums, friends) {
+    return JSON.stringify([
+      ME.name, ME.phrase || "", ME.photo, ME.cover || "",
+      (wall || []).map(function (p) {
+        return p.id + ":" + (p.likes || []).length + ":" + (p.comments || []).length + ":" + (p.edited ? 1 : 0) + ":" + (p.text || "");
+      }).join(","),
+      (albums || []).map(function (a) { return a.id + ":" + (a.photos || []).length + ":" + a.coverIndex; }).join(","),
+      (friends || []).map(function (f) { return f.email; }).join(","),
+      MY_EXTRAS ? MY_EXTRAS.savedPosts.length : -1
+    ]);
+  }
+  /* Botón de portada SOBRE el hueco (decisión del dueño 2026-12-02:
+   * la barra violeta era la portada vacía sin decir qué era). Sin
+   * portada dice «Añadir portada»; con portada, «Cambiar portada».
+   * Abre el editor de encuadre: la foto NO se estira ni se encoge. */
+  function myCoverHtml(small) {
+    return '<div class="profile-cover' + (small ? " small-cover" : "") + '" data-testid="profile-cover">' +
+      (ME.cover ? '<img src="' + ME.cover + '" alt="">' : "") +
+      '<button class="cover-add-btn" data-action="cover-change" data-testid="cover-add">' + icon("image") + " " +
+      esc(t(ME.cover ? "changeCover" : "addCover")) + "</button></div>";
+  }
+  function paintMyProfile(wall, albums, friends, keepScroll) {
+    PROFILE_SIG = profileSig(wall, albums, friends);
+    var html = '<div class="card profile-head" data-testid="my-profile">' +
+      myCoverHtml(false) +
+      '<img class="big" src="' + ME.photo + '" alt=""><div class="nm" data-testid="my-name">' + esc(ME.name) +
+      (ME.email === ADMIN ? adminBadge() : "") + "</div>" +
+      (ME.username ? '<div class="un" data-testid="my-username">@' + esc(ME.username) + "</div>" : "") +
+      '<div class="ph" data-testid="my-phrase">' + esc(ME.phrase || "") + '</div><div class="em">' + esc(ME.email) + "</div>" +
+      '<div class="acts"><button class="btn ghost small" data-action="profile-edit">' + esc(t("editProfile")) + "</button></div></div>" +
+      '<div id="edit-box"></div>';
+    /* v0.9.3 — el panel Admin vive AQUÍ, como entrada destacada
+     * de MI perfil, y SOLO existe si el correo de la sesión es
+     * el del admin (jacoberis@gmail.com). Para cualquier otra
+     * cuenta este HTML ni se genera: no hay superficie admin en
+     * ninguna parte (ni barra, ni perfil, ni ajustes). */
+    if (ME.email === ADMIN) {
+      html += '<button class="admin-entry" data-action="admin-open" data-testid="profile-admin-entry">' +
+        '<span class="admin-entry-ic">' + icon("shield") + '</span>' +
+        '<span class="admin-entry-tx"><span class="admin-entry-tt">' + esc(t("adminPanel")) + '</span>' +
+        '<span class="admin-entry-st">' + esc(t("admin")) + " · " + esc(ME.email) + "</span></span>" +
+        '<span class="admin-entry-arrow">' + icon("chevronRight") + "</span></button>";
+    }
+    html += '<h2 class="sec">' + esc(t("myWall")) + "</h2>";
+    html += wall.length ? wall.map(postCard).join("") : emptyState("article", t("noPostsYet"));
+    html += '<h2 class="sec">' + esc(t("myFriends")) + "</h2>" + friendsStrip(friends);
+    html += '<h2 class="sec">' + esc(t("myAlbums")) + "</h2>" + albumsGrid(ME.email, albums) +
+      '<div class="card" style="margin-top:12px"><div class="field"><label>' + esc(t("albumName")) + '</label>' +
+      '<input data-testid="album-name" placeholder="' + esc(t("albumName")) + '"></div>' +
+      '<button class="btn small" data-action="album-create">' + icon("plusCircle") + " " + esc(t("newAlbum")) + "</button></div>";
+    /* v0.9.4: «Guardados», mi colección privada de posts. */
+    html += '<h2 class="sec">' + esc(t("savedPosts")) + "</h2>" +
+      '<button class="btn ghost small" data-action="saved-open" data-testid="saved-open">' + icon("bookmark") + " " +
+      esc(t("savedPosts")) + " (" + (MY_EXTRAS ? MY_EXTRAS.savedPosts.length : 0) + ")</button>";
+    /* v0.6: los Ajustes YA NO viven al final de Perfil — tienen
+     * su propia pestaña (engranaje) en la barra inferior. */
+    $("#content").innerHTML = html;
+    paintPresenceBulbs();
+    warmImages([ME.cover, ME.photo].concat((wall || []).reduce(function (acc, p) {
+      return acc.concat(p.photos || []);
+    }, [])));
+    if (!keepScroll) window.scrollTo(0, 0);
+  }
   function renderMyProfile(fromNav) {
     LAST_VIEW = function () { renderMyProfile(true); };
     if (!fromNav) TAB = "profile";
+    var w0 = Drive.getWallCached ? Drive.getWallCached(ME.email, ME.email) : null;
+    var a0 = Drive.getAlbumsCached ? Drive.getAlbumsCached(ME.email, ME.email) : null;
+    paintMyProfile(w0 || [], a0 || [], FRIENDS_LIST || [], !!fromNav);
     Promise.all([soft(Drive.getWall(ME.email, ME.email), []), soft(Drive.getAlbums(ME.email, ME.email), []), soft(Drive.getFriends(ME.email), []),
                  MY_EXTRAS ? Promise.resolve(MY_EXTRAS) : soft(Drive.getMyExtras ? Drive.getMyExtras(ME.email) : Promise.resolve(null), null)])
       .then(function (res) {
         if (res[3]) MY_EXTRAS = res[3];
         var wall = res[0] || [], albums = res[1] || [], friends = res[2];
-        FRIENDS_LIST = friends || [];
-        var html = '<div class="card profile-head" data-testid="my-profile">' +
-          '<div class="profile-cover" data-testid="profile-cover">' + (ME.cover ? '<img src="' + ME.cover + '" alt="">' : "") + "</div>" +
-          '<img class="big" src="' + ME.photo + '" alt=""><div class="nm" data-testid="my-name">' + esc(ME.name) +
-          (ME.email === ADMIN ? adminBadge() : "") + "</div>" +
-          (ME.username ? '<div class="un" data-testid="my-username">@' + esc(ME.username) + "</div>" : "") +
-          '<div class="ph" data-testid="my-phrase">' + esc(ME.phrase || "") + '</div><div class="em">' + esc(ME.email) + "</div>" +
-          '<div class="acts"><button class="btn ghost small" data-action="profile-edit">' + esc(t("editProfile")) + "</button></div></div>" +
-          '<div id="edit-box"></div>';
-        /* v0.9.3 — el panel Admin vive AQUÍ, como entrada destacada
-         * de MI perfil, y SOLO existe si el correo de la sesión es
-         * el del admin (jacoberis@gmail.com). Para cualquier otra
-         * cuenta este HTML ni se genera: no hay superficie admin en
-         * ninguna parte (ni barra, ni perfil, ni ajustes). */
-        if (ME.email === ADMIN) {
-          html += '<button class="admin-entry" data-action="admin-open" data-testid="profile-admin-entry">' +
-            '<span class="admin-entry-ic">' + icon("shield") + '</span>' +
-            '<span class="admin-entry-tx"><span class="admin-entry-tt">' + esc(t("adminPanel")) + '</span>' +
-            '<span class="admin-entry-st">' + esc(t("admin")) + " · " + esc(ME.email) + "</span></span>" +
-            '<span class="admin-entry-arrow">' + icon("chevronRight") + "</span></button>";
-        }
-        html += '<h2 class="sec">' + esc(t("myWall")) + "</h2>";
-        html += wall.length ? wall.map(postCard).join("") : emptyState("article", t("noPostsYet"));
-        html += '<h2 class="sec">' + esc(t("myFriends")) + "</h2>" + friendsStrip(friends);
-        html += '<h2 class="sec">' + esc(t("myAlbums")) + "</h2>" + albumsGrid(ME.email, albums) +
-          '<div class="card" style="margin-top:12px"><div class="field"><label>' + esc(t("albumName")) + '</label>' +
-          '<input data-testid="album-name" placeholder="' + esc(t("albumName")) + '"></div>' +
-          '<button class="btn small" data-action="album-create">' + icon("plusCircle") + " " + esc(t("newAlbum")) + "</button></div>";
-        /* v0.9.4: «Guardados», mi colección privada de posts. */
-        html += '<h2 class="sec">' + esc(t("savedPosts")) + "</h2>" +
-          '<button class="btn ghost small" data-action="saved-open" data-testid="saved-open">' + icon("bookmark") + " " +
-          esc(t("savedPosts")) + " (" + (MY_EXTRAS ? MY_EXTRAS.savedPosts.length : 0) + ")</button>";
-        /* v0.6: los Ajustes YA NO viven al final de Perfil — tienen
-         * su propia pestaña (engranaje) en la barra inferior. */
-        $("#content").innerHTML = html;
-        paintPresenceBulbs();
-        if (!fromNav) window.scrollTo(0, 0);
+        if (friends) FRIENDS_LIST = friends;
+        if (TAB !== "profile" || NAV.length) return;
+        var eb = $("#edit-box");
+        if (eb && eb.innerHTML) return;   /* edición abierta: no se pisa */
+        if (profileSig(wall, albums, FRIENDS_LIST) === PROFILE_SIG) { paintPresenceBulbs(); return; }
+        paintMyProfile(wall, albums, FRIENDS_LIST, true);
       });
   }
+  /* ---------- editor de portada (b17) ----------
+   * La foto se presenta con su aspecto INTACTO (la escala base es
+   * la de «cubrir» el hueco, sin deformar); el usuario la arrastra
+   * y le da zoom, y al guardar se dibuja en un lienzo EXACTAMENTE
+   * lo encuadrado. La imagen guardada ya es el encuadre del
+   * usuario: al mostrarse no vuelve a cortarse ni estirarse. */
+  var COVER_EDIT = null;
+  function openCoverEditor(dataUrl) {
+    closeCoverEditor();
+    var veil = document.createElement("div");
+    veil.id = "cover-editor";
+    veil.innerHTML = '<div class="cover-ed-box">' +
+      '<h3>' + esc(t("coverEditTitle")) + "</h3>" +
+      '<div class="cover-ed-frame" data-testid="cover-frame"><img data-testid="cover-ed-img" alt="" draggable="false"></div>' +
+      '<p class="ph" style="margin:10px 0">' + esc(t("coverDragHint")) + "</p>" +
+      '<label style="display:flex;gap:10px;align-items:center">' + esc(t("coverZoom")) +
+      ' <input type="range" data-testid="cover-zoom" min="100" max="300" value="100" style="flex:1"></label>' +
+      '<div style="display:flex;gap:9px;justify-content:flex-end;margin-top:14px">' +
+      '<button class="btn ghost" data-action="cover-cancel">' + esc(t("cancel")) + "</button>" +
+      '<button class="btn" data-action="cover-save" data-testid="cover-save">' + esc(t("coverUse")) + "</button></div></div>";
+    document.body.appendChild(veil);
+    var img = veil.querySelector("[data-testid='cover-ed-img']");
+    var frame = veil.querySelector("[data-testid='cover-frame']");
+    COVER_EDIT = { img: img, frame: frame, zoom: 1, dx: 0, dy: 0, dispW: 0, dispH: 0 };
+    img.addEventListener("load", function () { layoutCoverEditor(); });
+    img.src = dataUrl;
+    if (img.complete && img.naturalWidth) layoutCoverEditor();
+    var drag = null;
+    frame.addEventListener("pointerdown", function (e) {
+      drag = { x: e.clientX, y: e.clientY, dx: COVER_EDIT.dx, dy: COVER_EDIT.dy };
+      try { frame.setPointerCapture(e.pointerId); } catch (err) {}
+      e.preventDefault();
+    });
+    frame.addEventListener("pointermove", function (e) {
+      if (!drag || !COVER_EDIT) return;
+      COVER_EDIT.dx = drag.dx + (e.clientX - drag.x);
+      COVER_EDIT.dy = drag.dy + (e.clientY - drag.y);
+      layoutCoverEditor();
+    });
+    frame.addEventListener("pointerup", function () { drag = null; });
+    frame.addEventListener("pointercancel", function () { drag = null; });
+    veil.querySelector("[data-testid='cover-zoom']").addEventListener("input", function () {
+      if (!COVER_EDIT) return;
+      COVER_EDIT.zoom = (parseInt(this.value, 10) || 100) / 100;
+      layoutCoverEditor();
+    });
+  }
+  function layoutCoverEditor() {
+    var ce = COVER_EDIT;
+    if (!ce || !ce.img.naturalWidth) return;
+    var fw = ce.frame.clientWidth, fh = ce.frame.clientHeight;
+    if (!fw || !fh) return;
+    var base = Math.max(fw / ce.img.naturalWidth, fh / ce.img.naturalHeight);
+    var w = ce.img.naturalWidth * base * ce.zoom;
+    var h = ce.img.naturalHeight * base * ce.zoom;
+    ce.dx = Math.min(0, Math.max(fw - w, ce.dx));
+    ce.dy = Math.min(0, Math.max(fh - h, ce.dy));
+    ce.dispW = w; ce.dispH = h;
+    ce.img.style.width = w + "px";
+    ce.img.style.height = h + "px";
+    ce.img.style.left = ce.dx + "px";
+    ce.img.style.top = ce.dy + "px";
+  }
+  function closeCoverEditor() {
+    var v = $("#cover-editor");
+    if (v) v.remove();
+    COVER_EDIT = null;
+  }
+  function saveCoverEditor() {
+    var ce = COVER_EDIT;
+    if (!ce || !ce.dispW) return;
+    var W = 1000;
+    var H = Math.max(1, Math.round(W * ce.frame.clientHeight / ce.frame.clientWidth));
+    var cv = document.createElement("canvas");
+    cv.width = W; cv.height = H;
+    var k = W / ce.frame.clientWidth;
+    cv.getContext("2d").drawImage(ce.img, ce.dx * k, ce.dy * k, ce.dispW * k, ce.dispH * k);
+    var dataUrl = cv.toDataURL("image/jpeg", 0.85);
+    closeCoverEditor();
+    Drive.updateProfile(ME.email, { cover: dataUrl }).then(function (m) {
+      if (m) { ME = m; DIR[ME.email] = m; }
+      toast(t("profileSaved"));
+      rerenderCurrent();
+    });
+  }
+
   function renderEditProfile() {
     $("#edit-box").innerHTML = '<div class="card"><div class="field"><label>' + esc(t("name")) + '</label>' +
       '<input data-testid="edit-name" value="' + esc(ME.name) + '"></div>' +
@@ -3490,7 +3712,7 @@
     var html = '<h2 class="sec">' + icon("gear") + " " + esc(t("settings")) + "</h2>";
     /* Cuenta */
     html += '<div class="card"><h3 class="set-h">' + icon("user") + " " + esc(t("settingsAccount")) + "</h3>" +
-      '<div class="profile-cover small-cover" data-testid="profile-cover">' + (ME.cover ? '<img src="' + ME.cover + '" alt="">' : "") + "</div>" +
+      myCoverHtml(true) +
       '<div style="display:flex;gap:12px;align-items:center;margin-bottom:12px"><img src="' + ME.photo + '" alt="" style="width:56px;height:56px;border-radius:50%;object-fit:cover">' +
       '<div><div style="font-weight:800">' + esc(ME.name) + '</div><div class="ph">' + (ME.username ? "@" + esc(ME.username) + " · " : "") + esc(ME.email) + "</div></div></div>" +
       '<div class="field"><label>' + esc(t("name")) + '</label><input data-testid="set-name" value="' + esc(ME.name) + '"></div>' +
@@ -3619,34 +3841,147 @@
     });
   }
 
-  /* ---------------- admin ---------------- */
+  /* ---------------- admin ----------------
+   * v0.9.4 b17 (diagnóstico de demoras + panel completo):
+   * · El panel pintaba NADA hasta que volvían adminMembers (sin
+   *   caché, viaje completo al portero) y allPosts (la lectura más
+   *   cara). Ahora pinta la CÁSCARA y cada sección AL INSTANTE
+   *   desde las cachés, y el refresco en segundo plano parchea
+   *   SOLO la sección cuya firma cambió (la caja del anuncio jamás
+   *   se pisa).
+   * · Herramientas del piso SIN servidor (las reglas publicadas ya
+   *   lo permiten): moderar REELS, HISTORIAS y ÁLBUMES (ver y
+   *   borrar), estadísticas básicas de la red y detalle por
+   *   miembro, además de anuncio, miembros/expulsar y posts.
+   * · Pendiente del piso SERVIDOR (no construido, no simulado):
+   *   suspender sin borrar, denuncias/reportes y borrar comentarios
+   *   ajenos. PROHIBIDO por la regla de privacidad del dueño: leer
+   *   mensajes privados ajenos — el panel no los toca. */
+  function adminData() {
+    return {
+      members: Drive.adminGetMembersCached ? Drive.adminGetMembersCached(ME.email) : [],
+      posts: Drive.getAllPostsCached ? Drive.getAllPostsCached() : [],
+      reels: Drive.getReelsCached ? Drive.getReelsCached() : [],
+      stories: Drive.adminGetStoriesCached ? Drive.adminGetStoriesCached(ME.email) : [],
+      albums: Drive.adminGetAlbumsCached ? Drive.adminGetAlbumsCached(ME.email) : []
+    };
+  }
+  function adminStatsHtml(d) {
+    var cells = [[t("statMembers"), d.members.length], [t("statPosts"), d.posts.length],
+                 [t("statReels"), d.reels.length], [t("statStories"),
+                   d.stories.reduce(function (n, g) { return n + (g.items || []).length; }, 0)],
+                 [t("statAlbums"), d.albums.length]];
+    return '<div class="admin-stats">' + cells.map(function (c) {
+      return '<div class="admin-stat"><div class="admin-stat-n">' + c[1] + '</div><div class="admin-stat-l">' + esc(c[0]) + "</div></div>";
+    }).join("") + "</div>";
+  }
+  function adminMembersHtml(members) {
+    return members.map(function (m) {
+      var right = m.email === ME.email ? '<span class="tag-admin">' + esc(t("demoAdminNote")) + "</span>"
+        : '<button class="btn danger small" data-action="admin-expel" data-email="' + esc(m.email) + '">' + esc(t("expel")) + "</button>";
+      return '<div class="person" data-testid="member-row" data-email="' + esc(m.email) + '"><img src="' + m.photo + '" alt="">' +
+        '<div class="sp"><div class="nm">' + esc(m.name) + '</div><div class="ph">' + esc(m.email) +
+        (m.username ? " · @" + esc(m.username) : "") + "</div></div>" +
+        '<button class="btn ghost small" data-action="admin-member-detail" data-email="' + esc(m.email) + '">' + esc(t("memberDetail")) + "</button>" +
+        right + "</div>";
+    }).join("");
+  }
+  function adminPostsHtml(posts) {
+    return posts.length ? posts.map(function (p) {
+      var a = memberOf(p.author);
+      return '<div class="person" data-testid="admin-post" data-post-id="' + p.id + '"><img src="' + a.photo + '" alt="">' +
+        '<div class="sp"><div class="nm">' + esc(a.name) + '</div><div class="ph" style="max-width:150px">' + esc(p.text || t("photoMsg")) + "</div></div>" +
+        '<button class="btn danger small" data-action="admin-delete-post" data-post-id="' + p.id + '">' + esc(t("deleteBtn")) + "</button></div>";
+    }).join("") : emptyState("article", t("noPostsYet"));
+  }
+  function adminReelsHtml(reels) {
+    return reels.length ? reels.map(function (r) {
+      var a = memberOf(r.author);
+      return '<div class="person" data-testid="admin-reel" data-reel-id="' + r.id + '">' +
+        (r.coverThumb ? '<img src="' + r.coverThumb + '" alt="">' : '<img src="' + a.photo + '" alt="">') +
+        '<div class="sp"><div class="nm">' + esc(a.name) + '</div><div class="ph" style="max-width:150px">' + esc(r.caption || t("photoMsg")) + "</div></div>" +
+        '<button class="btn danger small" data-action="admin-delete-reel" data-reel-id="' + r.id + '">' + esc(t("deleteBtn")) + "</button></div>";
+    }).join("") : emptyState("video", t("noPostsYet"));
+  }
+  function adminStoriesHtml(groups) {
+    var rows = [];
+    (groups || []).forEach(function (g) {
+      var a = memberOf(g.email);
+      (g.items || []).forEach(function (s) {
+        rows.push('<div class="person" data-testid="admin-story" data-story-id="' + s.id + '"><img src="' + (s.photo || a.photo) + '" alt="">' +
+          '<div class="sp"><div class="nm">' + esc(a.name) + '</div><div class="ph">' +
+          esc(new Date(s.ts).toLocaleString()) + "</div></div>" +
+          '<button class="btn danger small" data-action="admin-delete-story" data-story-id="' + s.id + '">' + esc(t("deleteBtn")) + "</button></div>");
+      });
+    });
+    return rows.length ? rows.join("") : emptyState("camera", t("noPostsYet"));
+  }
+  function adminAlbumsHtml(list) {
+    return list.length ? list.map(function (e) {
+      var a = memberOf(e.owner);
+      var al = e.album;
+      return '<div class="person" data-testid="admin-album" data-album-id="' + al.id + '">' +
+        (al.cover ? '<img src="' + al.cover + '" alt="">' : '<img src="' + a.photo + '" alt="">') +
+        '<div class="sp"><div class="nm">' + esc(al.name || "") + '</div><div class="ph">' + esc(a.name) + " · " +
+        (al.photos ? al.photos.length : (al.totalPhotos || 0)) + "</div></div>" +
+        '<button class="btn danger small" data-action="admin-delete-album" data-owner="' + esc(e.owner) + '" data-album-id="' + al.id + '">' + esc(t("deleteBtn")) + "</button></div>";
+    }).join("") : emptyState("folder", t("noPostsYet"));
+  }
+  var ADMIN_SIGS = {};
+  function adminSectionSig(name, d) {
+    if (name === "stats") return [d.members.length, d.posts.length, d.reels.length,
+      d.stories.reduce(function (n, g) { return n + (g.items || []).length; }, 0), d.albums.length].join(":");
+    if (name === "members") return d.members.map(function (m) { return m.email; }).join(",");
+    if (name === "posts") return d.posts.map(function (p) { return p.id; }).join(",");
+    if (name === "reels") return d.reels.map(function (r) { return r.id; }).join(",");
+    if (name === "stories") return d.stories.map(function (g) {
+      return g.email + "(" + (g.items || []).map(function (s) { return s.id; }).join(",") + ")";
+    }).join(",");
+    if (name === "albums") return d.albums.map(function (e) { return e.owner + "/" + e.album.id; }).join(",");
+    return "";
+  }
+  function patchAdminSections() {
+    if (!$("#admin-members")) return;   /* el panel no está abierto */
+    var d = adminData();
+    var jobs = [["stats", "#admin-stats", adminStatsHtml], ["members", "#admin-members", adminMembersHtml],
+                ["posts", "#admin-posts", adminPostsHtml], ["reels", "#admin-reels", adminReelsHtml],
+                ["stories", "#admin-stories", adminStoriesHtml], ["albums", "#admin-albums", adminAlbumsHtml]];
+    jobs.forEach(function (j) {
+      var sig = adminSectionSig(j[0], d);
+      if (ADMIN_SIGS[j[0]] === sig) return;
+      var box = $(j[1]);
+      if (!box) return;
+      ADMIN_SIGS[j[0]] = sig;
+      box.innerHTML = j[2](j[0] === "stats" ? d : d[j[0]]);
+    });
+  }
   function renderAdmin() {
     LAST_VIEW = renderAdmin;
     if (ME.email !== ADMIN) { showTab("feed"); return; }
-    Promise.all([soft(Drive.adminGetMembers(ME.email), []), soft(Drive.getAllPosts(), [])]).then(function (res) {
-      var members = res[0], posts = res[1];
-      var html = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
-        '<h2 class="sec">' + icon("shield") + " " + esc(t("adminPanel")) + "</h2>" +
-        '<div class="card" data-testid="announce-card"><h3 class="set-h">' + icon("bell") + " " + esc(t("announceTitle")) + "</h3>" +
-        '<div class="field"><input data-testid="announce-input" placeholder="' + esc(t("announcePh")) + '"></div>' +
-        '<button class="btn small" data-action="announce-send" data-testid="announce-send">' + esc(t("announceTitle")) + "</button></div>" +
-        '<h2 class="sec">' + esc(t("members")) + '</h2><div data-testid="admin-members">' +
-        members.map(function (m) {
-          var right = m.email === ME.email ? '<span class="tag-admin">' + esc(t("demoAdminNote")) + "</span>"
-            : '<button class="btn danger small" data-action="admin-expel" data-email="' + esc(m.email) + '">' + esc(t("expel")) + "</button>";
-          return '<div class="person" data-testid="member-row" data-email="' + esc(m.email) + '"><img src="' + m.photo + '" alt="">' +
-            '<div class="sp"><div class="nm">' + esc(m.name) + '</div><div class="ph">' + esc(m.email) +
-            (m.username ? " · @" + esc(m.username) : "") + "</div></div>" + right + "</div>";
-        }).join("") + "</div>";
-      html += '<h2 class="sec">' + esc(t("allPosts")) + '</h2><div data-testid="admin-posts">' +
-        (posts.length ? posts.map(function (p) {
-          var a = memberOf(p.author);
-          return '<div class="person" data-testid="admin-post" data-post-id="' + p.id + '"><img src="' + a.photo + '" alt="">' +
-            '<div class="sp"><div class="nm">' + esc(a.name) + '</div><div class="ph" style="max-width:150px">' + esc(p.text || t("photoMsg")) + "</div></div>" +
-            '<button class="btn danger small" data-action="admin-delete-post" data-post-id="' + p.id + '">' + esc(t("deleteBtn")) + "</button></div>";
-        }).join("") : emptyState("article", t("noPostsYet"))) + "</div>";
-      $("#content").innerHTML = html;
-    });
+    var d = adminData();
+    ADMIN_SIGS = { stats: adminSectionSig("stats", d), members: adminSectionSig("members", d),
+                   posts: adminSectionSig("posts", d), reels: adminSectionSig("reels", d),
+                   stories: adminSectionSig("stories", d), albums: adminSectionSig("albums", d) };
+    var html = '<button class="back-btn" data-action="back">' + icon("chevronLeft") + " " + esc(t("back")) + "</button>" +
+      '<h2 class="sec">' + icon("shield") + " " + esc(t("adminPanel")) + "</h2>" +
+      '<div class="card" data-testid="announce-card"><h3 class="set-h">' + icon("bell") + " " + esc(t("announceTitle")) + "</h3>" +
+      '<div class="field"><input data-testid="announce-input" placeholder="' + esc(t("announcePh")) + '"></div>' +
+      '<button class="btn small" data-action="announce-send" data-testid="announce-send">' + esc(t("announceTitle")) + "</button></div>" +
+      '<h2 class="sec">' + esc(t("adminStats")) + '</h2><div data-testid="admin-stats" id="admin-stats">' + adminStatsHtml(d) + "</div>" +
+      '<h2 class="sec">' + esc(t("members")) + '</h2><div data-testid="admin-members" id="admin-members">' + adminMembersHtml(d.members) + "</div>" +
+      '<div id="admin-member-detail"></div>' +
+      '<h2 class="sec">' + esc(t("allPosts")) + '</h2><div data-testid="admin-posts" id="admin-posts">' + adminPostsHtml(d.posts) + "</div>" +
+      '<h2 class="sec">' + esc(t("adminReels")) + '</h2><div data-testid="admin-reels" id="admin-reels">' + adminReelsHtml(d.reels) + "</div>" +
+      '<h2 class="sec">' + esc(t("adminStories")) + '</h2><div data-testid="admin-stories" id="admin-stories">' + adminStoriesHtml(d.stories) + "</div>" +
+      '<h2 class="sec">' + esc(t("adminAlbums")) + '</h2><div data-testid="admin-albums" id="admin-albums">' + adminAlbumsHtml(d.albums) + "</div>";
+    $("#content").innerHTML = html;
+    /* Refresco en segundo plano: ninguna sección espera para
+     * pintarse; al llegar los datos se parchea solo lo que cambió. */
+    var jobs = [soft(Drive.adminGetMembers(ME.email), null), soft(Drive.getAllPosts(), null)];
+    if (Drive.adminGetStories) jobs.push(soft(Drive.adminGetStories(ME.email), null));
+    if (Drive.adminGetAlbums) jobs.push(soft(Drive.adminGetAlbums(ME.email), null));
+    if (Drive.getReels) jobs.push(soft(Drive.getReels(), null));
+    Promise.all(jobs).then(function () { patchAdminSections(); });
   }
 
   /* ---------------- acciones (delegación) ---------------- */
@@ -4439,10 +4774,14 @@
         });
         break;
       case "cover-change":
-        pickPhoto(function (dataUrl) {
-          Drive.updateProfile(ME.email, { cover: dataUrl }).then(function (m) { ME = m; DIR[ME.email] = m; rerenderCurrent(); });
-        });
+        /* v0.9.4 b17 (decisión del dueño): la portada se elige y se
+         * ENCUADRA en el editor — la foto no se estira ni se
+         * encoge; lo que se guarda es exactamente el encuadre que
+         * el usuario dejó en el editor. */
+        pickPhoto(function (dataUrl) { openCoverEditor(dataUrl); });
         break;
+      case "cover-save": saveCoverEditor(); break;
+      case "cover-cancel": closeCoverEditor(); break;
       case "profile-save": {
         var nm = $("[data-testid='edit-name']").value;
         var ph = $("[data-testid='edit-phrase']").value;
@@ -4526,6 +4865,52 @@
         confirmModal(t("confirmDeletePost")).then(function (ok) {
           if (ok) Drive.deletePost(ME.email, pid3).then(function () { toast(t("deletedOk")); renderAdmin(); });
         });
+        break;
+      }
+      /* v0.9.4 b17: moderación del piso sin servidor — tras borrar
+       * se PARCHEA la sección desde la caché, sin reconstruir el
+       * panel (la caja del anuncio conserva su texto). */
+      case "admin-delete-reel": {
+        var rid3 = el.getAttribute("data-reel-id");
+        confirmModal(t("confirmDeletePost")).then(function (ok) {
+          if (ok) Drive.deleteReel(ME.email, rid3).then(function () { toast(t("deletedOk")); patchAdminSections(); });
+        });
+        break;
+      }
+      case "admin-delete-story": {
+        var sid3 = el.getAttribute("data-story-id");
+        confirmModal(t("confirmDeletePost")).then(function (ok) {
+          if (ok) Drive.adminDeleteStory(ME.email, sid3).then(function () { toast(t("deletedOk")); patchAdminSections(); });
+        });
+        break;
+      }
+      case "admin-delete-album": {
+        var aid3 = el.getAttribute("data-album-id");
+        var aow3 = el.getAttribute("data-owner");
+        confirmModal(t("confirmDeletePost")).then(function (ok) {
+          if (ok) Drive.adminDeleteAlbum(ME.email, aow3, aid3).then(function () { toast(t("deletedOk")); patchAdminSections(); });
+        });
+        break;
+      }
+      case "admin-member-detail": {
+        var em3 = el.getAttribute("data-email");
+        var zone3 = $("#admin-member-detail");
+        if (!zone3) break;
+        var d3 = adminData();
+        var m3 = d3.members.filter(function (x) { return x.email === em3; })[0] || memberOf(em3);
+        var nPosts = d3.posts.filter(function (p) { return p.author === em3; }).length;
+        var nReels = d3.reels.filter(function (r) { return r.author === em3; }).length;
+        var nStories = d3.stories.reduce(function (n, g) {
+          return n + (g.email === em3 ? (g.items || []).length : 0);
+        }, 0);
+        var nAlbums = d3.albums.filter(function (e) { return e.owner === em3; }).length;
+        zone3.innerHTML = '<div class="card" data-testid="admin-member-detail" data-email="' + esc(em3) + '">' +
+          '<h3 class="set-h">' + icon("user") + " " + esc(m3.name || em3) + "</h3>" +
+          '<div class="ph">' + esc(em3) + (m3.username ? " · @" + esc(m3.username) : "") + "</div>" +
+          '<div class="ph">' + esc(t("memberSince")) + ": " +
+          (m3.since ? esc(new Date(m3.since).toLocaleDateString()) : "—") + "</div>" +
+          '<div class="ph">' + esc(t("statPosts")) + ": " + nPosts + " · " + esc(t("statReels")) + ": " + nReels +
+          " · " + esc(t("statStories")) + ": " + nStories + " · " + esc(t("statAlbums")) + ": " + nAlbums + "</div></div>";
         break;
       }
       case "signout":

@@ -396,6 +396,27 @@ try{document.documentElement.setAttribute("data-theme",localStorage.getItem("js_
     background:linear-gradient(120deg,#2e1065,#6d28d9 55%,#2563eb);}
   .profile-cover img{width:100%;height:100%;object-fit:cover;display:block;}
   .profile-cover.small-cover{height:74px;margin:0 0 12px;}
+  /* v0.9.4 b17: botón de portada SOBRE el hueco (decisión del
+   * dueño: la barra violeta era la portada vacía sin decir qué
+   * era) y editor de encuadre sin distorsión. */
+  .cover-add-btn{position:absolute;right:10px;bottom:10px;display:inline-flex;align-items:center;gap:6px;
+    background:rgba(10,6,24,.72);color:#fff;border:1px solid rgba(255,255,255,.35);border-radius:99px;
+    padding:7px 13px;font-size:13px;font-weight:700;cursor:pointer;backdrop-filter:blur(4px);}
+  .cover-add-btn .ic-svg{width:16px;height:16px;}
+  .cover-add-btn:active{background:rgba(109,40,217,.85);}
+  .small-cover .cover-add-btn{padding:5px 11px;font-size:12px;right:8px;bottom:8px;}
+  #cover-editor{position:fixed;inset:0;z-index:96;background:rgba(4,2,10,.78);display:flex;
+    align-items:center;justify-content:center;padding:20px;}
+  .cover-ed-box{background:var(--surface);border:1px solid var(--border);border-radius:18px;
+    padding:18px;width:100%;max-width:560px;}
+  .cover-ed-box h3{margin:0 0 12px;font-size:16px;}
+  .cover-ed-frame{position:relative;width:100%;aspect-ratio:3/1;border-radius:14px;overflow:hidden;
+    background:#1b1030;touch-action:none;cursor:grab;}
+  .cover-ed-frame img{position:absolute;max-width:none;max-height:none;user-select:none;-webkit-user-drag:none;}
+  .admin-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:8px;}
+  .admin-stat{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:10px;text-align:center;}
+  .admin-stat-n{font-size:20px;font-weight:800;}
+  .admin-stat-l{font-size:12px;color:var(--muted);}
   .profile-head{background:linear-gradient(180deg,rgba(139,61,255,.10),var(--surface) 55%);}
   .set-h{margin:2px 0 14px;font-size:15.5px;display:flex;align-items:center;gap:7px;}
   .set-h .ic-svg{width:18px;height:18px;color:var(--accent);}
@@ -491,6 +512,7 @@ try{document.documentElement.setAttribute("data-theme",localStorage.getItem("js_
   nav.tabbar button .tab-label{display:block;height:13px;line-height:13px;opacity:0;transform:translateY(3px) scale(.8);
     transition:opacity .18s ease,transform .18s ease;}
   nav.tabbar button.active .tab-label{opacity:1;transform:none;}
+  nav.tabbar.no-anim button .tab-label{transition:none;}
   nav.tabbar button.active .ic{background:linear-gradient(135deg,rgba(162,89,255,.28),rgba(255,79,216,.20));
     color:var(--accent);transform:translateY(-1px) scale(1.07);box-shadow:0 4px 14px rgba(124,58,237,.30);}
   nav.tabbar button.active::before{background:linear-gradient(90deg,var(--accent),var(--accent3));height:3.5px;width:30px;}

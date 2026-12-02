@@ -149,6 +149,17 @@
     this._unsubs = [];
     if (!fb.apps || !fb.apps.length) fb.initializeApp(cfg);
     this.db = fb.firestore();
+    /* v0.9.4 b17 (espec de rendimiento, idea aprobada 2 —
+     * PERSISTENCIA LOCAL de Firestore): lo que los listeners ya
+     * vieron queda en disco (IndexedDB); la reapertura pinta al
+     * instante y los envíos se encolan sin conexión. Se pide ANTES
+     * de conectar/escuchar (requisito del SDK). Si el WebView no
+     * admite IndexedDB o ya hay otra pestaña dueña, el SDK sigue
+     * en memoria como hasta ahora — nunca bloquea la entrada. */
+    try {
+      var pers = this.db.enablePersistence({ synchronizeTabs: false });
+      if (pers && pers.catch) pers.catch(function () {});
+    } catch (e) {}
     this.auth = fb.auth();
     this.fb = fb;
   }
@@ -436,6 +447,15 @@
   FirestoreTransport.prototype.putAlbum = function (doc) {
     if (doc.owner !== this.email) return Promise.reject(new Error("PERMISSION_DENIED"));
     return this.db.collection("albums").doc(doc.id).set(doc).then(function () { return doc; });
+  };
+  /* v0.9.4 b17: borrado de documentos para la moderación del admin
+   * (las reglas lo permiten: albums delete isAdmin o dueño;
+   * stories delete isAdmin o autor). */
+  FirestoreTransport.prototype.deleteAlbumDoc = function (id) {
+    return this.db.collection("albums").doc(id).delete();
+  };
+  FirestoreTransport.prototype.deleteStory = function (id) {
+    return this.db.collection("stories").doc(id).delete();
   };
   FirestoreTransport.prototype.mutateAlbum = function (id, fn) {
     var ref = this.db.collection("albums").doc(id);

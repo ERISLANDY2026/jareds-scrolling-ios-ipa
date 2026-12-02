@@ -717,6 +717,20 @@
       .filter(function (p) { return p.author === owner && !p.deleted; })
       .sort(function (a, b) { return b.ts - a.ts; }));
   };
+  /* v0.9.4 b17: pintado al instante — la versión SÍNCRONA del muro
+   * (el estado del demo ya vive en memoria; paridad con el adaptador
+   * real, que sirve su caché sin esperar a la red). */
+  MockDrive.prototype.getWallCached = function (me, owner) {
+    if (!this._canSee(me, owner, "posts")) return null;
+    return this.state.posts
+      .filter(function (p) { return p.author === owner && !p.deleted; })
+      .sort(function (a, b) { return b.ts - a.ts; });
+  };
+  MockDrive.prototype.getAllPostsCached = function () {
+    return this.state.posts
+      .filter(function (p) { return !p.deleted; })
+      .sort(function (a, b) { return b.ts - a.ts; });
+  };
   /* Lista de amigos VISIBLE desde el perfil de `owner` (null = candado). */
   MockDrive.prototype.getProfileFriends = function (me, owner) {
     if (!this._canSee(me, owner, "friendsList")) return Promise.resolve(null);
@@ -953,6 +967,37 @@
     if (all.length && !visible.length) return Promise.resolve(null);
     return Promise.resolve(visible);
   };
+  /* v0.9.4 b17: versión síncrona de getAlbums para el pintado al
+   * instante (mismo cálculo, sin promesa). */
+  MockDrive.prototype._albumsSync = function (me, owner) {
+    var m = this.state.members[owner];
+    if (!m) return null;
+    var globalSetting = (m.privacy && m.privacy.albums) || "friends";
+    var all = this.state.albums[owner] || [];
+    var self = this;
+    var visible = [];
+    all.forEach(function (a) {
+      var effAlbum = a.privacy || globalSetting;
+      if (!self._settingAllows(me, owner, effAlbum)) return;
+      var photos = [];
+      a.photos.forEach(function (ph, idx) {
+        var effPhoto = ph.privacy || effAlbum;
+        if (self._settingAllows(me, owner, effPhoto)) {
+          photos.push({ src: ph.src, privacy: ph.privacy || null, idx: idx });
+        }
+      });
+      var cover = null;
+      photos.forEach(function (ph) { if (ph.idx === a.coverIndex) cover = ph.src; });
+      if (!cover && photos.length) cover = photos[0].src;
+      visible.push({ id: a.id, name: a.name, coverIndex: a.coverIndex, privacy: a.privacy || null,
+                     photos: photos, cover: cover, totalPhotos: a.photos.length });
+    });
+    if (all.length && !visible.length) return null;
+    return visible;
+  };
+  MockDrive.prototype.getAlbumsCached = function (me, owner) {
+    return this._albumsSync(me, owner);
+  };
   MockDrive.prototype.createAlbum = function (me, name) {
     this.state.albums[me] = this.state.albums[me] || [];
     if (this.state.albums[me].length >= 20) return Promise.reject(new Error("ALBUM_LIMIT"));
@@ -1059,6 +1104,69 @@
     return Promise.resolve(Object.keys(this.state.members).map(function (e) {
       return self._publicMember(self.state.members[e]);
     }));
+  };
+  /* v0.9.4 b17: panel admin completo (piso sin servidor). El panel
+   * pinta desde estas versiones síncronas y refresca en segundo
+   * plano; la lista de miembros se cachea por sesión. */
+  MockDrive.prototype.adminGetMembersCached = function (me) {
+    if (me !== window.JS_CONFIG.ADMIN_EMAIL) return [];
+    var self = this;
+    return Object.keys(this.state.members).map(function (e) {
+      return self._publicMember(self.state.members[e]);
+    });
+  };
+  /* TODAS las historias vivas de la red (moderación): sin filtro de
+   * amistad ni de audiencia — el admin las ve por su regla. */
+  MockDrive.prototype._allStoriesGroups = function () {
+    var cutoff = Date.now() - 24 * 3600e3;
+    var byAuthor = {};
+    var self = this;
+    (this.state.stories || []).forEach(function (s) {
+      if (s.ts <= cutoff) return;
+      var author = self.state.members[s.author];
+      if (!author || author.expelled) return;
+      (byAuthor[s.author] = byAuthor[s.author] || []).push(s);
+    });
+    return Object.keys(byAuthor).map(function (email) {
+      var items = byAuthor[email].sort(function (a, b) { return b.ts - a.ts; });
+      return { email: email, items: items, latest: items[0].ts };
+    }).sort(function (a, b) { return b.latest - a.latest; });
+  };
+  MockDrive.prototype.adminGetStoriesCached = function (me) {
+    if (me !== window.JS_CONFIG.ADMIN_EMAIL) return [];
+    return this._allStoriesGroups();
+  };
+  MockDrive.prototype.adminGetStories = function (me) {
+    if (me !== window.JS_CONFIG.ADMIN_EMAIL) return Promise.reject(new Error("NOT_ADMIN"));
+    return Promise.resolve(this._allStoriesGroups());
+  };
+  /* TODOS los álbumes de la red, por dueño (moderación). */
+  MockDrive.prototype.adminGetAlbumsCached = function (me) {
+    if (me !== window.JS_CONFIG.ADMIN_EMAIL) return [];
+    var self = this;
+    var out = [];
+    Object.keys(this.state.members).forEach(function (owner) {
+      (self._albumsSync(me, owner) || []).forEach(function (a) {
+        out.push({ owner: owner, album: a });
+      });
+    });
+    return out;
+  };
+  MockDrive.prototype.adminGetAlbums = function (me) {
+    return Promise.resolve(this.adminGetAlbumsCached(me));
+  };
+  MockDrive.prototype.adminDeleteStory = function (me, storyId) {
+    if (me !== window.JS_CONFIG.ADMIN_EMAIL) return Promise.reject(new Error("NOT_ADMIN"));
+    this.state.stories = (this.state.stories || []).filter(function (s) { return s.id !== storyId; });
+    this._save();
+    return Promise.resolve(true);
+  };
+  MockDrive.prototype.adminDeleteAlbum = function (me, owner, albumId) {
+    if (me !== window.JS_CONFIG.ADMIN_EMAIL) return Promise.reject(new Error("NOT_ADMIN"));
+    var list = this.state.albums[owner] || [];
+    this.state.albums[owner] = list.filter(function (a) { return a.id !== albumId; });
+    this._save();
+    return Promise.resolve(true);
   };
   /* Expulsar (Batería 2 nº 44): se BORRA la cuenta y TODO su contenido
    * de la red (publicaciones, álbumes, historias, mensajes, amistades
@@ -2510,6 +2618,20 @@
       return self._mergePosts(gkPosts, self._wallCache[owner] || []);
     });
   };
+  /* v0.9.4 b17 (espec de rendimiento, reglas 1 y 4): pintado al
+   * instante del muro SIN esperar al portero — fusión síncrona de
+   * lo ya conocido: la caché legada si ya llegó y los posts vivos
+   * de Firestore. Si el portero aún no ha dicho nada del dueño, se
+   * pinta la parte viva y el refresco en segundo plano corrige
+   * (incluido el candado de privacidad, que manda al llegar). */
+  GoogleDriveAdapter.prototype.getWallCached = function (me, owner) {
+    var gk = this._wallGkCache[owner];
+    if (gk === null) return null;
+    return this._mergePosts(gk || [], this._wallCache[owner] || []);
+  };
+  GoogleDriveAdapter.prototype.getAllPostsCached = function () {
+    return this._mergePosts(this._allPostsGkCache || [], this._allPostsCache || []);
+  };
   GoogleDriveAdapter.prototype._legacyAllPosts = function () {
     var self = this;
     if (this._allPostsGkCache !== null) return Promise.resolve(this._allPostsGkCache);
@@ -3039,6 +3161,19 @@
       return Object.keys(byId).map(function (k) { return byId[k]; });
     });
   };
+  /* v0.9.4 b17: versión SÍNCRONA de getAlbums para el pintado al
+   * instante (caché legada ya llegada + documentos de Firestore ya
+   * escuchados, con el mismo filtro de privacidad del visor). */
+  GoogleDriveAdapter.prototype.getAlbumsCached = function (me, owner) {
+    var self = this;
+    var byId = {};
+    (this._albumsGkCache[owner] || []).forEach(function (a) { byId[a.id] = a; });
+    ((this._albumsCache || {})[owner] || []).forEach(function (d) {
+      var app = self._fsAlbumForViewer(d, me, owner);
+      if (app) byId[d.id] = app;
+    });
+    return Object.keys(byId).map(function (k) { return byId[k]; });
+  };
   GoogleDriveAdapter.prototype.createAlbum = function (me, name) {
     if (this._rt) return this.createAlbumFs(me, name).then(function (a) {
       return { id: a.id, name: a.name, photos: [], privacy: a.privacy, coverIndex: 0, _fs: true };
@@ -3466,10 +3601,116 @@
     return Promise.resolve(true);
   };
   GoogleDriveAdapter.prototype.adminGetMembers = function (me) {
-    return this._gatekeeper("adminMembers", {}).then(function (res) { return res.members || []; });
+    /* v0.9.4 b17: caché POR SESIÓN (antes, cada apertura del panel
+     * era un viaje completo al portero). Se invalida al expulsar. */
+    var self = this;
+    if (this._adminMembersCache) return Promise.resolve(this._adminMembersCache);
+    return this._gatekeeper("adminMembers", {}).then(function (res) {
+      self._adminMembersCache = res.members || [];
+      return self._adminMembersCache;
+    });
+  };
+  GoogleDriveAdapter.prototype.adminGetMembersCached = function (me) {
+    if (this._adminMembersCache) return this._adminMembersCache;
+    /* Respaldo síncrono: el directorio vivo de Firestore, si ya
+     * llegó, también sirve para pintar la lista al instante. */
+    var dir = this._membersRt || {};
+    return Object.keys(dir).map(function (e) { return dir[e]; });
+  };
+  /* v0.9.4 b17 — moderación de historias (piso sin servidor): la
+   * regla de Firestore deja al admin LEER y BORRAR cualquier
+   * historia (canSeeStory incluye isAdmin; delete isAdmin). El
+   * listener normal solo escucha a mis amigos; el del panel escucha
+   * a TODO el directorio conocido. */
+  GoogleDriveAdapter.prototype.adminEnsureStories = function () {
+    if (!this._rt || !this._me) return;
+    var authors = Object.keys(this._membersRt || {});
+    if (authors.indexOf(this._me) < 0) authors.push(this._me);
+    var key = authors.slice().sort().join(",");
+    if (key === this._adminStoriesKey) return;
+    this._adminStoriesKey = key;
+    var self = this;
+    try {
+      this._rt.transport.onStories(authors, function (docs) {
+        self._adminStoriesDocs = docs || [];
+        self._emit({ kind: "admin-stories" });
+      });
+    } catch (e) {}
+  };
+  GoogleDriveAdapter.prototype.adminGetStoriesCached = function (me) {
+    var byAuthor = {};
+    (this._adminStoriesDocs || this._storiesDocs || []).forEach(function (s) {
+      (byAuthor[s.author] = byAuthor[s.author] || []).push(s);
+    });
+    return Object.keys(byAuthor).map(function (email) {
+      var items = byAuthor[email].slice().sort(function (a, b) { return b.ts - a.ts; });
+      return { email: email, latest: items[0].ts,
+               items: items.map(function (s) {
+                 return { id: s.id, author: s.author, photo: s.thumb, ts: s.ts, _thumbs: true, media: s.media || null,
+                          audience: s.audience || "friends" };
+               }) };
+    }).sort(function (a, b) { return b.latest - a.latest; });
+  };
+  GoogleDriveAdapter.prototype.adminGetStories = function (me) {
+    this.adminEnsureStories();
+    return Promise.resolve(this.adminGetStoriesCached(me));
+  };
+  GoogleDriveAdapter.prototype.adminDeleteStory = function (me, storyId) {
+    var self = this;
+    if (!this._rt) return Promise.reject(new Error("NO_RT"));
+    return this._rt.transport.deleteStory(storyId).then(function () {
+      var drop = function (list) {
+        return (list || []).filter(function (s) { return s.id !== storyId; });
+      };
+      self._adminStoriesDocs = drop(self._adminStoriesDocs);
+      if (self._storiesDocs) self._storiesDocs = drop(self._storiesDocs);
+      self._emit({ kind: "stories" });
+      return true;
+    });
+  };
+  /* v0.9.4 b17 — moderación de álbumes (piso sin servidor): la
+   * regla deja leer los metadatos a todo miembro y BORRAR al admin.
+   * El panel escucha los álbumes de cada miembro del directorio.
+   * OJO: borrar aquí borra el DOCUMENTO de metadatos; los archivos
+   * originales viven en el Drive del dueño y no se tocan. */
+  GoogleDriveAdapter.prototype.adminEnsureAlbums = function () {
+    if (!this._rt) return;
+    var self = this;
+    Object.keys(this._membersRt || {}).forEach(function (owner) {
+      self._albumsFor(owner);
+    });
+  };
+  GoogleDriveAdapter.prototype.adminGetAlbumsCached = function (me) {
+    var self = this;
+    var out = [];
+    Object.keys(this._albumsCache || {}).forEach(function (owner) {
+      (self._albumsCache[owner] || []).forEach(function (d) {
+        out.push({ owner: owner, album: self._fsAlbumToApp(d) });
+      });
+    });
+    return out;
+  };
+  GoogleDriveAdapter.prototype.adminGetAlbums = function (me) {
+    this.adminEnsureAlbums();
+    var self = this;
+    return new Promise(function (resolve) {
+      setTimeout(function () { resolve(self.adminGetAlbumsCached(me)); }, 600);
+    });
+  };
+  GoogleDriveAdapter.prototype.adminDeleteAlbum = function (me, owner, albumId) {
+    var self = this;
+    if (!this._rt) return Promise.reject(new Error("NO_RT"));
+    return this._rt.transport.deleteAlbumDoc(albumId).then(function () {
+      if (self._albumsCache && self._albumsCache[owner]) {
+        self._albumsCache[owner] = self._albumsCache[owner].filter(function (d) { return d.id !== albumId; });
+      }
+      self._emit({ kind: "albums", owner: owner });
+      return true;
+    });
   };
   GoogleDriveAdapter.prototype.adminExpel = function (me, target) {
     var self = this;
+    this._adminMembersCache = null;
     return this._gatekeeper("adminExpel", { email: target }).then(function () {
       /* Borrado total también en Firestore (miembro, presencia,
        * avisos y posts), como manda la decisión nº 44. */
@@ -3641,7 +3882,13 @@
         self.maybeMigrateV8().catch(function () {});
       }
       if (self._aclTimer) clearInterval(self._aclTimer);
-      self._aclTimer = setInterval(function () { self.syncPublishedAcl().catch(function () {}); }, 300000);
+      self._aclTimer = setInterval(function () {
+        /* v0.9.4 b17 (espec, idea 4 — carriles de prioridad): el
+         * trabajo de fondo se SALTA su ciclo si el usuario acaba de
+         * interactuar; el carril interactivo nunca espera por él. */
+        if (self.bgPaused && self.bgPaused()) return;
+        self.syncPublishedAcl().catch(function () {});
+      }, 300000);
       self.touchPresence(email);
       self._flushOutbox();
       if (self._friendsCache) self._ensureFeedListener();
@@ -5067,6 +5314,23 @@
   window.JS_IS_DEMO = !(window.JS_CONFIG.GOOGLE_CLIENT_ID && window.JS_CONFIG.NETWORK_ROOT_FOLDER_ID) ||
                       window.JS_FORCE_DEMO === true;
   window.Drive = window.JS_IS_DEMO ? new MockDrive() : new GoogleDriveAdapter(window.JS_CONFIG);
+  /* v0.9.4 b17 (espec de rendimiento, idea aprobada 4 — CARRILES DE
+   * PRIORIDAD): árbitro interno compartido por ambos adaptadores.
+   * La app marca cada gesto (toque de pestaña, enviar, reaccionar,
+   * publicar, llamada) con noteInteraction(); el trabajo de fondo
+   * DE VERDAD (sync de ACL, foto local) consulta bgPaused() y se
+   * aparta mientras el usuario interactúa o hay un envío/llamada en
+   * curso (markBusy). OJO: el latido de PRESENCIA no se aparta
+   * nunca — es tráfico social del carril rápido (la puerta lo
+   * rompía: test-access, fase J, lo destapó en el build 17). */
+  (function () {
+    var lastTouch = 0, busy = 0;
+    window.Drive.noteInteraction = function () { lastTouch = Date.now(); };
+    window.Drive.markBusy = function (on) { busy = Math.max(0, busy + (on ? 1 : -1)); };
+    window.Drive.bgPaused = function () {
+      return busy > 0 || (Date.now() - lastTouch) < 1500;
+    };
+  })();
   window.JS_AVATAR = avatarURI;
   window.JS_PHOTO = photoURI;
 })();
